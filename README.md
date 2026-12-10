@@ -6,15 +6,14 @@ MIXIE organizes a local music library on Linux. Drop in a folder of downloads, l
 
 Install Python 3 with `venv` and FFmpeg. Place the Chromaprint `fpcalc` executable in `.tools/` inside the repository. For online identification, set `ACOUSTID_CLIENT_KEY` or save your key in `~/.config/mixie/acoustid_key` with permissions `0600`.
 
-Run these commands from the repository root to open the desktop app.
+Install the Python dependencies from the repository root.
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install -r .requirements.txt -r .requirements-gui.txt
-.venv/bin/python mixie.py --gui
+.venv/bin/python -m pip install -r .requirements.txt
 ```
 
-For the terminal menu, install the dependencies in `.requirements.txt` and run `.venv/bin/python mixie.py`.
+Open the desktop app with `.venv/bin/python mixie.py --gui` or the terminal menu with `.venv/bin/python mixie.py`.
 
 ## Import music
 

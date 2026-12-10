@@ -14,7 +14,7 @@ if __name__ == "__main__":
             from mixie_qt import launch
         except ModuleNotFoundError as error:
             if (error.name or '').split('.')[0] in ('PySide6', 'shiboken6'):
-                sys.exit("Install the native GUI with .venv/bin/python -m pip install -r .requirements-gui.txt")
+                sys.exit("Install MIXIE's dependencies with .venv/bin/python -m pip install -r .requirements.txt")
             raise
         launch()
     else:
