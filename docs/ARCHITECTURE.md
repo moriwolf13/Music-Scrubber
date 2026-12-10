@@ -1,56 +1,39 @@
-# Architecture
+# How MIXIE handles an album
 
-MIXIE separates ingestion, identification, tagging, storage and interactive review. The core modules live in `src/`, with `mixie.py` at the repository root as the launcher.
+## Inbox and staging
 
-## Modules
+Auto-Ingest scans the current Inbox and `.staging/`. It rebuilds the review queue at the start of each scan. Import receipts let MIXIE verify earlier work and finish an interrupted backup or cleanup.
 
-| Module | Responsibility |
+A fresh checkout stages downloads in their original folder layout. Installations with album-folder staging enabled read local tags with Mutagen and group matching tracks under `Artist - Album`. Capitalization differences can match, and a missing album tag can take its provisional name from the source folder. The staging records keep track of which downloads supplied each file.
+
+## Recordings and editions
+
+MIXIE fingerprints tracks with Chromaprint, looks up recordings through AcoustID, and compares the album against MusicBrainz tracklists. A compatible release maps each supplied track to a distinct disc and track position. Among otherwise compatible editions, MIXIE prefers the selected region and falls back to worldwide releases. The defaults are US and explicit.
+
+Confirmed duplicate copies can share one review. Distinct editions can coexist in the library. A live take, remix, or remaster that could match more than one track goes to Review.
+
+When the catalog cannot settle the edition, MIXIE can organize a consistently tagged album from its own tracklist and cover. It records that the information came from the files. Conflicting recording evidence or an unexplained gap in the tracklist can still require a decision.
+
+## Tags and artwork
+
+| Field | How MIXIE fills it |
 | --- | --- |
-| `mixie_config.py` and `mixie_settings.py` | Validated local settings, storage directories and theme controls |
-| `sort.py` | Inbox validation, source staging and provenance |
-| `audio.py` | Decode checks and acoustic fingerprint collection |
-| `lookup.py` | MusicBrainz/AcoustID lookup and release comparison |
-| `tag.py` | Metadata audits, corrections and output-tag verification |
-| `mixie_artwork.py` | Album artwork selection and validation |
-| `mixie_batch_duplicates.py` | Repeated-delivery grouping and representative selection |
-| `mixie_library_merge.py` | Safe placement of finished library files |
-| `mixie_shared_originals.py` | Shared, content-addressed original-delivery archives |
-| `mixie_finalizer.py` | Required archive verification and source retirement |
-| `mixie_review_ui.py` and `review.py` | Saved decisions and manual-review workflow |
-| `mixie_terminal.py` | Console formatting and operation progress |
-| `mixie.py` | End-to-end orchestration and menu commands |
+| Album artist | Use a consistent album credit or a clear majority lead artist. Individual tracks keep their own credits. |
+| Track total | Use the matched disc's tracklist. A complete, consistently numbered local disc can supply its own count. |
+| Disc number and total | Omit both tags on a verified single-disc album for Rockbox. Keep disc numbering on multi-disc albums. |
+| Genre | Use the most common usable genre on the album. If none is available, use `Unknown`. |
+| Release date | Use supported release information or a consistent date from the tracks. |
 
-## Data flow
+MIXIE checks embedded and packaged artwork first. It can look up a missing cover in the Cover Art Archive. If a release or cover needs a decision, both can be selected in Review.
 
-1. Validate and stage each physical delivery, recording provenance and inventory.
-2. Fingerprint audio once and gather recording candidates.
-3. Evaluate candidate albums using a one-to-one track mapping and recording-version evidence.
-4. Produce metadata and artwork corrections on isolated working copies.
-5. Verify the output and commit it into Music Library without overwriting conflicting files.
-6. Store complete original downloads and finished album ZIPs with durable checksums and receipts.
-7. Retire complete physical deliveries only after all required original, library and journal checks pass.
+## Import, backup, and cleanup
 
-Unresolved albums remain available for Manual Review. A shared physical delivery cannot be removed while any of its constituent albums remains unresolved. Import completion and archive completion are tracked separately.
+MIXIE writes tags on working copies and verifies the files it places in Music Library. It stores finished album ZIPs under `.backups/Library/` and archives available original downloads under `.backups/Originals/`. A complete staged album can still be imported and backed up if its original download is gone.
 
-## Recovery invariants
-
-- Source files remain unchanged until the finalizer has independently validated its deletion preconditions.
-- A receipt is evidence to verify, not permission to delete or to override a file conflict.
-- A verified album may wait for archive recovery without being sent back to music-metadata review.
-- Current review tasks reflect fresh staged-source evidence; historical decisions are retained separately.
-- Interrupted source retirement uses a durable journal, preflight checks and recoverable checkpoints.
-- The full original-delivery archive is preserved even when several albums are imported separately.
+Once the library copy and its backup verify, MIXIE clears the finished album from Review and organized staging. A shared download stays in the Inbox while it still contains unresolved music. Checksums, receipts, and a cleanup journal let MIXIE resume interrupted work.
 
 ## Planned DAP Sync
 
-For the HiFi Walker H2 running Rockbox, store every embedded picture in the device copy as JPEG. Convert embedded PNGs and other non-JPEG artwork during export, preserve each picture’s role, and write the corresponding JPEG format in the audio tag (`image/jpeg` where the tag uses MIME types). Reuse compatible JPEGs without re-encoding. The Music Library and its backups are read-only inputs to sync.
+For the HiFi Walker H2 running Rockbox, sync will embed every picture in the device copy as JPEG. It will convert PNGs and other formats, reuse compatible JPEGs, preserve each picture's role, and write the JPEG format into the audio tag (`image/jpeg` where applicable). The Music Library and its backups are read-only inputs.
 
-To verify this on the H2, sync a track with embedded PNG cover art, read the embedded JPEG back from the device copy, and check that the player displays the cover. Compare the source file’s checksum before and after sync.
-
-## Runtime files
-
-The hidden JSON ledgers, delivery manifests and recovery journals under `Scrubber` are excluded from Git. They must not be removed or relocated by source-tree maintenance. `docs/stress_test.txt` is a retained test fixture, not a command to run against live music.
-
-## Machine-local configuration
-
-`.mixie-settings.json` is untracked local state. It stores configurable Inbox and Music Library directories, terminal theme colors and the interactive post-ingest review timeout. Directories are resolved at process startup and changing either path requires restarting MIXIE. The configuration menu does not relocate existing music, backups, or recovery records. `.staging` and `.backups` intentionally remain inside the original Scrubber runtime root.
+To check device compatibility, sync a track with an embedded PNG, read back the JPEG from the device copy, and check that the H2 displays it. Compare the library file's checksum before and after sync.

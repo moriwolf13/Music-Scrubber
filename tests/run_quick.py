@@ -29,7 +29,7 @@ QUICK_MODULES = (
     "test_finalization_integration_stabilization.FinalizationIntegrationTests.test_main_archive_failure_keeps_queue_then_retries_without_second_import",
     "test_completion.CompletionTests.test_missing_key_does_not_start_automatic_cleanup",
     "test_review_evidence_20261123",
-    "test_thanksgiving_discovery_v5",
+    "test_named_release_discovery",
     "test_release_priority_v6_20261124",
     "test_residual_album_context_v7_20261124",
     "test_source_librarian_v8_20261124",

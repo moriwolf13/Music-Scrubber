@@ -1,33 +1,29 @@
 # Development
 
-## Working tree
+## Run the tests
 
-Run commands from the `Scrubber` directory. `mixie.py` is the entry point, and all implementation modules are in `src/`. The repository's parent directory is the default location for Music Library.
-
-Do not use the production library, Inbox, staging or archive folders as test fixtures. Isolated tests must have their own temporary workspace, HOME and synthetic provider responses.
-
-## Tests
+Run tests from the repository root using the [project environment](../README.md#install-and-launch). The runners copy the code and test data into a temporary directory with its own home, Inbox, staging area, and Music Library. Provider responses are supplied locally.
 
 ```sh
 .venv/bin/python -I -B tests/run_quick.py
 .venv/bin/python -I -B tests/run_isolated.py
 ```
 
-The quick suite covers commonly modified ingestion, review and recovery behavior. Run the complete suite before merging changes that affect source cleanup, ZIP integrity, import receipts or library commits. The runners maintain diagnostic logs and deliberately isolate test data.
-
-Check for unintended whitespace errors before committing:
+To run one module, pass its name to the isolated runner. For example, this runs the tests for finding releases by album name and matching a single track to a larger release.
 
 ```sh
-git diff --check
-git diff --cached --check
+.venv/bin/python -I -B tests/run_isolated.py test_named_release_discovery
 ```
 
-## Git hygiene
+The runner prints the path to its detailed log under `.mixie_logs/`. Use the full suite for changes to imports, archives, or source cleanup. Tests that need an optional local replay skip when the fixture is absent.
 
-The source repository should contain application code, dependencies, tests and maintainable documentation. It should not contain audio, downloaded ZIPs, backup archives, API keys, personal paths from operational logs or the JSON records generated during ingestion.
+## Where the code lives
 
-Review `git status --short` and `git diff --cached --name-only` before pushing. Verify that new files under `docs/` and `tests/` are fixtures or source documentation rather than production artifacts. Do not use `git push --force` to reconcile divergent branches.
+| Area | Entry points |
+| --- | --- |
+| Launch and desktop UI | [Launcher](../mixie.py), [Qt workstation](../src/mixie_qt.py), [review screen](../src/mixie_qt_review.py) |
+| Ingest and staging | [Ingest workflow](../src/mixie.py), [Inbox sorting](../src/sort.py), [album grouping](../src/mixie_staging.py) |
+| Matching and tags | [Audio fingerprints](../src/audio.py), [release lookup](../src/lookup.py), [tag reading and writing](../src/tag.py) |
+| Library and backups | [Library merge](../src/mixie_library_merge.py), [archive and cleanup](../src/mixie_finalizer.py), [library retest](../src/mixie_full_retest.py) |
 
-## Project notes
-
-Historical implementation reports and dated acceptance logs may remain in `docs/` as reference material. They are not a substitute for the current README, architecture description or fresh test results. Keep safety-focused code comments that explain why a check or invariant exists.
+Keep music, credentials, run logs, and local recovery records outside commits. Receipts and staging records belong to the running installation and may be needed to finish interrupted work.

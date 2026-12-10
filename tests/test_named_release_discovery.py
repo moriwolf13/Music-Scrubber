@@ -1,7 +1,4 @@
-"""Thanksgiving v5: source-safe, online-discovery and one-song partial gates.
-
-All test content is synthetic; the isolated runner forbids network and live data.
-"""
+"""Find releases by album name and check when a single track belongs to a larger release."""
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path

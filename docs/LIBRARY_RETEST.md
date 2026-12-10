@@ -1,59 +1,25 @@
-# Library Retest (verified snapshots)
+# Retest the Music Library
 
-Library Retest has two modes. In both modes, a **full SHA-256-verified Music
-Library ZIP** is published under `.backups/Library`, every file in the existing
-library is inventoried and rechecked, and the old library **and import history**
-are retained in a dated recovery folder outside `.backups`. No original archive
-receipt is required to protect the present library. The reset will not proceed
-with pending reviews, staged files, incomplete finalization, or insufficient
-storage. An interrupted reset is blocked until explicit recovery.
+A retest runs Auto-Ingest on a copy of the tagged Music Library. It includes the artwork and other files stored alongside the tracks. The library itself supplies the test input.
 
-## Default: original downloads already in Inbox
+## Start a retest
 
-Place the original downloaded ZIPs, folders or tracks in your configured Inbox
-**before** using Library Retest. The preview checks their files without changing
-them. On confirmation the original Inbox data remains untouched, while the prior
-Music Library is parked intact and runtime import receipts are reset. This mode
-allows a genuine retest of identification and tagging. It does not attempt to
-recreate downloads from the cleaned library.
+1. Choose **Workstation → Retest Music Library…**. The preview shows the track and file counts, the recovery ZIP path, the Inbox destination, and the space available.
+2. Type `RESET FOR RETEST` and choose **Back up & start retest**. MIXIE verifies a full-library ZIP and checks the fresh Inbox copy against the library's file checksums. It then sets aside the previous library, Inbox, staging folders, and review queue before starting Auto-Ingest.
+3. Open **Workstation → Library retest results** to see which tracks were imported, confirmed as duplicates, sent to Review, or left unaccounted for. The report also identifies failed verification and lists the other files preserved in the snapshot.
 
-Commands:
+## Restore the previous library
 
-```bash
-.venv/bin/python src/mixie_retest.py --preview-existing-inbox
-.venv/bin/python src/mixie_retest.py --prepare-existing-inbox 'RESET FOR RETEST'
-```
+Choose **Workstation → Restore previous library & pending work…** to put the previous library, Inbox, staging folders, and review queue back in place. MIXIE keeps the retest outputs in the recovery session. If you changed either storage path after the retest, select its original location in Settings before restoring.
 
-## Alternative: test using tagged library copies
+## Terminal commands
 
-In the GUI, check **Use tagged Library copies** to select this fallback. It
-requires an empty Inbox. The original library is backed up and verified in the
-same way, but copies of *already processed* music are placed into Inbox. This
-can test GUI workflow but cannot test untagged original identification.
+Run these from the repository root. The desktop starts Auto-Ingest after preparation. In the terminal, those are separate steps.
 
-```bash
-.venv/bin/python src/mixie_retest.py --preview-library
-.venv/bin/python src/mixie_retest.py --prepare-library 'RESET FOR RETEST'
-```
-
-## Historical strict original archive restoration
-
-The previous mode is retained for libraries with a full modern finalization
-ledger. It requires every original physical delivery to verify; this mode is
-**not** needed for the two library-protected options above.
-
-```bash
-.venv/bin/python src/mixie_retest.py --preview
-.venv/bin/python src/mixie_retest.py --prepare 'RESET FOR RETEST'
-```
-
-Recovery from an interrupted reset (only when the transaction marker exists):
-
-```bash
-.venv/bin/python src/mixie_retest.py --undo-interrupted 'UNDO INTERRUPTED RETEST'
-```
-
-Never manually remove the recovery marker or prior library. After a successful
-reset, previous library + receipts live in `.mixie-retest-sessions/`; the
-verified full-library ZIP lives in `.backups/Library/FullLibrary-*.zip`. Existing
-Originals and Library album ZIPs are never deleted by Retest.
+| Action | Command |
+| --- | --- |
+| Preview the retest | `.venv/bin/python src/mixie_retest.py --preview-full-library` |
+| Back up and prepare the fresh Inbox | `.venv/bin/python src/mixie_retest.py --prepare-full-library 'RESET FOR RETEST'` |
+| Scan the prepared Inbox | `.venv/bin/python mixie.py --auto-ingest` |
+| Read the results | `.venv/bin/python src/mixie_retest.py --retest-results` |
+| Restore the previous library and pending work | `.venv/bin/python src/mixie_retest.py --restore-full-library 'RESTORE PREVIOUS LIBRARY'` |
