@@ -10,6 +10,7 @@ from pathlib import Path
 import json
 import uuid
 import fcntl
+from contextvars import ContextVar
 from contextlib import contextmanager
 
 #Set safety limits for ZIP archives
@@ -19,8 +20,10 @@ MAX_ZIP_MEMBERS = 10_000
 #File routing
 script_folder = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 drive_folder = os.path.dirname(script_folder)
-inbox_folder = os.path.join(script_folder, constants.inbox_folder_name)
-music_library_folder = os.path.join(drive_folder, constants.library_folder_name)
+import mixie_config
+import mixie_progress as progress
+inbox_folder = str(mixie_config.storage_paths()["inbox"])
+music_library_folder = str(mixie_config.storage_paths()["music_library"])
 staging_folder = os.path.join(script_folder,constants.staging_folder_name)
 
 def _zip_member_hash(archive, member):
@@ -85,9 +88,9 @@ def _zip_members(archive, enforce_limits=False, *, case_sensitive=False):
     return canonical
 
 
-def check_zip_safety(archive, temp_folder, filename):
+def check_zip_safety(archive, temp_folder, filename, *, case_sensitive=False):
     root = os.path.abspath(temp_folder)
-    members = _zip_members(archive, enforce_limits=True)
+    members = _zip_members(archive, enforce_limits=True, case_sensitive=case_sensitive)
     for member in members:
         destination = os.path.abspath(os.path.join(root, member.filename))
         if os.path.commonpath((root, destination)) != root:
@@ -109,7 +112,7 @@ def _is_sha256(value):
             and all(character in "0123456789abcdef" for character in value))
 
 
-def _validate_payload_manifest(hashes):
+def _validate_payload_manifest(hashes, *, case_sensitive=False):
     if not isinstance(hashes, dict):
         raise ValueError("Invalid payload manifest.")
     spellings = {}
@@ -123,9 +126,9 @@ def _validate_payload_manifest(hashes):
         parts = relative.split("/")
         for length in range(1, len(parts) + 1):
             prefix = "/".join(parts[:length])
-            if spellings.setdefault(prefix.casefold(), prefix) != prefix:
+            if spellings.setdefault(prefix if case_sensitive else prefix.casefold(), prefix) != prefix:
                 raise ValueError("Case-insensitive payload path conflict.")
-        files.add(relative.casefold())
+        files.add(relative if case_sensitive else relative.casefold())
     for relative in files:
         parts = relative.split("/")
         if any("/".join(parts[:index]) in files for index in range(1, len(parts))):
@@ -178,6 +181,10 @@ def staging_import_name(source_name, source_kind):
     return f"{safe_path_part(stem)[:76]}--mixie-{suffix}"
 
 
+def _occurrence_id(checksum, payload):
+    return hashlib.sha256(json.dumps([checksum,payload],sort_keys=True).encode()).hexdigest()
+
+
 def _provenance_path(import_name, create=False):
     if not _safe_name(import_name):
         raise ValueError("Invalid import name.")
@@ -191,6 +198,32 @@ def _write_staging_provenance(import_name, record):
     path = _provenance_path(import_name, create=True)
     _atomic_json(path, record)
     _sync_directory(path.parent.parent)
+    if (Path(script_folder)/".mixie_state"/"current-library-retest.json").is_file():
+        import mixie_full_retest
+        mixie_full_retest.bind(record)
+
+
+def original_store(*, create=False):
+    return _safe_directory(Path(script_folder) / '.staging-provenance' / 'original-drops',
+                           create=create, missing_ok=not create)
+
+
+def delivery_folder(record):
+    name = record['import_name']
+    if not _safe_name(name):
+        raise ValueError('Invalid source snapshot name.')
+    root = original_store() if record.get('album_storage') == 'private' else _safe_directory(staging_folder)
+    return root / name
+
+
+def clean_album_layout():
+    path = Path(script_folder) / '.mixie_state' / 'installers' / 'album-folders-20261125' / 'install.json'
+    if not os.path.lexists(path):
+        return False
+    _safe_directory(path.parent)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Invalid album-folder installer receipt.')
+    return json.loads(path.read_bytes()).get('phase') == 'installed'
 
 
 def _legacy_adoption_path(import_name):
@@ -223,6 +256,10 @@ def staging_provenance(import_name, *, verify_payload=True):
     """
     if not _safe_name(import_name) or import_name.startswith(".mixie-pending-"):
         raise ValueError("Pending or invalid staged import.")
+    import mixie_staging
+    album = mixie_staging.provenance(import_name, verify_payload=verify_payload)
+    if album is not None:
+        return album
     path = _provenance_path(import_name)
     adoption = _legacy_adoption(import_name)
     if path.is_symlink():
@@ -249,14 +286,22 @@ def staging_provenance(import_name, *, verify_payload=True):
     adopted = (record.get("adopted_legacy") is True and "--mixie-" not in import_name
                and legacy_name == import_name and adoption is not None
                and adoption["source_name"] == source_name and adoption["source_kind"] == kind)
+    alternate = record.get('occurrence_id')
+    expected_name = staging_import_name(source_name, kind) if _safe_name(source_name) and kind in ('zip','file','directory') else None
+    if alternate is not None:
+        if not _is_sha256(alternate) or alternate != _occurrence_id(checksum, hashes) or expected_name is None:
+            raise ValueError('Invalid download occurrence identity.')
+        expected_name += '-' + alternate[:16]
     if (
         record.get("version") != 1 or record.get("kind") != "staged_import"
         or record.get("import_name") != import_name
         or not _safe_name(source_name) or kind not in ("directory", "zip", "file")
-        or (staging_import_name(source_name, kind) != import_name and not adopted)
+        or (expected_name != import_name and not adopted)
         or (adoption is not None and not adopted)
         or not isinstance(transaction, str) or len(transaction) != 32
         or any(character not in "0123456789abcdef" for character in transaction)
+        or record.get("album_storage") not in (None, "private")
+        or (record.get("album_storage") == "private" and record.get("album_organization") is not True)
         or not isinstance(hashes, dict) or not hashes
         or (kind == "directory" and checksum is not None)
         or (kind != "directory" and not _is_sha256(checksum))
@@ -264,7 +309,10 @@ def staging_provenance(import_name, *, verify_payload=True):
         or (kind == "file" and Path(source_name).suffix.lower() not in constants.music_file_types)
     ):
         raise ValueError("Invalid staged-import provenance.")
-    _validate_payload_manifest(hashes)
+    _validate_payload_manifest(hashes, case_sensitive=record.get('album_organization') is True)
+    if 'staging_input' in record and (not _safe_name(record['staging_input'])
+            or source_name != 'stage-only-' + transaction or kind != 'directory'):
+        raise ValueError('Invalid staging-only source identity.')
     duplicates = record.get("duplicate_zip_entries", [])
     if (not isinstance(duplicates, list) or any(not isinstance(name, str) for name in duplicates)
             or duplicates != sorted(set(duplicates))
@@ -273,7 +321,7 @@ def staging_provenance(import_name, *, verify_payload=True):
             or (duplicates and kind != "zip")):
         raise ValueError("Invalid duplicate ZIP provenance.")
     if verify_payload:
-        stage = _safe_directory(Path(staging_folder) / import_name)
+        stage = _safe_directory(delivery_folder(record))
         if file_manifest(stage) != hashes:
             raise RuntimeError("Staged payload changed since commit.")
     return record
@@ -294,35 +342,35 @@ def committed_staging_imports():
     return [path for path in sorted(root.iterdir()) if is_committed_stage(path)]
 
 
-def _source_snapshot(source):
+def _source_snapshot(source, *, case_sensitive=False):
     source = Path(source)
     _safe_directory(source.parent)
     if source.is_symlink():
         raise ValueError("Symbolic link in import source.")
     if source.is_dir():
         payload = file_manifest(_safe_directory(source))
-        _validate_payload_manifest(payload)
+        _validate_payload_manifest(payload, case_sensitive=case_sensitive)
         return "directory", None, payload
     if not source.is_file():
         raise ValueError("Unsupported import source.")
     checksum = file_checksum(source).hex()
     if source.suffix.lower() == ".zip":
         with zipfile.ZipFile(source) as saved:
-            check_zip_safety(saved, staging_folder, source.name)
+            check_zip_safety(saved, staging_folder, source.name, case_sensitive=case_sensitive)
         payload = zip_manifest(source)
-        _validate_payload_manifest(payload)
+        _validate_payload_manifest(payload, case_sensitive=case_sensitive)
         if file_checksum(source).hex() != checksum:
             raise RuntimeError("Original ZIP changed during verification.")
         return "zip", checksum, payload
     if source.suffix.lower() in constants.music_file_types:
         payload = {source.name: checksum}
-        _validate_payload_manifest(payload)
+        _validate_payload_manifest(payload, case_sensitive=case_sensitive)
         return "file", checksum, payload
     raise ValueError("Unsupported import source.")
 
 
 def _verify_provenance_source(record, source):
-    kind, checksum, payload = _source_snapshot(source)
+    kind, checksum, payload = _source_snapshot(source, case_sensitive=record.get('album_organization') is True)
     if (
         Path(source).name != record["source_name"] or kind != record["source_kind"]
         or checksum != record["source_sha256"] or payload != record["payload_hashes"]
@@ -408,22 +456,77 @@ def _staging_lock():
         os.close(descriptor)
 
 # Process new music imports from the Inbox
+class StagedImports(list):
+    """Staged paths, with independent reasons for deliveries that never reached scanning."""
+
+    def __init__(self):
+        super().__init__()
+        self.deferred = []
+        self.live_sources = set()
+        self.current_downloads = {}
+
+    def accept_inbox(self, source, name):
+        self.live_sources.add(name)
+        self.current_downloads[source.name] = name
+
+    def defer(self, reason):
+        self.deferred.append(reason)
+        print(reason)
+
+
+_album_intake = ContextVar("mixie_album_intake", default=False)
+
+
+def stage_for_ingest(*, organize):
+    mode = Path(script_folder) / '.mixie_state' / 'installers' / 'album-staging-20261125' / 'staging-mode.json'
+    if organize and os.path.lexists(mode):
+        _safe_directory(mode.parent)
+        if mode.is_symlink() or not mode.is_file():
+            raise ValueError('Unsafe staging-mode setting.')
+        value = json.loads(mode.read_bytes())
+        if value not in ('albums', 'original'):
+            raise ValueError('Unknown staging-mode setting.')
+        organize = value == 'albums'
+    if clean_album_layout():
+        print(f"{'Offline album folders' if organize else 'Original download layout'}: {staging_folder}")
+    token = _album_intake.set(organize)
+    try:
+        return sort_inbox()
+    finally:
+        _album_intake.reset(token)
+
+
 def sort_inbox():
+    organize = _album_intake.get()
     _safe_directory(inbox_folder, create=True)
     _safe_directory(staging_folder, create=True)
     with _staging_lock():
-        return _sort_inbox_locked()
+        import mixie_live_staging
+        mixie_live_staging.resume()
+        staged = _sort_inbox_locked(organize=organize)
+        import mixie_staging
+        if organize or mixie_staging.records():
+            mixie_staging.organize(staged, adopt_unmanaged=organize and clean_album_layout())
+        if organize and clean_album_layout():
+            mixie_staging.update_browser(staged)
+        return staged
 
 
-def _sort_inbox_locked():
+def _sort_inbox_locked(*, organize=False):
+    import mixie_staging
+    if os.path.lexists(Path(script_folder) / ".mixie-retest-in-progress.json"):
+        raise RuntimeError("Library retest recovery is unfinished; Inbox staging is blocked.")
     staging = _safe_directory(staging_folder)
-    if any(path.name.startswith(".mixie-pending-") for path in staging.iterdir()):
+    private_root = original_store()
+    roots = (staging, private_root) if private_root.is_dir() else (staging,)
+    if any(path.name.startswith(".mixie-pending-") for base in roots for path in base.iterdir()):
         raise RuntimeError("Pending staging import requires recovery before ingestion.")
     backup = _safe_directory(Path(script_folder) / constants.backup_folder_name, missing_ok=True)
     # A prepared finalizer may already hold part of a delivery outside Inbox.
     # Do not create a new occurrence until explicit authorized recovery finishes.
     import mixie_finalizer
-    if os.path.lexists(backup / mixie_finalizer.LEDGER_NAME) and mixie_finalizer._state()['active'] is not None:
+    import mixie_archive_layout as layout
+    if os.path.lexists(layout.ledger(backup)) and mixie_finalizer._state()['active'] is not None:
         raise RuntimeError("Pending finalization cleanup requires authorized recovery before staging new imports.")
     quarantine = _safe_directory(backup / ".cleanup-quarantine", missing_ok=True)
     if quarantine.exists() and any(
@@ -432,51 +535,100 @@ def _sort_inbox_locked():
     ):
         raise RuntimeError("Pending cleanup requires recovery before staging new imports.")
 
-    staged_imports = []
+    staged_imports = StagedImports()
+    clean = organize and clean_album_layout()
+    mixie_staging.resume_source_moves()
+    if clean:
+        mixie_staging._finish_replan()
+        mixie_staging.collect_older_sources(staged_imports)
+    adopted = False
+    organized_names = mixie_staging.records()
+    case_sensitive = False
+    if organize:
+        with tempfile.TemporaryDirectory(dir=staging) as probe:
+            (Path(probe) / "test").touch()
+            case_sensitive = not (Path(probe) / "TEST").exists()
+    retest_extras = set()
+    if (Path(script_folder)/'.mixie_state'/'current-library-retest.json').is_file():
+        import mixie_retest_report
+        retest_extras = mixie_retest_report.extra_inputs()
     for source in sorted(Path(inbox_folder).iterdir()):
+        if source.name in retest_extras:
+            continue
         if source.is_symlink():
-            print(f"Skipping symbolic link: {source.name}")
+            staged_imports.defer(f"Skipping symbolic link: {source.name}")
             continue
         if not (source.is_dir() or (source.is_file() and
                 source.suffix.lower() in (".zip", *constants.music_file_types))):
-            print(f"Unsupported Inbox item: {source.name}")
+            staged_imports.defer(f"Unsupported Inbox item: {source.name}")
             continue
         pending = None
         try:
-            kind, checksum, payload = _source_snapshot(source)
+            kind, checksum, payload = _source_snapshot(source, case_sensitive=case_sensitive)
             name = staging_import_name(source.name, kind)
-            destination = staging / name
+            private = original_store() / name
+            public = staging / name
+            if os.path.lexists(private) and os.path.lexists(public):
+                raise ValueError('Two source snapshots have the same import name.')
+            destination = private if os.path.lexists(private) or (clean and not os.path.lexists(public)) else public
             legacy_name = source.stem if kind == "zip" else source.name
             legacy = staging / legacy_name
-            if os.path.lexists(legacy):
+            if os.path.lexists(legacy) and legacy_name not in organized_names and not mixie_staging.browser_alias(legacy):
                 previous = staging_provenance(legacy_name)
-                if previous is None:
+                if previous is None and (not clean or (legacy.is_dir() and not legacy.is_symlink()
+                                                       and file_manifest(legacy) == payload)):
                     if "--mixie-" in legacy_name or legacy_name.startswith(".mixie-"):
                         raise ValueError("Unproven managed staging destination requires recovery.")
                     staged_imports.append(_adopt_legacy_stage(source, legacy, kind, checksum, payload))
+                    staged_imports.accept_inbox(source, legacy_name)
+                    adopted = True
                     print(f"Verified and adopted unchanged legacy stage: {source.name} -> {legacy_name}")
                     continue
-                if (previous["source_name"], previous["source_kind"]) == (source.name, kind):
+                if previous and (previous["source_name"], previous["source_kind"]) == (source.name, kind):
                     _verify_provenance_source(previous, source)
+                    staged_imports.accept_inbox(source, legacy_name)
                     print(f"Verified unchanged staged import: {source.name}")
                     continue
                 # A proven different source (e.g. directory versus ZIP) gets its
                 # own managed delivery, never somebody else's legacy authority.
+            # An adopted pre-management folder may already have been shelved by its original name.
+            if legacy_name != name and os.path.lexists(original_store() / legacy_name) and os.path.lexists(_legacy_adoption_path(legacy_name)):
+                previous = staging_provenance(legacy_name)
+                if previous and (previous['source_name'], previous['source_kind']) == (source.name, kind):
+                    _verify_provenance_source(previous, source)
+                    staged_imports.accept_inbox(source, legacy_name)
+                    print(f"Verified unchanged staged import: {source.name}")
+                    continue
+            occurrence = None
+            if clean and os.path.lexists(destination):
+                old = staging_provenance(name, verify_payload=False)
+                if old and (old['payload_hashes'] != payload or old['source_sha256'] != checksum):
+                    occurrence = _occurrence_id(checksum,payload)
+                    name += '-' + occurrence[:16]
+                    private = original_store() / name
+                    destination = private
             if os.path.lexists(destination):
                 record = staging_provenance(name)
                 _verify_provenance_source(record, source)
+                staged_imports.accept_inbox(source, name)
+                if (Path(script_folder)/".mixie_state"/"current-library-retest.json").is_file():
+                    import mixie_full_retest
+                    mixie_full_retest.bind(record)
                 print(f"Verified unchanged staged import: {source.name}")
                 continue
             # An interrupted metadata commit must not be overwritten on retry.
             if os.path.lexists(_provenance_path(name)):
                 staging_provenance(name, verify_payload=False)
+            if organize and kind == 'directory' and not payload:
+                continue
             if not payload or not any(Path(relative).suffix.lower() in constants.music_file_types
                                       for relative in payload):
                 raise ValueError("No supported music files found.")
-            pending = Path(tempfile.mkdtemp(prefix=".mixie-pending-", dir=staging))
+            target_root = original_store(create=True) if destination == private else staging
+            pending = Path(tempfile.mkdtemp(prefix=".mixie-pending-", dir=target_root))
             if kind == "zip":
                 with zipfile.ZipFile(source) as saved:
-                    members = check_zip_safety(saved, pending, source.name)
+                    members = check_zip_safety(saved, pending, source.name, case_sensitive=case_sensitive)
                     saved.extractall(pending, members=members)
             elif kind == "directory":
                 shutil.copytree(source, pending, dirs_exist_ok=True)
@@ -485,12 +637,19 @@ def _sort_inbox_locked():
             if file_manifest(pending) != payload:
                 raise RuntimeError("Staged copy differs from original download.")
             record = _staging_record(source, name, kind, checksum, payload)
+            if occurrence:
+                record['occurrence_id'] = occurrence
+            if organize:
+                record['album_organization'] = True
+            if destination == private:
+                record['album_storage'] = 'private'
             _verify_provenance_source(record, source)
             _sync_payload(pending, payload)
             _write_staging_provenance(name, record)
             if os.path.lexists(destination):
                 raise FileExistsError(destination)
             pending.rename(destination)
+            _sync_directory(destination.parent)
             _sync_directory(staging)
             if file_manifest(destination) != payload:
                 raise RuntimeError("Staged payload changed before commit.")
@@ -498,13 +657,20 @@ def _sort_inbox_locked():
             record = {**record, "state": "committed"}
             _write_staging_provenance(name, record)
             staged_imports.append(str(destination))
-            print(f"Successfully staged: {source.name} -> {name}")
+            staged_imports.accept_inbox(source, name)
+            if clean:
+                print(f"Read original download: {source.name}")
+            else:
+                print(f"Successfully staged: {source.name} -> {name}")
         except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, zipfile.LargeZipFile) as error:
-            print(f"Import deferred: {source.name} - {error}")
+            staged_imports.defer(f"Import deferred: {source.name} - {error}")
         finally:
             # Never remove a published payload, even if its commit record failed.
             if pending is not None and pending.exists():
                 shutil.rmtree(pending)
+    if clean and adopted:
+        # A pre-management plain directory may just have acquired verifiable provenance.
+        mixie_staging.collect_older_sources(staged_imports)
     print(f"Staging complete: {len(staged_imports)} imports")
     return staged_imports
 
@@ -531,7 +697,11 @@ def safe_path_part(value):
     reserved.update(f"LPT{i}" for i in range(1, 10))
     if name.split(".")[0].upper() in reserved:
         name = "_" + name
-    return name[:100].rstrip(" .")
+    encoded = name.encode("utf-8")
+    if len(name) > 100 or len(encoded) > 186:
+        prefix = name[:80].encode("utf-8")[:160].decode("utf-8", errors="ignore").rstrip(" .")
+        return prefix + "--" + hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:12]
+    return name
 
 # Read disc numbers such as 1, "1", or "1/2"
 def parse_disc_info(value):
@@ -567,6 +737,16 @@ def _file_identity(attributes):
 
 # Calculate a stable regular file's checksum without following a leaf symlink.
 def file_checksum(path):
+    if progress.enabled() and progress.current() is None:
+        with progress.phase('Checking file',1,os.stat(path,follow_symlinks=False).st_size) as meter:
+            meter.begin(Path(path).name)
+            digest = _checksum_stream(path)
+            meter.done()
+            return digest
+    return _checksum_stream(path)
+
+
+def _checksum_stream(path):
     checksum = hashlib.sha256()
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                          | getattr(os, "O_NONBLOCK", 0))
@@ -574,8 +754,11 @@ def file_checksum(path):
         before = os.fstat(file.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise ValueError(f"Unsupported file: {path}")
+        meter = progress.current()
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
             checksum.update(chunk)
+            if meter:
+                meter.advance(len(chunk))
         if _file_identity(os.fstat(file.fileno())) != _file_identity(before):
             raise RuntimeError(f"File changed during hashing: {path}")
     return checksum.digest()
@@ -717,6 +900,22 @@ def scan_import_assets(import_folder):
     return assets
 
 # Plan where verified album artwork and extras belong
+def filing_directory(parent, label):
+    """Use one existing spelling on disk while keeping the verified spelling in the tags."""
+    parent = Path(parent)
+    name = safe_path_part(label)
+    if parent.is_dir():
+        matches = [p for p in parent.iterdir() if p.name.casefold() == name.casefold()]
+        if len(matches)>1:
+            raise ValueError('Multiple library folders differ only in spelling: ' + ', '.join(sorted(p.name for p in matches)))
+        if matches:
+            match = matches[0]
+            if match.is_symlink() or not match.is_dir():
+                raise ValueError(f'Unsafe library folder: {match}')
+            return match
+    return parent / name
+
+
 def plan_album_assets(verified_assets, source_root):
     planned_assets = []
     seen_destination_sources = {}
@@ -749,11 +948,8 @@ def plan_album_assets(verified_assets, source_root):
             raise ValueError("Unsafe asset path")
         album = safe_path_part(asset["album"])
         folder_album = safe_path_part(asset.get("folder_album") or asset["album"])
-        album_folder = os.path.join(
-            music_library_folder,
-            safe_path_part(asset["album_artist"]),
-            folder_album
-        )
+        artist_folder = filing_directory(music_library_folder, asset["album_artist"])
+        album_folder = filing_directory(artist_folder, folder_album)
 
         # Source may already be organized in a library extras folder.
         # Strip precisely one redundant album extras prefix.
@@ -822,8 +1018,8 @@ def plan_library_sort(verified_tracks, approved=False, source_root=None, check_e
 
     planned_tracks = []
 
-    # Track destinations we've already planned
-    planned_destinations = set()
+    style = mixie_config.load()['filename_format']
+    groups = {}
     for track in verified_tracks:
 
         # Information required to organize a track
@@ -836,7 +1032,7 @@ def plan_library_sort(verified_tracks, approved=False, source_root=None, check_e
         )
         missing_fields = [
             field for field in required_fields
-            if not track.get(field)
+            if not track.get(field) and not (field == "track_number" and track.get("unknown_position") is True)
         ]
         if missing_fields:
             print(f"Incomplete track metadata: {missing_fields}")
@@ -853,8 +1049,9 @@ def plan_library_sort(verified_tracks, approved=False, source_root=None, check_e
             number = track["track_number"]
             if isinstance(number, (tuple, list)):
                 number = number[0]
-            number = int(str(number).split("/", 1)[0])
-            if number < 1:
+            number = (None if track.get("unknown_position") is True and number is None
+                      else int(str(number).split("/", 1)[0]))
+            if number is not None and number < 1:
                 raise ValueError("Invalid track number")
 
             # Preserve the original audio format
@@ -863,12 +1060,8 @@ def plan_library_sort(verified_tracks, approved=False, source_root=None, check_e
                 raise ValueError("Unsupported audio format")
 
             # Build the final library destination
-            destination_folder = os.path.join(
-                drive_folder,
-                constants.library_folder_name,
-                safe_path_part(track["album_artist"]),
-                safe_path_part(track.get("folder_album") or track["album"])
-            )
+            artist_folder = filing_directory(music_library_folder, track["album_artist"])
+            destination_folder = filing_directory(artist_folder, track.get("folder_album") or track["album"])
 
             # Check whether this album needs disc folders
             album_key = (
@@ -887,10 +1080,9 @@ def plan_library_sort(verified_tracks, approved=False, source_root=None, check_e
                     destination_folder,
                     f"Disc {disc}"
                 )
-            filename = (
-                f"{number:02d} - "
-                f"{safe_path_part(track['title'])}{extension}"
-            )
+            stem = mixie_config.track_stem(style, track.get('artist') or track['album_artist'],
+                                           track['album'], number, track['title'])
+            filename = safe_path_part(stem) + extension
             destination = os.path.join(destination_folder, filename)
         except (OSError, ValueError, TypeError, IndexError) as error:
             print(f"Cannot organize track: {error}")
@@ -899,11 +1091,29 @@ def plan_library_sort(verified_tracks, approved=False, source_root=None, check_e
         # Compare paths without case sensitivity
         destination_key = os.path.normpath(destination).casefold()
 
-        # Check for collisions within the current sorting plan
-        if destination_key in planned_destinations:
-            print(f"Duplicate destination: {destination}")
-            continue
+        groups.setdefault(destination_key, []).append((len(planned_tracks), number))
+        planned_tracks.append({**track, "source": source_path, "destination": destination})
 
+    # Resolve every member of a collision together, independently of scan order.
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        positions = {number for _, number in group}
+        if None in positions or len(positions) != len(group):
+            raise ValueError('Filename collision needs review: choose distinct track numbers for ' +
+                             ', '.join(Path(planned_tracks[i]['source']).name for i, _ in group))
+        for i, number in group:
+            path = Path(planned_tracks[i]['destination'])
+            planned_tracks[i]['destination'] = str(path.with_name(f'{path.stem} ({number:02d}){path.suffix}'))
+
+    seen = set()
+    for row in planned_tracks:
+        destination = row['destination']
+        destination_folder, filename = os.path.split(destination)
+        key = os.path.normpath(destination).casefold()
+        if key in seen:
+            raise ValueError(f'Filename collision needs review: {filename}')
+        seen.add(key)
         # Check for files already in the library
         if check_existing and os.path.isdir(destination_folder):
             existing_files = {
@@ -912,15 +1122,7 @@ def plan_library_sort(verified_tracks, approved=False, source_root=None, check_e
             }
             if filename.casefold() in existing_files:
                 print(f"Already exists in library: {destination}")
-                continue
-
-        # Reserve this destination
-        planned_destinations.add(destination_key)
-        planned_tracks.append({
-            **track,
-            "source": source_path,
-            "destination": destination
-        })
+                return []
         print(f"Planned: {destination}")
 
     # Never approve an incomplete sorting plan
@@ -1155,6 +1357,7 @@ def file_manifest(folder):
     manifest = {}
     identities = {}
 
+    files = []
     def visit(directory):
         before = directory.stat(follow_symlinks=False)
         if not stat.S_ISDIR(before.st_mode):
@@ -1167,11 +1370,19 @@ def file_manifest(folder):
                 visit(path)
             elif stat.S_ISREG(attributes.st_mode):
                 identities[path] = _file_identity(attributes)
-                manifest[path.relative_to(root).as_posix()] = file_checksum(path).hex()
+                files.append((path, attributes.st_size))
             else:
                 raise ValueError(f"Symbolic link or unsupported file: {path}")
 
     visit(root)
+    with progress.phase('Checking files', len(files), sum(size for _,size in files)) as meter:
+        for path, _ in files:
+            name = path.relative_to(root).as_posix()
+            if meter:
+                meter.begin(name)
+            manifest[name] = file_checksum(path).hex()
+            if meter:
+                meter.done()
     # This evidence is local to this call; it is never a persistent stat cache.
     for path, expected in identities.items():
         if _file_identity(path.stat(follow_symlinks=False)) != expected:
@@ -1183,14 +1394,20 @@ def file_manifest(folder):
 def zip_manifest(path):
     result = {}
     with zipfile.ZipFile(path) as saved:
-        for member in _zip_members(saved, case_sensitive=True):
-            if member.is_dir():
-                continue
-            digest = hashlib.sha256()
-            with saved.open(member) as source:
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            result[member.filename] = digest.hexdigest()
+        members = [m for m in _zip_members(saved, case_sensitive=True) if not m.is_dir()]
+        with progress.phase('Reading back ZIP', len(members), sum(m.file_size for m in members)) as meter:
+            for member in members:
+                digest = hashlib.sha256()
+                if meter:
+                    meter.begin(member.filename)
+                with saved.open(member) as source:
+                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                        if meter:
+                            meter.advance(len(chunk))
+                result[member.filename] = digest.hexdigest()
+                if meter:
+                    meter.done()
     return result
 
 # Find fully completed source imports

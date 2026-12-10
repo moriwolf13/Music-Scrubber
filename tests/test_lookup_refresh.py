@@ -74,7 +74,7 @@ class LookupRefreshTests(WorkspaceCase):
     def respond(self, provider, identifier, **options):
         self.calls.append((provider.__name__, identifier, deepcopy(options)))
         if provider is lookup.musicbrainzngs.get_release_by_id and identifier in self.responses:
-            self.assertIn(options, ({"includes": ["recordings"]}, {"includes": ["artists", "release-groups"]}))
+            self.assertIn(options, ({"includes": ["recordings", "artist-credits"]}, {"includes": ["artists", "release-groups"]}))
             response = self.responses[identifier]
             if isinstance(response, Exception):
                 raise response
@@ -86,7 +86,7 @@ class LookupRefreshTests(WorkspaceCase):
         raise AssertionError(f"Unexpected MusicBrainz transport request: {provider.__name__} {identifier} {options}")
 
     def tracklist_calls(self, identifier="release-a"):
-        return [call for call in self.calls if call == ("get_release_by_id", identifier, {"includes": ["recordings"]})]
+        return [call for call in self.calls if call == ("get_release_by_id", identifier, {"includes": ["recordings", "artist-credits"]})]
 
     def choose(self, answers):
         self.issue.update(source_fingerprint=self.fingerprint, interpretation=deepcopy(self.draft))
@@ -206,7 +206,7 @@ class LookupRefreshTests(WorkspaceCase):
         draft = self.issue["interpretation"]
         self.assertEqual(draft["release_tracks"][0]["recording_id"], "rec-version-b")
         # Choosing a release must not silently remap the existing recording choice.
-        self.assertEqual(draft["tracks"][self.issue["tracks"][0]]["recording_id"], "rec-a")
+        self.assertNotIn(self.issue["tracks"][0], draft["tracks"])
         self.assertEqual(draft["status"], "draft")
         self.assertEqual(len(self.tracklist_calls()), 2)
 

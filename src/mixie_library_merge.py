@@ -1,10 +1,8 @@
-"""Receipt-aware, non-destructive reuse of the same *encoded audio* in the library.
+"""Merge library destinations for verified imports and approved reviews.
 
-Only independently verified automated plans may opt in.  This module never
-uses acoustic fingerprints, names or metadata as proof of duplicate bytes.
-An encoded stream comparison excludes artwork and tags while preserving the
-actual audio packets; any uncertain comparison stays a collision requiring
-review. All replaced library files receive a durable, checksum-verified backup.
+Incoming files with identical encoded audio can supply corrected tags. A reviewed
+collision between different encodes may reuse a library file when its decoded
+samples match exactly. Replacements receive a checksum-verified recovery copy.
 """
 from __future__ import annotations
 
@@ -65,6 +63,12 @@ def _preserves_extra_tags(source, destination):
         return False
     if original is None or proposed is None:
         return False
+    import mixie_artwork
+    from collections import Counter
+    old = Counter(mixie_artwork.picture_inventory(original))
+    new = Counter(mixie_artwork.picture_inventory(proposed))
+    if old - new or mixie_artwork.cover_frames(mixie_artwork.pictures(original)) and old != new:
+        return False
     managed = {'artist','albumartist','album','title','date','genre',
                'tracknumber','tracktotal','totaltracks','discnumber','disctotal','totaldiscs'}
     if original.__class__.__name__ == 'FLAC':
@@ -93,6 +97,65 @@ def _preserves_extra_tags(source, destination):
     return False
 
 
+def prepare_existing_cover_merge(source, dest, working, *, protected):
+    """Retag a verified identical library stream while retaining its own embedded art and annotations."""
+    import tag
+    import mixie_artwork as art
+    from mutagen.flac import FLAC
+    from mutagen.id3 import ID3
+    if not dest.exists() or dest.is_symlink() or protected(dest):
+        return None
+    existing, desired = File(dest), File(source)
+    if type(existing) is not type(desired):
+        return None
+    old_pics = art.picture_inventory(existing)
+    if not old_pics or old_pics == art.picture_inventory(desired):
+        return None
+    if not isinstance(existing, FLAC) and not isinstance(existing.tags, ID3):
+        return None
+    fields = ('title','artist','album_artist','album','track_number','track_total','disc_number','disc_total')
+    old_meta, new_meta = tag.read_track_metadata(dest), tag.read_track_metadata(source)
+    changed = [f for f in fields if old_meta[f] != new_meta[f]]
+    needs_front = not art.cover_frames(art.pictures(existing))
+    if not changed and not needs_front:
+        return None
+    before = sort.file_checksum(dest).hex()
+    if not identical_encoded_audio(source,dest):
+        raise ValueError(f'Existing library recording differs at {dest.name}.')
+    with tempfile.NamedTemporaryFile(dir=working, prefix='library-tags-', suffix=dest.suffix, delete=False) as tmp:
+        output = Path(tmp.name)
+    shutil.copyfile(dest,output)
+    if sort.file_checksum(output).hex() != before:
+        raise ValueError('The library track changed while preparing tag corrections.')
+    target = File(output)
+    if isinstance(target, FLAC):
+        for field in ('title','artist','albumartist','album','tracknumber','tracktotal','totaltracks',
+                      'discnumber','disctotal','totaldiscs'):
+            if field in desired:
+                target[field] = list(desired[field])
+            else:
+                target.pop(field,None)
+    else:
+        for field in ('TIT2','TPE1','TPE2','TALB','TRCK','TPOS'):
+            target.tags.setall(field,desired.tags.getall(field))
+    target.save()
+    fronts = art.cover_frames(art.pictures(desired))
+    if not fronts:
+        raise ValueError('Working-copy cover missing during library comparison.')
+    # Existing covers can be untyped or nonstandard. Only the missing-cover
+    # path needs a reusable JPEG/PNG and will decode the selected donor.
+    donor = {}
+    if needs_front:
+        data, mime = art.normalized_image(fronts[0].data)
+        donor = {'data':data, 'mime':mime}
+    tag.preserve_or_fill_cover(dest,output,working,donor)
+    actual = tag.read_track_metadata(output)
+    if any(actual[f] != new_meta[f] for f in fields) or not identical_encoded_audio(output,dest):
+        raise ValueError('Library tag corrections failed readback on the existing recording.')
+    return {'source':str(output),'before':before,'after':sort.file_checksum(output).hex(),
+            'fields':changed+(['front cover'] if needs_front else [])}
+
+
 def identical_encoded_audio(a, b):
     """Require identical compressed audio and stream format, not just similar music."""
     a, b = Path(a), Path(b)
@@ -110,6 +173,7 @@ def _atomic_restore(destination, source, expected):
     fd, temp = tempfile.mkstemp(prefix='.mixie-restore-', dir=destination.parent)
     try:
         with os.fdopen(fd, 'wb') as stream, Path(source).open('rb') as previous:
+            os.fchmod(stream.fileno(), stat.S_IMODE(destination.stat().st_mode) & 0o777)
             shutil.copyfileobj(previous, stream)
             stream.flush()
             os.fsync(stream.fileno())
@@ -145,6 +209,8 @@ class MergeResult:
                 _atomic_restore(name, original, digest)
         for created in reversed(self.created):
             if Path(created).is_file() and not Path(created).is_symlink():
+                if created in self._new_hashes and sort.file_checksum(created) != self._new_hashes[created]:
+                    raise RuntimeError('A newly published file changed before rollback.')
                 Path(created).unlink()
 
 
@@ -152,7 +218,7 @@ def _durable_backup(replacements):
     """Back up exact old library bytes, preserving the backups after success."""
     if not replacements:
         return None, {}
-    root = archive._backup_root()
+    root = archive._operational_backup('merge-recovery')
     scratch = Path(tempfile.mkdtemp(prefix='.mixie-upgrade-preparing-', dir=root))
     saved = {}
     try:
@@ -191,8 +257,15 @@ def _durable_backup(replacements):
         raise
 
 
+class LibraryAudioConflict(FileExistsError):
+    def __init__(self, source, destination):
+        self.incoming = str(source)
+        self.destination = str(destination)
+        super().__init__(f'Different audio already exists: {destination}')
+
+
 def commit_verified_audio_plan(plan, audio_destinations, protected=None,
-                               *, allow_stale_receipt_reuse=False):
+                               *, allow_stale_receipt_reuse=False, purchase_reuse=None, purchase_repairs=None, preview=False, reviewed_audio=False):
     """Commit verified work; harmless tag deltas no longer duplicate audio.
 
     protected: destination -> expected SHA256(s) from existing completion receipts.
@@ -227,46 +300,51 @@ def commit_verified_audio_plan(plan, audio_destinations, protected=None,
             raise FileExistsError(f'Unsafe destination: {dest}')
         newhash, oldhash = sort.file_checksum(source), sort.file_checksum(dest)
         expected = set(protected.get(str(dest), ()))
-        if expected and expected != {oldhash.hex()}:
-            # Historical archive-backed receipts can lag user-edited tags.
-            # Import-first mode may retain the existing file, but NEVER replace
-            # mismatched receipt bytes or declare the old receipt current.
-            if not allow_stale_receipt_reuse:
-                raise RuntimeError(f'Existing completed receipt disagrees with library: {dest}')
-            if str(dest) in audio_destinations:
-                if not identical_encoded_audio(source, dest):
-                    raise RuntimeError(f'Existing completed receipt disagrees with audio: {dest}')
-                reuse_audio.append(str(dest))
-            else:
-                # Non-audio artwork/extras are preserved as-is. A new receipt
-                # records their live checksums, not the stale historical value.
-                reuse_assets.append(str(dest))
+        if purchase_repairs and str(dest) in purchase_repairs:
+            repair = purchase_repairs[str(dest)]
+            prepared = Path(repair['source'])
+            if (expected or str(dest) not in audio_destinations or oldhash.hex() != repair['before']
+                    or prepared.is_symlink() or sort.file_checksum(prepared).hex() != repair['after']
+                    or not identical_encoded_audio(dest, prepared)):
+                raise ValueError('The verified library metadata repair is stale.')
+            replacements.append(({**item,'source':str(prepared)},oldhash))
             continue
-        if newhash == oldhash:
+        if purchase_reuse and str(dest) in purchase_reuse:
+            if str(dest) not in audio_destinations or purchase_reuse[str(dest)] != oldhash.hex() or expected != {oldhash.hex()}:
+                raise ValueError('Purchased-track comparison is stale.')
+            reuse_audio.append(str(dest))
+            continue
+        stale = bool(expected and expected != {oldhash.hex()})
+        if stale and not allow_stale_receipt_reuse:
+            raise RuntimeError(f'Existing completed receipt disagrees with library: {dest}')
+        if newhash == oldhash and not stale:
             identical.append(str(dest))
             continue
-        if str(dest) in audio_destinations:
-            if not identical_encoded_audio(source, dest):
-                raise FileExistsError(f'Different audio already exists: {dest}')
-            if expected or not _preserves_extra_tags(source, dest):
-                reuse_audio.append(str(dest))
-            else:
-                replacements.append((item, oldhash))
-        elif dest.name.casefold() in ('cover.jpg', 'cover.png'):
-            if expected:
-                reuse_assets.append(str(dest))
-            else:
-                replacements.append((item, oldhash))
-        else:
-            # Different supplementary booklets/scans are not evidence of a
-            # different recording. Keep the existing file untouched; the new
-            # supplied asset remains protected in its original-download archive.
+        if str(dest) not in audio_destinations:
+            # Preserve artwork and extras already present at the destination.
             reuse_assets.append(str(dest))
+            continue
+        decoded_match = False
+        if newhash != oldhash and not identical_encoded_audio(source, dest):
+            if reviewed_audio:
+                from mixie_album_purchase import identical_decoded_audio
+                decoded_match = identical_decoded_audio(source, dest)
+            if not decoded_match:
+                if stale and not reviewed_audio:
+                    raise RuntimeError(f'Existing completed receipt disagrees with audio: {dest}')
+                raise LibraryAudioConflict(source, dest)
+        if expected or decoded_match or not _preserves_extra_tags(source, dest):
+            reuse_audio.append(str(dest))
+        else:
+            replacements.append((item, oldhash))
     result = MergeResult(already=identical + reuse_audio + reuse_assets,
                          reused_stream=set(reuse_audio), reused_assets=set(reuse_assets))
+    if preview:
+        return result
     result.backup, result._previous = _durable_backup(replacements)
     try:
         # New files are still created exclusively by MIXIE's existing safe copier.
+        result._new_hashes.update({str(Path(i['destination']).absolute()): sort.file_checksum(i['source']) for i in pending})
         result.created = sort.copy_sorting_plan(pending) if pending else []
         for item, oldhash in replacements:
             source, dest = Path(item['source']), Path(item['destination'])

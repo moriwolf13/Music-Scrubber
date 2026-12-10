@@ -191,7 +191,7 @@ class ReviewManagerV4Tests(WorkspaceCase):
              patch.object(mixie,"finalize_reviewed_album",return_value=True) as finisher, \
              redirect_stdout(StringIO()):
             ui._apply(mixie,issues)
-        finisher.assert_called_once_with(first,issues)
+        finisher.assert_called_once_with(first,issues,allow_source_cleanup=True)
 
     def test_apply_error_keeps_reviewed_record_and_reason(self):
         album=self.album()

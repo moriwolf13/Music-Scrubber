@@ -1,5 +1,6 @@
 from pathlib import Path
 import subprocess
+import mixie_events
 import constants
 import lookup
 import tag
@@ -102,6 +103,7 @@ def inspect_audio(path):
     return _validated_fingerprint(fingerprint_audio(path)), None
 
 # Identify audio using its acoustic fingerprint
+@mixie_events.provider_activity('AcoustID')
 def identify_audio(fingerprint, api_key):
     fingerprint = _validated_fingerprint(fingerprint)
     if not isinstance(api_key, str) or not api_key.strip():
@@ -288,16 +290,17 @@ def assess_recording_candidates(fingerprint, candidates, recordings, *, release_
                     (row["score"] is None or row["score"] >= MIN_RECORDING_SCORE) for row in rows)
     details = None
     reasons = list(dict.fromkeys(reason for row in rows for reason in row["reasons"]))
-    if len(eligible) > 1 and lookup.clean_explicit_catalog_equivalent(
-            [row["details"] for row in eligible]):
-        # The catalog labels are interchangeable for ordinary song metadata.
-        # Prefer the explicit catalog entry without asserting an audio lyric test.
+    if (len(eligible) > 1 and lookup.edit_timings_agree(eligible)
+            and lookup.clean_explicit_catalog_equivalent([row["details"] for row in eligible])):
+        # This selects catalog metadata for indistinguishably timed fingerprint hits.
+        import mixie_config
+        edit = mixie_config.load()['recording_edit']
         preferred = min(eligible, key=lambda row: (
-            0 if lookup._catalog_explicit(row["details"]) else 1,
+            lookup._edit_rank(row['details'], edit),
             row["recording_id"]))
         details = deepcopy(preferred["details"])
         status = "verified" if complete and not undecided else "probable"
-        reason = ("Equivalent clean/explicit catalog entries; explicit metadata preferred."
+        reason = (f"Equivalent clean/explicit catalog entries; {edit} metadata preferred."
                   if status == "verified" else "Catalog evidence remains incomplete.")
         reasons.append("clean_explicit_catalog_equivalent")
     elif len(eligible) > 1:
@@ -379,6 +382,9 @@ def _audit_track_result(path, api_key, release_id=None, cache=None):
     try:
         revision = _file_revision(path)
         entry = cache.get(path) if cache is not None else None
+        if (isinstance(entry, dict) and entry.get('version') == 1 and entry.get('revision') == revision
+                and entry.get('inspection_error')):
+            return _failed_audit(path, 'invalid_audio', ValueError(entry['inspection_error']))
         if not isinstance(entry, dict) or entry.get("revision") != revision or entry.get("version") != 1:
             fingerprint, error = inspect_audio(path)
             if _file_revision(path) != revision:

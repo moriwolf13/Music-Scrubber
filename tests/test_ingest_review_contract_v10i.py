@@ -70,16 +70,17 @@ class IngestReviewContractTests(WorkspaceCase):
         self.assertFalse(list(self.library.rglob('*')))
         self.assertFalse((self.script / '.verified_imports.json').exists())
 
-    def test_reopening_advanced_approval_and_postponing_demotes_to_draft(self):
+    def test_reopening_advanced_approval_and_postponing_preserves_approval(self):
         _album, issue = self.album()
         self.approve(issue)
         issue['review_status'] = 'reviewed'
+        mixie.save_review_queue([issue])
         with patch('builtins.input', return_value='0'), redirect_stdout(StringIO()):
             self.assertFalse(mixie._choose_album_interpretation(issue, [issue]))
         saved = mixie.load_review_queue()[0]
-        self.assertEqual('draft', saved['interpretation']['status'])
-        self.assertFalse(saved['interpretation']['user_approved'])
-        self.assertEqual('needs_review', saved.get('review_status'))
+        self.assertEqual('pending_application', saved['interpretation']['status'])
+        self.assertTrue(saved['interpretation']['user_approved'])
+        self.assertEqual('reviewed', saved.get('review_status'))
 
     def test_failed_advanced_checkpoint_does_not_leave_an_in_memory_approval(self):
         _album, issue = self.album()
@@ -96,31 +97,29 @@ class IngestReviewContractTests(WorkspaceCase):
                 mixie._choose_album_interpretation(issue, [issue])
         self.assertEqual(before, issue)
 
-    def test_legacy_advanced_approval_waits_for_explicit_apply(self):
+    def test_fresh_ingest_rechecks_album_with_legacy_approval(self):
         album, issue = self.album()
         self.approve(issue)
         mixie.save_review_queue([issue])
-        preview, processor, output = self.ingest(album)
-        preview.assert_not_called()
+        preview, processor, _ = self.ingest(album, preview_error=ValueError('New scan failed'))
+        preview.assert_called_once()
         processor.assert_not_called()
-        self.assertIn('Saved review awaiting explicit Apply', output)
         saved = mixie.load_review_queue()[0]
-        self.assertEqual('reviewed', saved.get('review_status'))
-        self.assertEqual(issue['interpretation'], saved['interpretation'])
+        self.assertNotIn('interpretation', saved)
+        self.assertIn('New scan failed', saved['reason'])
         self.assertFalse((self.script / '.verified_imports.json').exists())
 
-    def test_tag_edit_draft_is_rechecked_without_replaying_it_and_survives_failure(self):
+    def test_tag_edit_draft_is_discarded_even_when_fresh_scan_needs_review(self):
         album, issue = self.album()
         ui.save_choice(mixie, issue, [issue], field='title', value='Draft title', relative=issue['tracks'][0])
-        original = deepcopy(issue['tag_edits'])
         error = review.AlbumReviewRequired({'kind': 'identity_release', 'reason': 'Still uncertain'})
         preview, _processor, _output = self.ingest(album, preview_error=error)
         preview.assert_called_once()
         for field in ('tag_edits', 'interpretation', 'reviewed_decision', 'manual_fields', 'artwork_decision'):
             self.assertFalse(preview.call_args.kwargs.get(field))
         saved = mixie.load_review_queue()[0]
-        self.assertEqual(original, saved['tag_edits'])
-        self.assertEqual('needs_review', saved['review_status'])
+        self.assertNotIn('tag_edits', saved)
+        self.assertEqual('needs_review', saved['status'])
         self.assertNotIn('interpretation', saved)
 
     def test_manual_date_draft_is_not_an_automatic_override(self):
@@ -129,7 +128,7 @@ class IngestReviewContractTests(WorkspaceCase):
         preview, _processor, _output = self.ingest(album)
         preview.assert_called_once()
         self.assertFalse(preview.call_args.kwargs.get('manual_fields'))
-        self.assertEqual({'date': '2019'}, mixie.load_review_queue()[0]['manual_fields'])
+        self.assertEqual([], mixie.load_review_queue())
 
     def test_saved_metadata_and_artwork_are_not_replayed_by_ingest(self):
         album, issue = self.album()
@@ -142,7 +141,7 @@ class IngestReviewContractTests(WorkspaceCase):
         preview.assert_called_once()
         self.assertIsNone(preview.call_args.kwargs.get('reviewed_decision'))
         self.assertIsNone(preview.call_args.kwargs.get('artwork_decision'))
-        self.assertEqual(issue['artwork_decision'], mixie.load_review_queue()[0]['artwork_decision'])
+        self.assertEqual([], mixie.load_review_queue())
 
     def test_stale_approval_cannot_skip_a_fresh_independent_recheck(self):
         album, issue = self.album()
@@ -150,7 +149,7 @@ class IngestReviewContractTests(WorkspaceCase):
         issue['review_status'] = 'reviewed'
         mixie.save_review_queue([issue])
         album['tracks'][0]['path'].write_bytes(b'synthetic changed source')
-        preview, _processor, _output = self.ingest(album)
+        preview, _processor, _output = self.ingest(album, preview_error=ValueError('Changed recording'))
         preview.assert_called_once()
         self.assertIsNone(preview.call_args.kwargs.get('interpretation'))
         saved = mixie.load_review_queue()[0]
@@ -184,9 +183,7 @@ class IngestReviewContractTests(WorkspaceCase):
             preview, _processor, _output = self.ingest(album)
             preview.assert_called_once()
             self.assertIsNone(preview.call_args.kwargs.get('interpretation'))
-            saved = mixie.load_review_queue()[0]
-            self.assertEqual('needs_review', saved['review_status'])
-            self.assertEqual(decision, saved['interpretation'])
+            self.assertEqual([], mixie.load_review_queue())
 
     def test_primary_approval_save_failure_restores_previous_choices_and_status(self):
         _album, issue = self.album()

@@ -37,6 +37,46 @@ def normalized_image(data):
         return result, "image/jpeg"
 
 
+def preview_cover(album, root):
+    """Show a readable local front image without interpreting it as a tagging decision."""
+    from mutagen import File, MutagenError
+    priority = {'cover': 0, 'front': 1, 'folder': 2}
+    if root is not None and Path(root).is_dir() and not Path(root).is_symlink():
+        for path in sorted(Path(root).iterdir(), key=lambda p: (priority.get(p.stem.casefold(), 9), p.name)):
+            if (path.stem.casefold() not in priority or path.suffix.lower() not in ('.jpg','.jpeg','.png','.webp')
+                    or path.is_symlink() or not path.is_file()):
+                continue
+            try:
+                if path.stat().st_size <= MAX_BYTES and (item := _usable(path.read_bytes(), path)):
+                    return item
+            except OSError:
+                continue
+    for row in album.get('tracks', ()):
+        path = Path(row['path'])
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            for frame in cover_frames(pictures(File(path))):
+                if item := _usable(frame.data, 'Embedded cover in ' + path.name):
+                    return item
+        except (OSError, ValueError, MutagenError):
+            continue
+    return None
+
+
+def stage_thumbnail(album, root):
+    import base64
+    item = preview_cover(album, root)
+    if not item:
+        return None
+    with Image.open(BytesIO(item['data'])) as source:
+        source.thumbnail((256, 256))
+        image = ImageOps.exif_transpose(source).convert('RGB')
+        buf = BytesIO()
+        image.save(buf, format='JPEG', quality=86)
+        return base64.b64encode(buf.getvalue()).decode('ascii')
+
+
 def snapshot_artwork(data, *, root):
     """Save a content-addressed review copy, refusing symlinked/altered objects."""
     normalized, mime = normalized_image(data)
@@ -64,3 +104,112 @@ def snapshot_artwork(data, *, root):
             Path(temporary).unlink(missing_ok=True)
     return {"kind": "review_artwork_file", "path": str(target),
             "sha256": digest, "mime": mime, "status": "pending_application"}
+
+
+def pictures(handle):
+    from mutagen.flac import FLAC
+    from mutagen.id3 import ID3
+    if isinstance(handle, FLAC):
+        return handle.pictures
+    if isinstance(getattr(handle, 'tags', None), ID3):
+        return handle.tags.getall('APIC')
+    return []
+
+
+def cover_frames(frames):
+    # Many stores use APIC "Other" for the only embedded cover. Explicit
+    # booklet/back/disc images can coexist with a newly added front.
+    return [p for p in frames if p.type == 3 and p.data] or [
+        p for p in frames if p.type == 0 and p.data]
+
+
+def picture_inventory(handle):
+    from mutagen.flac import Picture
+    def entry(p):
+        if isinstance(p, Picture):
+            return ('FLAC', hashlib.sha256(p.write()).hexdigest())
+        return ('APIC', int(p.type), int(p.encoding), p.mime, p.desc, hashlib.sha256(p.data).hexdigest())
+    return sorted(entry(p) for p in pictures(handle))
+
+
+def _same_image(left, right):
+    from PIL import ImageChops, ImageStat
+    if left['data'] == right['data']:
+        return True
+    def thumbnail(data):
+        with Image.open(BytesIO(data)) as im:
+            rgb = ImageOps.exif_transpose(im).convert('RGB')
+            return rgb.width / rgb.height, rgb.resize((96, 96), Image.Resampling.LANCZOS)
+    a, first = thumbnail(left['data'])
+    b, second = thumbnail(right['data'])
+    return abs(a/b - 1) <= .03 and sum(ImageStat.Stat(ImageChops.difference(first, second)).mean)/3 <= 6
+
+
+def _usable(data, source):
+    try:
+        result, mime = normalized_image(data)
+        return {'data':result, 'mime':mime, 'source':str(source)}
+    except (ValueError, OSError, Image.DecompressionBombError):
+        return None
+
+
+def local_cover(album, root):
+    """Choose a folder image and a donor for empty tracks. Existing pictures are never edit targets."""
+    from collections import Counter
+    from mutagen import File
+    loose = []
+    priority = {'cover':0, 'front':1, 'folder':2}
+    if root is not None:
+        files = sorted(Path(root).iterdir(), key=lambda p: (priority.get(p.stem.casefold(), 9), p.name))
+        for path in files:
+            if path.stem.casefold() not in priority or path.suffix.lower() not in ('.png','.jpg','.jpeg','.webp'):
+                continue
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
+                continue
+            candidate = _usable(path.read_bytes(), path)
+            if candidate:
+                loose.append(candidate)
+    votes, locations, missing = Counter(), {}, []
+    paths = sorted(Path(row['path']) for row in album.get('tracks', ()))
+    for path in paths:
+        frames = cover_frames(pictures(File(path)))
+        if not frames:
+            missing.append(path.name)
+        seen = set()
+        for index, frame in enumerate(frames):
+            key = hashlib.sha256(frame.data).digest()
+            if key not in seen:
+                votes[key] += 1
+                locations.setdefault(key, (path, index))
+                seen.add(key)
+    if loose and (not missing or all(_same_image(loose[0], art) for art in loose[1:])):
+        return loose[0], missing
+    covered = len(paths) - len(missing)
+    for digest, count in votes.most_common():
+        if missing and (count * 2 <= covered or sum(v == count for v in votes.values()) != 1):
+            break
+        path, index = locations[digest]
+        frame = cover_frames(pictures(File(path)))[index]
+        donor = _usable(frame.data, f'Embedded cover in {path.name}')
+        if donor:
+            if not loose:
+                return donor, missing
+            for item in loose:
+                if _same_image(item, donor):
+                    return item, missing
+    # Two retailers may encode the same cover at different resolutions. A
+    # visual tie-break only fills blanks if every embedded alternative agrees.
+    if missing and votes:
+        reference = None
+        for path,index in locations.values():
+            frame = cover_frames(pictures(File(path)))[index]
+            donor = _usable(frame.data, f'Embedded cover in {path.name}')
+            if donor is None or reference and not _same_image(reference,donor):
+                return None, missing
+            if reference is None:
+                reference = donor
+        if reference:
+            if not loose:
+                return reference, missing
+            return next((a for a in loose if _same_image(a,reference)),None), missing
+    return None, missing

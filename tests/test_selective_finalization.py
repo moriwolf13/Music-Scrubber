@@ -29,8 +29,8 @@ def canonical(value):
 
 class SelectiveFinalizationTests(WorkspaceCase):
     def delivery(self, *, verified=('First',), zipped=False, unclaimed=False,
-                 album_names=('First', 'Second')):
-        source = self.inbox / 'Shared delivery'
+                 album_names=('First', 'Second'), delivery_name='Shared delivery'):
+        source = self.inbox / delivery_name
         for album in album_names:
             folder = source / album
             folder.mkdir(parents=True)
@@ -44,7 +44,7 @@ class SelectiveFinalizationTests(WorkspaceCase):
                                for path in source.rglob('*') if path.is_file()}
         self.original_zip = None
         if zipped:
-            saved = self.inbox / 'Shared delivery.zip'
+            saved = self.inbox / (delivery_name+'.zip')
             with zipfile.ZipFile(saved, 'w') as output:
                 for relative, data in sorted(self.original_files.items()):
                     output.writestr(relative, data)
@@ -390,6 +390,22 @@ class SelectiveFinalizationTests(WorkspaceCase):
         self.assertFalse(self.source.exists() or self.staged.exists())
         self.assert_archived_bytes('First')
         self.assert_archived_bytes('Second')
+
+    def test_last_selected_raw_album_retires_only_its_exact_shared_delivery(self):
+        self.delivery(verified=('First','Second'), zipped=True)
+        def apply(album):
+            key = (self.name, album)
+            return final.finish_verified_albums(mixie, {key:self.albums[key]}, allow_source_cleanup=True,
+                                                selected_only=True)
+        count, notices = apply('First')
+        self.assertEqual(count,1)
+        self.assertTrue(notices)
+        self.assertEqual(self.source.read_bytes(),self.original_zip)
+        self.assertEqual(len(final._state()['finalized']),1)
+        self.assertEqual(apply('Second'),(1,[]))
+        self.assertFalse(self.source.exists() or self.staged.exists())
+        for album in ('First','Second'):
+            self.assert_archived_bytes(album)
 
     def test_partial_receipt_recovery_with_no_album_scan_retains_unaccounted_siblings(self):
         self.delivery()

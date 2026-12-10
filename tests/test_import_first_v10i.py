@@ -85,7 +85,8 @@ class ImportFirstTests(WorkspaceCase):
         self._receipt()
         with patch.object(mixie.sys, 'argv', ['mixie.py']):
             mixie._main('5')
-        library_zip = list(self.backup.glob('MusicLibrary-*.zip'))
+        library_zip = list((self.script/'.mixie_state/archive-v2/library-snapshots').glob('MusicLibrary-*.zip'))
+        self.assertFalse(list(self.backup.glob('MusicLibrary-*.zip')))
         self.assertEqual(len(library_zip), 1)
         self.assertFalse((self.backup / 'OriginalDownloads-Bulk.zip').exists())
         self.assertTrue((self.stage / 'Example/Album/01.flac').exists())

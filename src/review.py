@@ -53,6 +53,12 @@ def _json_safe(value):
     raise ValueError(f"Unsupported review evidence type: {type(value).__name__}")
 
 
+class LibraryFileConflict(ValueError):
+    def __init__(self, path, reason):
+        self.details = {'kind': 'library_file', 'path': str(path)}
+        super().__init__(f'Library file needs verification: {path}. {reason}')
+
+
 class AlbumReviewRequired(ValueError):
     """The automatic planner must stop; details are detached, JSON-safe evidence."""
     def __init__(self, details):
@@ -60,6 +66,29 @@ class AlbumReviewRequired(ValueError):
             raise ValueError("Structured identity_release evidence is required.")
         self.details = _json_safe(details)
         super().__init__(str(self.details.get("reason", "Album interpretation needs review.")))
+
+
+def _reason_text(value, limit):
+    text = _shown(value).strip()
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+class TrackReviewProblems(str):
+    """A bounded message usable by existing callers, with a separate explanation for each track."""
+    def __new__(cls, problems):
+        by_path = {Path(path).resolve(): _reason_text(reason, 1600) for path, reason in problems}
+        first = next(iter(by_path.values()))
+        prefix = f'{len(by_path)} tracks need review. First: ' if len(by_path) > 1 else ''
+        message = super().__new__(cls, _reason_text(prefix + first, 512))
+        message.by_path = by_path
+        return message
+
+
+def show_track_problems(details):
+    rows = [row for row in (details or {}).get('tracks', ()) if row.get('review_reason')]
+    for row in rows:
+        if len(rows) > 1 or row['review_reason'] != details.get('reason'):
+            print(f"    {_shown(Path(row['path']).name)}: {_shown(row['review_reason'])}")
 
 
 def _text(value, field):
@@ -132,10 +161,13 @@ def issue_details(audits, evaluations, reason):
     """
     audits = list(audits)
     inventory = _inventory(audits)
+    problems = reason.by_path if isinstance(reason, TrackReviewProblems) else {}
     tracks = []
     for audit, (relative, path) in zip(audits, inventory.items()):
         row = {key: audit[key] for key in ("status", "reason", "details", "assessment", "evidence") if key in audit}
         row["path"] = relative
+        if path.resolve() in problems:
+            row["review_reason"] = problems[path.resolve()]
         existing = audit.get("existing", audit.get("metadata"))
         if existing is None:
             try:
@@ -415,7 +447,17 @@ def prepare_interpretation(album, decision, source_fingerprint):
     if tracks is not None and "release_tracks" in decision:
         saved = {(track["disc"], track["number"]): track for track in decision["release_tracks"]}
         current = {(track["disc"], track["number"]): track for track in tracks}
-        if saved != current:
+        # Older review exports contain only the printed title, position and
+        # recording ID. Compare every observed value and the complete slot set.
+        # A newly disclosed version label needs another look before applying.
+        changed = saved.keys() != current.keys()
+        for slot, earlier in saved.items():
+            now = current.get(slot, {})
+            if (not earlier.get('recording_id') or not earlier.get('title')
+                    or any(value != now.get(key) for key,value in earlier.items() if value is not None)
+                    or (now.get('recording_disambiguation') and not earlier.get('recording_disambiguation'))):
+                changed = True
+        if changed:
             raise ValueError("Selected release tracklist changed; fresh review is required.")
     metadata = dict(zip(inventory, album["tracks"]))
     return _plan(inventory, decision, tracks, metadata)
@@ -447,8 +489,9 @@ def _persist(issue, save):
 
 def _credit(details):
     value = details.get("artist-credit-phrase")
+    from mixie_versions import official_credit
     if value:
-        return value
+        return official_credit(details, value)
     parts = []
     credits = details.get("artist-credit", [])
     if not isinstance(credits, list):
@@ -462,7 +505,7 @@ def _credit(details):
             joinphrase = credit.get("joinphrase", "")
             if isinstance(name, str) and isinstance(joinphrase, str):
                 parts.append(name + joinphrase)
-    return "".join(parts).strip()
+    return official_credit(details, "".join(parts).strip())
 
 
 def _candidates(row):
@@ -562,6 +605,8 @@ def show_tag_suggestions(rows):
         old = row.get("existing") or {}
         hint = suggested_identity(row)
         print(f"  {index}. {_shown(Path(str(row.get('path', 'unknown'))).name)}")
+        if row.get("review_reason"):
+            print("     " + _shown(row["review_reason"]))
         if hint is None:
             consensus = consensus_identity(row)
             if consensus:
@@ -773,6 +818,8 @@ def _show_evidence(details):
                 "unidentified": "No confirmed recording identity."}
     for index, row in enumerate(details["tracks"], 1):
         print(f"\nSource {index}: {_shown(row['path'])}")
+        if row.get("review_reason"):
+            print("  " + _shown(row["review_reason"]))
         existing = row.get("existing", {})
         print("  Existing tags are hints only, not verification:")
         multiple = (_known_totals(existing).get("disc_total", 1) > 1
@@ -1037,8 +1084,29 @@ def _single_disc_review(state, rows=()):
     tracks = state.get("release_tracks")
     if state.get("release_id") and tracks:
         return all(str(track.get("disc")) == "1" for track in tracks)
+    if totals and all(t.get("disc_total") == 1 for t in totals) and not state.get("release_id"):
+        return True
     known = [_known_totals(row).get("disc_total") for row in rows]
     return bool(known) and set(known) == {1}
+
+
+def _review_disc(issue, row, state):
+    if _single_disc_review(state, [row.get("existing") or {}]):
+        return 1
+    relative = row["path"]
+    current = (state["tracks"].get(relative) or {}).get("disc")
+    if state.get("release_id") or any(t.get("disc", 1) > 1 for t in state["tracks"].values()):
+        return _prompt_number("Disc number", current)
+    while True:
+        value = _ask("Disc number, or S for a single-disc album (omit both disc tags)")
+        if value.strip().casefold() == "s":
+            for track in (issue.get("details") or issue)["tracks"]:
+                state.setdefault("totals", {}).setdefault(track["path"], {})["disc_total"] = 1
+            return 1
+        try:
+            return _positive(value or current, remote=True)
+        except ValueError as error:
+            print(error)
 
 
 def _review_track(issue, row, state, save):
@@ -1070,8 +1138,7 @@ def _review_track(issue, row, state, save):
             for field in ("title", "artist"):
                 track[field] = _prompt_text(field.capitalize(), track.get(field))
                 _persist(issue, save)
-            disc = (1 if _single_disc_review(state, [row.get("existing") or {}]) else
-                    _prompt_number("Disc number", track.get("disc")))
+            disc = _review_disc(issue, row, state)
             if disc != track.get("disc"):
                 track.pop("number", None)
             track["disc"] = disc
@@ -1154,7 +1221,7 @@ def _review_track(issue, row, state, save):
         single = _single_disc_review(state, [row.get("existing") or {}])
         print("Confirm the track number; the suggestion is NOT automatically approved." if single else
               "Confirm the disc and track number; the suggestion is NOT automatically approved.")
-        disc = 1 if single else _prompt_number("Disc number", track.get("disc"))
+        disc = _review_disc(issue, row, state)
         if disc != track.get("disc"):
             track.pop("number", None)
         track["disc"] = disc
@@ -1171,7 +1238,8 @@ def _review_track(issue, row, state, save):
 
 
 def _review_release(issue, details, state, save):
-    options = details["releases"]
+    import mixie_manual_edition as editions
+    options = editions.candidates({**issue, "details": details, "album": issue.get("album", "")})
     print("\nChoose the album release/edition, not just a similar album title.")
     page = 0
     page_size = 8
@@ -1211,6 +1279,7 @@ def _review_release(issue, details, state, save):
         if choice.casefold() == "offline":
             if state.get("release_id") is not None:
                 state.pop("release_tracks", None)
+            issue.pop("chosen_edition", None)
             state["release_id"] = None
             state["partial"] = True
             _persist(issue, save)
@@ -1239,6 +1308,7 @@ def _review_release(issue, details, state, save):
             continue
         try:
             identifier = _text(identifier, "release ID")
+            row = next((r for r in options if (r.get("release_id") or r.get("id")) == identifier), {})
             tracks = _fetch_tracklist(identifier)
         except ValueError as error:
             print(_shown(error))
@@ -1253,27 +1323,16 @@ def _review_release(issue, details, state, save):
         except Exception as error:
             print(f"Release metadata unavailable; enter fields explicitly: {_shown(error)}")
             metadata = {}
-        state["release_id"] = identifier
-        state["release_tracks"] = _json_safe(tracks)
-        state.pop("retain_existing_totals", None)
-        state.pop("totals", None)
-        # Coverage is recomputed at approval, not inferred from a release ID.
-        state["partial"] = False
-        for field in ("album", "album_artist", "date", "genre"):
-            if field not in state and metadata.get(field):
-                try:
-                    value = _text(metadata[field], field)
-                    if field in ("date", "genre"):
-                        if field == "genre" and value.casefold() == "unknown":
-                            continue
-                        value = tag.validate_manual_metadata({field: value})[field]
-                    state[field] = value
-                except ValueError:
-                    pass
+        mapping = {r["path"]: (r.get("existing") or {}) for r in details["tracks"]}
+        draft = editions.edition_draft({**issue, "interpretation":state, "details":details, "album":issue.get("album") or metadata.get("album") or identifier},
+                                      mapping, state["source_fingerprint"], identifier, tracks, row, metadata)
+        state.clear()
+        state.update(draft)
+        issue["chosen_edition"] = identifier
+        state["partial"] = len(mapping) < len(tracks)
         _persist(issue, save)
-        print("Online album release selected. Map EVERY source explicitly; no automatic remapping.")
+        print(f"Selected release populated album tags and mapped {len(state['tracks'])}/{len(mapping)} staged tracks.")
         _show_release_tracks(tracks)
-        print("Known album fields filled from the selected release; final APPROVE is still required.")
         return
 
 
@@ -1475,7 +1534,7 @@ def _show_plan(state, plan):
 
 
 @lookup.musicbrainz_album()
-def choose_interpretation(issue, source_fingerprint, save=None):
+def choose_interpretation(issue, source_fingerprint, save=None, *, focus=None):
     """Edit issue['interpretation']; save(issue) checkpoints drafts and final choice.
 
     Returns True ONLY after exact APPROVE. Any other final response, postpone,
@@ -1536,11 +1595,29 @@ def choose_interpretation(issue, source_fingerprint, save=None):
     except (OSError, ValueError, TypeError) as error:
         print(f"Interpretation needs fresh review: {_shown(error)}")
         return False
+    original = deepcopy(issue.get("interpretation"))
+    opening = deepcopy(state)
+    original_approved = bool(original and original.get("user_approved") and original.get("status") == "pending_application")
+    callback = save
+    def save(snapshot):
+        nonlocal original_approved
+        if original_approved and snapshot.get("interpretation") == opening:
+            return
+        if callback:
+            callback(snapshot)
+        original_approved = False
     issue["interpretation"] = state
     issue["source_fingerprint"] = fingerprint
-    _persist(issue, save)
-    _show_evidence(details)
     try:
+        if focus is not None:
+            selected = next((r for r in details["tracks"] if r["path"] == focus), None)
+            if selected is None:
+                print("The selected staged track is no longer in this album.")
+                return False
+            _review_track(issue, selected, state, save)
+            return False
+        _persist(issue, save)
+        _show_evidence(details)
         while True:
             _show_menu(details, state)
             command = _ask("Choose review action").strip().casefold()
@@ -1597,3 +1674,7 @@ def choose_interpretation(issue, source_fingerprint, save=None):
         _persist(issue, save)
         print("Postponed; incremental draft retained, no audio files modified.")
         return False
+    finally:
+        if original_approved:
+            issue["interpretation"] = original
+

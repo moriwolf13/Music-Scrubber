@@ -164,7 +164,7 @@ class AlbumIdentityOutputTests(_ProviderCase):
         self.assertLessEqual(sum(hydrations.values()), 2 * len(album['tracks']))
         self.assertTrue(all(count == 1 for count in hydrations.values()))
         tracklists = [call for call in self.preview_calls
-                      if call[0] == 'get_release_by_id' and call[2]['includes'] == ['recordings']]
+                      if call[0] == 'get_release_by_id' and call[2]['includes'] == ['recordings','artist-credits']]
         self.assertLessEqual(len(tracklists), lookup.MAX_RELEASE_EVALUATIONS)
         pages = Counter(call[2]['recording'] for call in self.preview_calls if call[0] == 'browse_releases')
         self.assertTrue(all(count <= lookup.MAX_RELEASE_MEMBERSHIP_PAGES for count in pages.values()))
@@ -224,7 +224,7 @@ class AlbumIdentityOutputTests(_ProviderCase):
         self.assertTrue(all(row.get('verified_release_position') is True for row in changes))
 
     def assert_one_release_fetch(self):
-        self.assertEqual(1, sum(name == 'get_release_by_id' and options['includes'] == ['recordings']
+        self.assertEqual(1, sum(name == 'get_release_by_id' and options['includes'] == ['recordings','artist-credits']
                                 for name, args, options in self.preview_calls))
 
     def snapshot(self):
@@ -558,7 +558,7 @@ class AlbumIdentityOutputTests(_ProviderCase):
                 details = self.assert_review_without_writes(fixture[0], fixture[2], review.AlbumReviewRequired)
                 calls = self.provider_calls[before:]
                 self.assertEqual(lookup.MAX_RELEASE_EVALUATIONS,
-                    sum(name == 'get_release_by_id' and options['includes'] == ['recordings']
+                    sum(name == 'get_release_by_id' and options['includes'] == ['recordings','artist-credits']
                         for name, args, options in calls))
                 self.assertIn('album_competitors_unexamined_or_incomplete', details['reason'])
                 remainder = next(row['unexamined_release_ids'] for row in details['releases']

@@ -57,3 +57,15 @@ docs/SHARED_ORIGINALS_STORAGE.md
 
 # Local diagnostic transcripts
 docs/stress_test.txt
+
+# Per-machine MIXIE preferences
+.mixie-settings.json
+
+# Incomplete library retest transaction (must be recovered, never committed)
+.mixie-retest-in-progress.json
+
+# Local retest recovery sessions (contain previous library and receipts)
+.mixie-retest-sessions/
+
+# Optional local catalog replay for integration tests
+tests/fixtures/deck_queue_tracks_20261124.json.gz

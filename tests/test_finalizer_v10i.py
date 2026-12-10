@@ -37,13 +37,21 @@ def assert_shared_originals(case, row, deliveries):
             record = reference['archive']
             case.assertEqual({'version', 'object_id', 'path', 'file_sha256', 'entries'}, set(record))
             case.assertIs(type(record['version']), int)
-            case.assertEqual(1, record['version'])
+            artist_layout = (case.script / '.mixie_state/archive-v2/layout.json').exists()
+            case.assertEqual(2 if artist_layout else 1, record['version'])
             path = Path(record['path'])
             case.assertFalse(path.is_symlink())
             case.assertTrue(path.is_file())
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             shared = case.backup / 'Originals' / 'Shared'
-            case.assertEqual(shared / 'sha256' / digest[:2] / f'{digest}.zip', path)
+            if artist_layout:
+                relative = path.relative_to(case.backup/'Originals')
+                case.assertEqual(2, len(relative.parts))
+                case.assertTrue(path.name.endswith('--' + record['object_id'][:16] + '.zip'))
+                journal_root = case.script / '.mixie_state/archive-v2'
+            else:
+                case.assertEqual(shared / 'sha256' / digest[:2] / f'{digest}.zip', path)
+                journal_root = shared
             case.assertEqual(digest, record['file_sha256'])
             case.assertEqual(1, path.stat().st_nlink)
             files = ({f'files/{leaf}': data for leaf, data in delivery['payload'].items()}
@@ -66,7 +74,7 @@ def assert_shared_originals(case, row, deliveries):
                 case.assertEqual(sorted(entries), saved.namelist())
                 case.assertEqual(manifest_bytes, saved.read(final.MANIFEST_NAME))
                 case.assertEqual(files, {leaf: saved.read(leaf) for leaf in files})
-            journal = shared / 'deliveries' / f'{record["object_id"]}.json'
+            journal = journal_root / 'deliveries' / f'{record["object_id"]}.json'
             case.assertEqual({'version': 1, 'object_id': object_id, 'descriptor': descriptor,
                               'state': 'published', 'archive': record}, json.loads(journal.read_bytes()))
             case.assertFalse(journal.with_suffix('.partial').exists())

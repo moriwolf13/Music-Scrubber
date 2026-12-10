@@ -1,4 +1,6 @@
+import mixie_versions
 import musicbrainzngs
+import mixie_events
 import re
 import tag
 from collections import Counter, defaultdict
@@ -193,6 +195,7 @@ def _wait_musicbrainz_cooldown(policy, category):
         time.sleep(delay)
 
 
+@mixie_events.provider_activity('MusicBrainz')
 def _musicbrainz_call(provider, *args, **kwargs):
     """Bound wire attempts; each retry re-enters the client's ONE shared limiter.
 
@@ -383,7 +386,7 @@ def search_album(artist, album):
     return results.get("release-list", [])
 
 
-def find_exact_album_releases(artist, album):
+def find_exact_album_releases(artist, album, *, official_single=False, track_count=None):
     """Conservative album/artist identity fallback, not recording verification.
 
     The search is deliberately limited by search_album (five results). An
@@ -392,7 +395,18 @@ def find_exact_album_releases(artist, album):
     """
     if not isinstance(artist, str) or not artist.strip() or not isinstance(album, str) or not album.strip():
         return []
-    releases = search_album(artist, album)
+    if track_count is not None:
+        if type(track_count) is not int or not 2 <= track_count <= 1000:
+            return []
+        response = _musicbrainz_call(musicbrainzngs.search_releases, artist=artist, release=album,
+                                     tracks=str(track_count), status='official', limit=5)
+        releases = response.get('release-list') or ()
+    elif official_single:
+        response = _musicbrainz_call(musicbrainzngs.search_releases, artist=artist, release=album,
+                                     primarytype='single', status='official', limit=5)
+        releases = response.get('release-list') or ()
+    else:
+        releases = search_album(artist, album)
     found = []
     for item in releases:
         if not isinstance(item, dict):
@@ -400,7 +414,7 @@ def find_exact_album_releases(artist, album):
         identifier = item.get("id")
         if (not isinstance(identifier, str) or not identifier
                 or not isinstance(item.get("title"), str)
-                or normalize_title(item["title"]) != normalize_title(album)):
+                or edition_name(item["title"]) != edition_name(album)):
             continue
         credit = item.get("artist-credit-phrase")
         if not isinstance(credit, str) or tag._normalize_label(credit) != tag._normalize_label(artist):
@@ -482,7 +496,7 @@ def _search_hit_audio_count(release, expected):
     return total
 
 
-def filter_release_ids_by_audio_track_count(release_ids, expected):
+def filter_release_ids_by_audio_track_count(release_ids, expected, *, minimum_only=False, disc_counts=()):
     """Prune confirmed nonmatching counts before full recording evaluation.
 
     Searches only provider-indexed medium summaries in bounded batches.
@@ -495,6 +509,7 @@ def filter_release_ids_by_audio_track_count(release_ids, expected):
             or len(identifiers) > MAX_COUNT_SEARCH_IDS):
         return identifiers, []
     counts = {}
+    shapes = defaultdict(set)
     for begin in range(0, len(identifiers), COUNT_SEARCH_BATCH):
         batch = identifiers[begin:begin + COUNT_SEARCH_BATCH]
         if not all(isinstance(identifier, str) and _COUNT_RELEASE_ID.fullmatch(identifier)
@@ -514,9 +529,32 @@ def filter_release_ids_by_audio_track_count(release_ids, expected):
         for row in rows:
             if not isinstance(row, dict) or row.get("id") not in batch:
                 continue
-            count = _search_hit_audio_count(row, expected)
-            if count is not None:
-                counts[row["id"]] = count
+            if disc_counts and _medium_track_count(row) is not None:
+                media = row['medium-list']
+                positions = [_positive_integer(m.get('position')) for m in media]
+                if positions == list(range(1, len(media)+1)) and _positive_integer(row.get('medium-count')) == len(media):
+                    shapes[row['id']].add(tuple(_positive_integer(m.get('track-count', m.get('medium-track-count'))) for m in media))
+            if minimum_only:
+                totals = {_positive_integer(row.get('track-count'))}
+                if row.get('medium-count') is not None:
+                    totals.add(_medium_track_count(row))
+                counts.setdefault(row['id'], set()).update(n for n in totals if n is not None)
+            else:
+                count = _search_hit_audio_count(row, expected)
+                if count is not None:
+                    counts[row["id"]] = count
+    if minimum_only:
+        short = {rid for rid, values in counts.items() if len(values) == 1 and max(values) < expected}
+        kept = [rid for rid in identifiers if rid not in short]
+        if disc_counts:
+            def layout_rank(rid):
+                if shapes[rid] == {tuple(disc_counts)}:
+                    return 0
+                if counts.get(rid) == {expected} and not shapes[rid]:
+                    return 1
+                return 3 if shapes[rid] else 2
+            kept.sort(key=layout_rank)
+        return kept, [rid for rid in identifiers if rid in short]
     rejected = [identifier for identifier in identifiers
                 if identifier in counts and counts[identifier] != expected]
     rejected_set = set(rejected)
@@ -564,7 +602,7 @@ def find_track_releases(artist, title):
 
 # Fetch every audio position without discarding remote completeness evidence.
 def _fetch_release_tracklist(release_id):
-    result = _musicbrainz_call(musicbrainzngs.get_release_by_id, release_id, includes=["recordings"])
+    result = _musicbrainz_call(musicbrainzngs.get_release_by_id, release_id, includes=["recordings", "artist-credits"])
     release = result.get("release") if isinstance(result, dict) else None
     if (not isinstance(release, dict) or not isinstance(release.get("medium-list", []), list)
             or ("id" in release and release["id"] != release_id)):
@@ -581,6 +619,8 @@ def _fetch_release_tracklist(release_id):
             recording = track.get("recording") if isinstance(track, dict) else None
             if not isinstance(recording, dict):
                 raise ValueError("Malformed MusicBrainz release track.")
+            phrase = track.get("artist-credit-phrase") or recording.get("artist-credit-phrase")
+            canonical = mixie_versions.official_credit(track if track.get("artist-credit") else recording, phrase or '')
             tracks.append({
                 "disc": medium.get("position", "1"),
                 # MusicBrainz's position is ordinal; printed numbers may be A1,
@@ -588,6 +628,9 @@ def _fetch_release_tracklist(release_id):
                 "number": track.get("position") if "position" in track else track.get("number"),
                 "printed_number": track.get("number"),
                 "title": track.get("title") or recording.get("title"),
+                **({"artist-credit-phrase": canonical} if canonical else {}),
+                **({"artist-credit": track.get("artist-credit") or recording.get("artist-credit")}
+                   if track.get("artist-credit") or recording.get("artist-credit") else {}),
                 "recording_title": recording.get("title"),
                 "recording_disambiguation": recording.get("disambiguation"),
                 "recording_id": recording.get("id"), "track_id": track.get("id"),
@@ -629,6 +672,19 @@ def _recording_header(recording_id):
     if not isinstance(recording, dict) or recording.get("id") != recording_id:
         raise ValueError("Malformed or mismatched MusicBrainz recording response.")
     return recording
+
+
+@_snapshot_cache
+def get_recording_work_relations(recording_id):
+    """Fetch performance links only for a disputed alias on a named edition."""
+    result = _musicbrainz_call(musicbrainzngs.get_recording_by_id, recording_id, includes=["work-rels"])
+    recording = result.get("recording") if isinstance(result, dict) else None
+    if not isinstance(recording, dict) or recording.get("id") != recording_id:
+        raise ValueError("Malformed or mismatched MusicBrainz work relations.")
+    relations = recording.get("work-relation-list", [])
+    if not isinstance(relations, list):
+        raise ValueError("Malformed MusicBrainz work relations.")
+    return relations
 
 
 @_snapshot_cache
@@ -704,6 +760,7 @@ def _clear_recording_caches():
     _original_recording_cache_clear()
     _recording_header.cache_clear()
     _membership_page.cache_clear()
+    get_recording_work_relations.cache_clear()
 
 
 get_recording_details.cache_clear = _clear_recording_caches
@@ -726,10 +783,14 @@ def get_release_metadata(release_id):
     kind = (group or {}).get("primary-type")
     if kind is not None and not isinstance(kind, str):
         raise ValueError("Malformed MusicBrainz release type.")
+    import mixie_config
+    territories = mixie_config.release_countries(release)
     return {
         "release_id": release_id,
+        **({'countries': territories} if release.get('release-event-list') and territories else {}),
         "album": release.get("title"),
-        "album_artist": release.get("artist-credit-phrase"),
+        **({"disambiguation":release["disambiguation"]} if isinstance(release.get("disambiguation"), str) else {}),
+        "album_artist": mixie_versions.official_credit(release, release.get("artist-credit-phrase") or "") or None,
         "date": release.get("date"),
         "country": release.get("country"),
         "status": release.get("status"),
@@ -968,6 +1029,279 @@ def discover_release_candidates(audits, local_album=None, local_artist=None):
     return sorted(set(support) | set(alternatives), key=lambda identifier: (
         -len(support[identifier]), -len(alternatives[identifier]),
         0 if album_hint and album_hint in named_releases[identifier] else 1, identifier))
+
+
+def release_is_known_unofficial(audits, release_id):
+    """Only *explicit* MusicBrainz nonofficial statuses can veto auto approval.
+
+    Missing or inconsistent statuses are unknown, never claimed official.
+    The release is still evaluated for competing audio evidence elsewhere.
+    """
+    found = set()
+    for audit in audits:
+        if not isinstance(audit, dict):
+            continue
+        candidates = [audit.get('details')]
+        candidates.extend(item.get('details') for item in
+                          (audit.get('assessment') or {}).get('candidates') or ()
+                          if isinstance(item, dict))
+        for details in candidates:
+            if not isinstance(details, dict):
+                continue
+            for release in details.get('release-list') or ():
+                if not isinstance(release, dict) or release.get('id') != release_id:
+                    continue
+                status = release.get('status')
+                if isinstance(status, str) and status.strip():
+                    found.add(status.strip().lower())
+    return bool(found) and found <= {
+        'bootleg', 'promotion', 'pseudo-release', 'withdrawn', 'cancelled'}
+
+
+def _medium_track_count(release):
+    media = release.get('medium-list')
+    if not isinstance(media, list) or not media:
+        return None
+    raw_media_count = release.get('medium-count')
+    if raw_media_count is not None and str(raw_media_count) != str(len(media)):
+        return None
+    counts = []
+    for item in media:
+        if not isinstance(item, dict):
+            return None
+        value = item.get('track-count', item.get('medium-track-count'))
+        if isinstance(value, bool) or value is None or not str(value).isdigit() or int(value) < 1:
+            return None
+        if ('enhanced' in str(item.get('format') or '').lower() or
+                'data-track-list' in item or 'data-track-count' in item):
+            return None
+        counts.append(int(value))
+    return sum(counts)
+
+
+def edition_name(value):
+    """Compare a release's words, including edition labels, across retail punctuation."""
+    return tuple(re.findall(r'[^\W_]+', _discovery_album_key(value)))
+
+
+def delivery_candidates(audits, release_ids, album, *, named_ids=(), scoped=False):
+    """Reject known undersized editions, then scope broad searches to the named album.
+
+    A medium embedded in a recording response can be only one disc of a set.
+    Its count is definitive only when all declared media are present. Sparse
+    appearances on differently named releases remain discovery hints.
+    """
+    ids = list(dict.fromkeys(release_ids))
+    counts, names, supporters = defaultdict(set), defaultdict(set), defaultdict(set)
+    wanted = set(ids)
+    size = len(audits)
+    for audit in audits:
+        candidates = [audit.get('details')]
+        candidates.extend(row.get('details') for row in (audit.get('assessment') or {}).get('candidates') or ()
+                          if isinstance(row, dict) and row.get('status') == 'verified')
+        for rec in candidates:
+            if not isinstance(rec, dict):
+                continue
+            for release in rec.get('release-list') or ():
+                if not isinstance(release, dict) or release.get('id') not in wanted:
+                    continue
+                rid = release['id']
+                if name := edition_name(release.get('title')):
+                    names[rid].add(name)
+                supporters[rid].add(str(audit.get('path')))
+                numbers = [_positive_integer(release.get('track-count'))]
+                if release.get('medium-count') is not None:
+                    numbers.append(_medium_track_count(release))
+                counts[rid].update(n for n in numbers if n is not None)
+    short = {rid for rid in ids if len(counts[rid]) == 1 and next(iter(counts[rid])) < size}
+    eligible = [rid for rid in ids if rid not in short]
+    target = edition_name(album)
+    named = {rid for rid in eligible if target and names[rid] == {target}}
+    named.update(set(named_ids).intersection(eligible))
+    scoped_out = set()
+    if scoped and named and (set(named_ids).intersection(named)
+                             or any(len(supporters[rid]) >= min(2, size) for rid in named)):
+        # Unknown names and broad whole-delivery support can reveal a genuine
+        # alternative parent. Do not suppress them solely for a different ID.
+        scoped_out = {rid for rid in eligible if rid not in named and names[rid] and
+                      target not in names[rid] and (size == 1 or len(supporters[rid]) * 2 < size)}
+    kept = [rid for rid in eligible if rid not in scoped_out]
+    return kept, short, scoped_out
+
+
+def prioritize_release_candidates(audits, release_ids, *, local_album=None,
+                                   local_artist=None, delivered_count=None):
+    """Provider-free, fuzzy *evaluation order* for audio-nominated releases.
+
+    Uses only source fingerprint durations and already-retrieved release-list
+    summaries. Does not fetch metadata, discard candidates, certify a recording,
+    or change the 96-evaluation safety cap. Counts and durations are *soft*:
+    partial albums, enhanced CDs and unknown fields cannot be disproven by a
+    naive exact-size comparison. Only distinct source files provide support.
+
+    Known unofficial releases come after known official ones at equal audio
+    coverage/title relevance. Actual import approval remains in the evaluator.
+    """
+    from difflib import SequenceMatcher
+    identifiers = list(dict.fromkeys(release_ids))
+    if not identifiers:
+        return []
+    identifier_set = set(identifiers)
+    summaries = defaultdict(list)
+    audio_support = defaultdict(set)
+    alternative_support = defaultdict(set)
+    source_durations = {}
+    for audit in audits:
+        if not isinstance(audit, dict):
+            continue
+        path = str(audit.get('path') or '')
+        if not path:
+            continue
+        fingerprint = ((audit.get('evidence') or {}).get('fingerprint') or {})
+        seconds = fingerprint.get('duration')
+        try:
+            seconds = float(seconds)
+            if math.isfinite(seconds) and seconds > 0:
+                source_durations[path] = seconds
+        except (TypeError, ValueError, OverflowError):
+            pass
+        accepted = _accepted_recording(audit, independent=True)
+        entries = [(accepted, audio_support)] if accepted else []
+        for candidate in (audit.get('assessment') or {}).get('candidates') or ():
+            if not isinstance(candidate, dict) or candidate.get('status') != 'verified':
+                continue
+            details = candidate.get('details')
+            if (isinstance(details, dict) and details.get('id') == candidate.get('recording_id')
+                    and (accepted is None or details.get('id') != accepted.get('id'))):
+                entries.append((details, alternative_support))
+        for details, support in entries:
+            if not isinstance(details, dict):
+                continue
+            for release in details.get('release-list') or ():
+                if not isinstance(release, dict) or release.get('id') not in identifier_set:
+                    continue
+                rid = release['id']
+                support[rid].add(path)
+                summaries[rid].append((release, path, details.get('id'), support is audio_support))
+
+    named = _discovery_album_key(local_album)
+    named = re.sub(r'\s*[-–—]\s*single$', '', named).strip()
+    if named in ('unknown album', 'unknown', 'untitled'):
+        named = ''
+    local_credit = tag._normalize_label(local_artist) if isinstance(local_artist, str) else ''
+    expected = delivered_count if type(delivered_count) is int and delivered_count > 0 else len(audits)
+    local_total = sum(source_durations.values()) if len(source_durations) == len(audits) else None
+    edition_terms = ('deluxe', 'expanded', 'anniversary', 'bonus', 'special edition',
+                     'live', 'remix', 'acoustic', 'edit', 'remaster')
+    desired_editions = {word for word in edition_terms if word in named}
+
+    def duration(release):
+        media = release.get('medium-list')
+        if not isinstance(media, list) or not media:
+            return None
+        # Only complete track-list summaries can establish a comparable total.
+        if any(not isinstance(item, dict) or not isinstance(item.get('track-list'), list)
+               or not item['track-list'] for item in media):
+            return None
+        lengths = []
+        for item in media:
+            if not str(item.get('track-count', len(item['track-list']))) == str(len(item['track-list'])):
+                return None
+            for track in item['track-list']:
+                if not isinstance(track, dict):
+                    return None
+                value = track.get('length') or (track.get('recording') or {}).get('length')
+                try:
+                    value = float(value) / 1000
+                    if not math.isfinite(value) or value <= 0:
+                        return None
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                lengths.append(value)
+        return sum(lengths)
+
+    import mixie_config
+    region = mixie_config.load()['release_region']
+
+    def best_rank(identifier, original_index):
+        rows = summaries.get(identifier) or []
+        releases = [entry[0] for entry in rows]
+        titles = [(_discovery_album_key(row.get('title')), row) for row in releases
+                  if isinstance(row.get('title'), str) and row.get('title').strip()]
+        title_ratios = [SequenceMatcher(None, named, title).ratio() for title, _ in titles] if named else []
+        title_score = 0 if named and any(title == named for title, _ in titles) else (1 if title_ratios and max(title_ratios) >= .85 else 2 if not titles or not named else 3)
+        matching_artist = any(local_credit and
+                              tag._normalize_label(row.get('artist-credit-phrase') or '') == local_credit
+                              for row in releases)
+        artist_penalty = 0 if matching_artist else 1
+        statuses = {str(row.get('status')).strip().lower() for row in releases
+                    if isinstance(row.get('status'), str) and row['status'].strip()}
+        status_penalty = 0 if statuses == {'official'} else 2 if statuses and 'official' not in statuses else 1
+        counts = [_medium_track_count(row) for row in releases]
+        counts = [value for value in counts if value is not None]
+        # 1-track inputs to long albums are normal. A release shorter than the
+        # delivered inventory is less plausible but never eliminated here.
+        count_penalty = min((0 if val == expected else
+                             1 if abs(val-expected) <= max(2, expected // 8) else
+                             2 if val >= expected else 3, abs(val-expected)) for val in counts) if counts else (2, 0)
+        differences = []
+        if local_total is not None and counts and expected in counts:
+            # A full supplied album may be compared against a complete remote
+            # album total. Approximate only; it cannot prove an edition.
+            remote_durations = [duration(row) for row in releases if _medium_track_count(row) == expected]
+            differences.extend(abs(value - local_total) / max(local_total, value)
+                               for value in remote_durations if value is not None)
+        # For an incomplete album, compare the *matched songs*, never the
+        # supplied one-song duration against an entire 18-track release.
+        if not differences and source_durations:
+            for release, _path, _recording_id, _independent in rows:
+                remote_times = defaultdict(list)
+                for medium in release.get('medium-list') or ():
+                    if not isinstance(medium, dict):
+                        continue
+                    for track in medium.get('track-list') or ():
+                        if not isinstance(track, dict):
+                            continue
+                        rec = track.get('recording')
+                        rid = rec.get('id') if isinstance(rec, dict) else None
+                        seconds = _remote_audio_seconds(track)
+                        if rid and seconds is not None:
+                            remote_times[rid].append(seconds)
+                if not remote_times:
+                    continue
+                pairs = []
+                seen = set()
+                for _rel, path, recid, independent in rows:
+                    if (not independent or (path, recid) in seen or path not in source_durations
+                            or len(remote_times.get(recid, ())) != 1):
+                        continue
+                    seen.add((path, recid))
+                    pairs.append((source_durations[path], remote_times[recid][0]))
+                if pairs:
+                    local_part = sum(item[0] for item in pairs)
+                    remote_part = sum(item[1] for item in pairs)
+                    differences.append(abs(local_part - remote_part) / max(local_part, remote_part))
+        duration_penalty = min((0 if val <= .03 else 1 if val <= .08 else 2 if val <= .20 else 3, val)
+                               for val in differences) if differences else (2, 0)
+        titles_only = [title for title, _ in titles]
+        if desired_editions:
+            edition_penalty = 0 if any(all(term in title for term in desired_editions) for title in titles_only) else 1
+        else:
+            edition_penalty = 1 if any(any(term in title for term in edition_terms) for title in titles_only) else 0
+        digital = any(any(str(medium.get('format') or '').strip().lower() == 'digital media'
+                              for medium in row.get('medium-list') or () if isinstance(medium, dict))
+                      for row in releases)
+        digital_penalty = 0 if digital else 1 if not any(row.get('medium-list') for row in releases) else 2
+        # Never let fuzzy album title, local totals, media format or total
+        # duration outweigh the number of independently matched audio files.
+        return (-len(audio_support[identifier]), status_penalty, title_score,
+                artist_penalty, -len(alternative_support[identifier]),
+                count_penalty, duration_penalty, edition_penalty,
+                min((mixie_config.region_rank(row, region) for row in releases), default=2),
+                digital_penalty, original_index)
+
+    original_positions = {rid: index for index, rid in enumerate(identifiers)}
+    return sorted(identifiers, key=lambda rid: best_rank(rid, original_positions[rid]))
 
 
 def _discovery_album_key(value):
@@ -1252,13 +1586,12 @@ def _verified_title_album_cohort(audits, remote):
                         and _catalog_song_key(row["details"].get("title")) in titles]
         near_exact = any(isinstance(row.get("duration_difference"), (int, float))
                          and abs(row["duration_difference"]) <= .05 for row in same_version)
-        edition_supported = (strong_album_context and
-            any(row.get("recording_id") in on_release_ids
-                and isinstance(row.get("score"), (int, float)) and row["score"] >= .95
-                and isinstance(row.get("duration_difference"), (int, float))
-                and math.isfinite(row["duration_difference"])
-                and abs(row["duration_difference"]) <= .20
-                for row in same_version))
+        edition_delta = min((abs(row["duration_difference"]) for row in same_version
+                             if row.get("recording_id") in on_release_ids
+                             and isinstance(row.get("score"), (int, float)) and row["score"] >= .95
+                             and isinstance(row.get("duration_difference"), (int, float))
+                             and math.isfinite(row["duration_difference"])), default=math.inf)
+        edition_supported = strong_album_context and edition_delta <= .20
         for candidate_row in assessment.get("candidates") or ():
             if not isinstance(candidate_row, dict):
                 continue
@@ -1275,10 +1608,13 @@ def _verified_title_album_cohort(audits, remote):
                 # edition must have a strong independent majority and its own
                 # exact-version recording must have a verified close timing.
                 # Same-edition alternative takes still require human review.
-                if (edition_supported and candidate_row.get("recording_id")
-                        not in on_release_ids):
-                    continue
                 delta = candidate_row.get("duration_difference")
+                if edition_supported and candidate_row.get("recording_id") not in on_release_ids:
+                    untimed = delta is None and candidate_row.get('status') == 'probable'
+                    separated = (isinstance(delta, (int, float)) and math.isfinite(delta)
+                                 and round((abs(delta) - edition_delta) * 1000) > 50)
+                    if untimed or separated:
+                        continue
                 # The version suffix itself does not change the underlying
                 # song title.  Exclude only a clearly longer/shorter *same-song*
                 # candidate, never a distinct composition or unknown take.
@@ -1307,12 +1643,19 @@ def _verified_title_album_cohort(audits, remote):
                 for candidate_row in assessment.get("candidates") or ())
                 and len(viable_ids) < 2):
             return {}
-        # Multiple verified MBIDs for the same named song are one mapping.
-        selected = min((details for pos, details in viable if pos == position),
+        # A listening preference applies only to time-equivalent catalog variants.
+        options = [details for pos, details in viable if pos == position]
+        edit = None
+        if clean_explicit_catalog_equivalent(options):
+            ids = {item['id'] for item in options}
+            if not edit_timings_agree([row for row in assessment['candidates'] if row.get('recording_id') in ids]):
+                return {}
+            import mixie_config
+            edit = mixie_config.load()['recording_edit']
+        selected = min(options,
                        key=lambda details: (
                            0 if strong_album_context and details["id"] in on_release_ids else 1,
-                           0 if re.search(r"\bexplicit\b|\buncensored\b",
-                                          str(details.get("disambiguation") or ""), re.I) else 1,
+                           _edit_rank(details, edit) if edit else 0,
                            str(details["id"])))
         path = Path(audit["path"])
         if path in resolved:
@@ -1328,6 +1671,24 @@ def _catalog_explicit(details):
         return False
     return bool(re.search(r"\bexplicit\b|\buncensored\b", " ".join(
         str(details.get(name) or "") for name in ("title", "disambiguation")), re.I))
+
+
+def _edit_rank(details, preferred):
+    text = " ".join(str(details.get(k) or "") for k in ("title", "disambiguation"))
+    markers = {"explicit": _catalog_explicit(details), "clean": bool(re.search(r"\b(?:clean|censored)\b", text, re.I))}
+    return 0 if markers[preferred] else 2 if any(markers.values()) else 1
+
+
+def edit_timings_agree(rows):
+    """Every competing edit must agree with the file and with its peers within 50 ms."""
+    lengths = []
+    for row in rows:
+        delta = row.get('duration_difference')
+        length = _positive_integer((row.get('details') or {}).get('length'))
+        if length is None or not isinstance(delta, (int, float)) or not math.isfinite(delta) or round(abs(delta) * 1000) > 50:
+            return False
+        lengths.append(length)
+    return bool(lengths) and max(lengths) - min(lengths) <= 50
 
 
 def clean_explicit_catalog_equivalent(recordings):
@@ -1795,6 +2156,81 @@ def evaluate_release_candidate(audits, release_id, *, local_tracks=(), manual_ma
     if edges:
         review.update(edges)
         reasons.append("ambiguous_position_mapping")
+    # A nearly complete independently fingerprint-mapped album may leave ONE
+    # entirely unidentified file.  The original whole-album cohort rejects
+    # all files if even one accepted anchor is missing usable *duration*
+    # metadata; that should not discard the independent identities already
+    # mapped by this evaluator.  Finish only the unique residual position,
+    # never from local tags alone or merely because durations look similar.
+    # This is an album-level *song placement*, not an independent MBID claim.
+    if (not conflicting and remote_complete and not report["errors"]
+            and len(paths) == len(remote) >= 5
+            and len(matched) == len(paths) - 1
+            and len(review) == 1 and not edges):
+        remaining_paths = set(paths) - set(matched.values())
+        remaining_positions = set(remote) - set(matched)
+        if len(remaining_paths) == len(remaining_positions) == 1:
+            orphan = next(iter(remaining_paths))
+            position = next(iter(remaining_positions))
+            audit_by_path = {Path(row["path"]): row for row in audits}
+            orphan_audit = audit_by_path[orphan]
+            assessment = orphan_audit.get("assessment") or {}
+            fingerprint = (orphan_audit.get("evidence") or {}).get("fingerprint") or {}
+            # All other files must be independently identified, including
+            # distinct MusicBrainz IDs; never use self-supporting guesses.
+            anchors = [audit_by_path[path] for path in matched.values()]
+            independently_mapped = all(
+                (_accepted_recording(row, independent=True) or {}).get("id")
+                in by_recording and
+                (_accepted_recording(row, independent=True) or {}).get("id")
+                == remote[next(pos for pos, owner in matched.items()
+                               if owner == Path(row["path"]))]["recording_id"]
+                for row in anchors)
+            # Only a genuine zero-candidate orphan is eligible.  Even an
+            # inconclusive hydrated hit could be a different live/remix take.
+            competing_audio = bool(assessment.get("candidates"))
+            # Local title is strictly corroboration: the remaining release
+            # position, fourteen independent anchors, and near-exact timed
+            # audio are required first.  Repeated catalog titles, numbered
+            # placeholders and version suffix conflicts all veto inference.
+            present_metadata = (orphan_audit.get("existing")
+                                if isinstance(orphan_audit.get("existing"), dict)
+                                else next((row for row in local_tracks
+                                           if Path(row.get("path", "")) == orphan), {}))
+            source_title = present_metadata.get("title") if isinstance(present_metadata, dict) else None
+            if isinstance(source_title, (list, tuple)):
+                source_title = source_title[0] if len(source_title) == 1 else None
+            remote_title = remote[position].get("recording_title") or remote[position].get("title")
+            catalog_names = [_catalog_song_key(row.get("recording_title") or row.get("title"))
+                             for row in remote.values()]
+            exact_unique_title = (isinstance(source_title, str) and
+                                  _catalog_song_key(source_title) and
+                                  _catalog_song_key(source_title) == _catalog_song_key(remote_title) and
+                                  catalog_names.count(_catalog_song_key(remote_title)) == 1 and
+                                  _material_recording_version({"title": source_title}) ==
+                                  _material_recording_version({
+                                      "title": remote[position].get("title"),
+                                      "disambiguation": remote[position].get("recording_disambiguation")}) )
+            try:
+                observed_seconds = float(fingerprint.get("duration"))
+            except (TypeError, ValueError, OverflowError):
+                observed_seconds = float("nan")
+            expected_seconds = _remote_audio_seconds(remote[position])
+            timed = (expected_seconds is not None and
+                     math.isfinite(observed_seconds) and observed_seconds > 0 and
+                     abs(observed_seconds - expected_seconds) <= MAX_ORPHAN_DURATION_DELTA)
+            if (independently_mapped and exact_unique_title and timed
+                    and assessment.get("complete") is True and not assessment.get("errors")
+                    and not assessment.get("release_id") and not competing_audio
+                    and _accepted_recording(orphan_audit) is None):
+                matched[position] = orphan
+                review.discard(orphan)
+                # The only unresolved source was placed. Keep the separate
+                # album-context provenance for downstream canonical output.
+                reasons[:] = [reason for reason in reasons
+                              if reason != "unresolved_recording_identity"]
+                reasons.append("resolved_by_album_context")
+                report.setdefault("album_context_paths", []).append(str(orphan))
     local_tracks = list(local_tracks)
     local = {Path(track["path"]): track for track in local_tracks}
     if len(local) != len(local_tracks):
@@ -1899,7 +2335,7 @@ def _verified_standard_superset(candidate, complete):
 
 
 def compare_release_candidate_reports(audits, evaluations, *, unexamined_release_ids=(),
-                                      standard_album_preference=False):
+                                      standard_album_preference=False, excluded_release_ids=()):
     """Pure full-album consensus gate; never choose the first compatible release.
 
     Use AFTER bounded evaluation and BEFORE selecting a full automatic album.
@@ -1914,7 +2350,7 @@ def compare_release_candidate_reports(audits, evaluations, *, unexamined_release
     signatures, errors = {}, []
     # Retain nominated competitors even if a caller forgets to pass its budget
     # remainder. Discovery is provider-free and grants no positive authority.
-    unresolved = set(unexamined_release_ids) | set(discover_release_candidates(audits))
+    unresolved = (set(unexamined_release_ids) | set(discover_release_candidates(audits))) - set(excluded_release_ids)
     membership_unknown = [Path(audit["path"]) for audit in audits
                           if _accepted_recording(audit, independent=True) is None
                           and any(isinstance(row, dict) and row.get("status") == "verified"
@@ -2046,8 +2482,9 @@ def identify_artist(tracks):
     }
 
     # Prefer a consistent album artist
-    if len(album_artists) == 1:
-        return next(iter(album_artists))
+    equivalents = {mixie_versions.credit_key(v) for v in album_artists}
+    if len(equivalents) == 1:
+        return next(t['album_artist'][0].strip() for t in tracks if t.get('album_artist') and t['album_artist'][0].strip())
 
     # Conflicting album artists require review
     if len(album_artists) > 1:
@@ -2065,11 +2502,11 @@ def identify_artist(tracks):
         return artists[0]
 
     # A strict majority can provide an unverified search hint
-    artist_counts = Counter(artists)
+    artist_counts = Counter(mixie_versions.credit_key(a) for a in artists)
     candidate, count = artist_counts.most_common(1)[0]
     if count > len(tracks) / 2:
         print(f"Using search hint: {candidate} (unverified)")
-        return candidate
+        return next(a for a in artists if mixie_versions.credit_key(a)==candidate)
     return None
 
 

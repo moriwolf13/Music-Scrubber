@@ -11,8 +11,14 @@ from datetime import datetime, timezone
 
 
 SOURCE_FILES = (
+    "mixie_live_staging.py",
+    "mixie_versions.py", "mixie_workstation.py", "mixie_native_worker.py", "mixie_qt.py",
+    "mixie_qt_widgets.py", "mixie_progress.py", "mixie_qt_progress.py", "mixie_full_retest.py", "mixie_retest_report.py", "mixie_qt_ingest.py", "mixie_qt_review.py",
+    "mixie_review_web.py", "review_desk.html", "review_desk.css", "review_desk.js",
+    "mixie_review_console.py", "mixie_review_display.py", "mixie_album_defaults.py", "mixie_tag_sequence.py", "mixie_manual_edition.py", "mixie_review_session.py", "mixie_release_ownership.py", "mixie_staging_match.py",
+    "mixie_fingerprint_copies.py", "mixie_staging.py", "mixie_staging_finalize.py", "mixie_legacy_snapshots.py", "mixie_partial_folders.py", "mixie_review_questions.py",
     "mixie.py", "audio.py", "lookup.py", "tag.py", "sort.py",
-    "archive.py", "constants.py", "review.py", "mixie_review_ui.py", "mixie_library_merge.py", "mixie_terminal.py", "mixie_artwork.py", "mixie_batch_duplicates.py", "mixie_finalizer.py", "mixie_shared_originals.py",
+    "archive.py", "constants.py", "review.py", "mixie_review_ui.py", "mixie_library_merge.py", "mixie_terminal.py", "mixie_events.py", "mixie_runlog.py", "mixie_config.py", "mixie_settings.py", "mixie_gui.py", "mixie_gui_presentation.py", "mixie_retest.py", "mixie_artwork.py", "mixie_batch_duplicates.py", "mixie_source_librarian.py", "mixie_recording_tags.py", "mixie_album_purchase.py", "mixie_cue.py", "mixie_edition_labels.py", "mixie_delivery_context.py", "mixie_finalizer.py", "mixie_shared_originals.py", "mixie_archive_layout.py",
 )
 LEGACY_TESTS = (
     "mixie_auto_ingest_integration_test.py", "mixie_inbox_purge_test.py",
@@ -25,11 +31,15 @@ def copy_source(path, destination):
     shutil.copy2(path, destination)
 
 
+def child_deadline():
+    return max(240, min(900, int(os.environ.get('MIXIE_TEST_TIMEOUT', 240))))
+
+
 def run_child(command, script, environment):
     with subprocess.Popen(command, cwd=script, env=environment,
                           stdin=subprocess.DEVNULL, start_new_session=True) as child:
         try:
-            return child.wait(timeout=240)
+            return child.wait(timeout=child_deadline())
         except subprocess.TimeoutExpired:
             # A killed test must not leave its ffmpeg running in the background.
             try:
@@ -37,7 +47,7 @@ def run_child(command, script, environment):
             except ProcessLookupError:
                 pass
             child.wait()
-            print('  ✗ Regression suite exceeded the 240-second safety limit; '
+            print(f'  ✗ Regression suite exceeded the {child_deadline()}-second safety limit; '
                   'see flushed active phase/test and watchdog stacks in the detailed log.', flush=True)
             return 124
 
@@ -52,6 +62,8 @@ def preserve_log(source, detailed):
     logs.mkdir(exist_ok=True)
     destination = logs / ('regression-' + datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f') + '.log')
     shutil.copyfile(detailed, destination)
+    for old in sorted((p for p in logs.glob('regression-*.log') if p.is_file() and not p.is_symlink()), reverse=True)[2:]:
+        old.unlink(missing_ok=True)
     print('  Detailed diagnostic log:', destination, flush=True)
     return True
 
@@ -59,7 +71,7 @@ def preserve_log(source, detailed):
 def run():
     started = time.monotonic()
     source = Path(__file__).resolve().parents[1]
-    print('  Preparing disposable offline regression workspace (240s child deadline).', flush=True)
+    print(f'  Preparing disposable offline regression workspace ({child_deadline()}s child deadline).', flush=True)
     # Ignore an inherited TMPDIR: test payloads must never be created in live data.
     with tempfile.TemporaryDirectory(prefix="mixie-v11-isolated-", dir="/tmp") as temporary:
         root = Path(temporary).resolve()
@@ -76,16 +88,15 @@ def run():
             copy_source(source / "tests" / "legacy" / name, script / name)
         tests = script / "tests"
         tests.mkdir()
-        copy_source(source / "docs" / "stress_test.txt", tests / "stress_test.txt")
         for path in (source / "tests").glob("*.py"):
             copy_source(path, tests / path.name)
-        # Version-pinned, public-catalog-only summary of the user's submitted
-        # release evidence, kept out of production audio and review state.
-        fixture = source / "tests" / "fixtures" / "review_evidence_20261123.json"
-        if fixture.is_file() and not fixture.is_symlink():
-            fixture_target = tests / "fixtures"
-            fixture_target.mkdir()
-            copy_source(fixture, fixture_target / fixture.name)
+        # Copy the bundled catalog fixture and the optional local provider replay.
+        for name in ("review_evidence_20261123.json", "deck_queue_tracks_20261124.json.gz"):
+            fixture = source / "tests" / "fixtures" / name
+            if fixture.is_file() and not fixture.is_symlink():
+                fixture_target = tests / "fixtures"
+                fixture_target.mkdir(exist_ok=True)
+                copy_source(fixture, fixture_target / name)
         home = root / "home"
         home.mkdir()
         detailed = root / 'regression-details.log'

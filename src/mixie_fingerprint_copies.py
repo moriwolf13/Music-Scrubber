@@ -1,0 +1,361 @@
+"""Reduce an organized working album during local fingerprinting, before edition discovery."""
+from collections import defaultdict
+from copy import deepcopy
+import hashlib
+from pathlib import Path
+import re
+import subprocess
+import time
+
+from mutagen import File, MutagenError
+from mutagen.aiff import AIFF
+from mutagen.flac import FLAC
+from mutagen.wave import WAVE
+
+import audio
+import lookup
+import mixie_versions as versions
+import mixie_events
+import mixie_album_defaults
+import mixie_delivery_context
+import mixie_recording_tags as labels
+import mixie_staging as staging
+import sort
+import tag
+
+
+def _position(track, leaf):
+    disc, _ = tag.parse_disc_number(track.get('disc_number'))
+    number, _ = tag.parse_track_number(track.get('track_number'))
+    if not disc:
+        parent = Path(leaf).parent
+        if match := staging.DISC.fullmatch(parent.name):
+            disc = int(match[1])
+    return int(disc) if disc else None, int(number) if number else None
+
+
+def _copy_groups(members):
+    """A recording deliberately used at two known positions keeps both appearances."""
+    known = {(disc or 1, number) for _, (disc, number), _ in members if number}
+    by_position = defaultdict(list)
+    for leaf, (disc, number), quality in members:
+        possible = [pos for pos in known if (not disc or disc == pos[0]) and (not number or number == pos[1])]
+        if len(possible) == 1:
+            position = possible[0]
+        elif number:
+            position = (disc or 1, number)
+        elif not known:
+            position = (disc or 1, None)
+        else:
+            continue  # The copy could belong to more than one occurrence.
+        by_position[position].append((quality, leaf))
+    for copies in by_position.values():
+        if len(copies) > 1:
+            yield [leaf for _, leaf in sorted(copies, key=lambda v: (tuple(-n for n in v[0]), v[1]))]
+
+
+def _rendition(track):
+    # A fingerprint and total duration can agree on two explicitly labelled
+    # performances. Keep those alternatives available for edition matching.
+    versions = set()
+    guests = set()
+    for title in track.get('title', ()):
+        versions.update(labels._versions({'title': title}))
+        for name in re.findall(r'(?:[\[(]\s*|\s+)(?:feat\.?|ft\.?|featuring)\s+([^()\[\]]+)', title, re.I):
+            guests.add(labels.name_key(name))
+    for credit in track.get('artist') or ():
+        feature = labels._FEATURE.search(credit)
+        if feature:
+            guests.add(labels.name_key(feature[1]))
+    return frozenset(versions), frozenset(guests)
+
+
+def _local_fingerprints(album, folder):
+    buckets = defaultdict(list)
+    inspected = {}
+    next_update = 0
+    for index, row in enumerate(album['tracks'], 1):
+        path = Path(row['path']).absolute()
+        leaf = path.relative_to(folder).as_posix()
+        mixie_events.emit('file_progress', phase='Fingerprinting', index=index, total=len(album['tracks']),
+                          id=mixie_events.track_key(path), filename=path.name)
+        if time.monotonic() >= next_update:
+            print(f"Fingerprinting {album['album']} · {index}/{len(album['tracks'])} · {path.name}", flush=True)
+            next_update = time.monotonic() + 5
+        try:
+            revision = audio._file_revision(path)
+            fingerprint, error = audio.inspect_audio(path)
+            if audio._file_revision(path) != revision:
+                raise RuntimeError('Track changed during fingerprinting: ' + path.name)
+            if error or fingerprint is None:
+                inspected[path] = {'version': 1, 'revision': revision, 'inspection_error': error or 'Invalid audio.'}
+                continue
+            fp = audio._validated_fingerprint(fingerprint)
+            inspected[path] = {'version': 1, 'revision': revision, 'fingerprint': fp, 'evidence': None}
+            track = File(path)
+            if track is None:
+                continue
+            info = track.info
+            quality = (int(isinstance(track, (FLAC, AIFF, WAVE))),
+                       getattr(info, 'bits_per_sample', 0), getattr(info, 'sample_rate', 0),
+                       getattr(info, 'bitrate', 0), sum(bool(row.get(k)) for k in
+                           ('title', 'artist', 'album_artist', 'track_number', 'disc_number', 'date')))
+            # fpcalc durations may be whole seconds. Also require the precise
+            # Mutagen duration and channel count, covering differently-ended edits.
+            duration = round(info.length * 1000)
+            if duration > 0 and info.channels > 0:
+                key = (fp['fingerprint'], info.channels)
+                buckets[key].append((duration, leaf, _position(row, leaf), quality))
+        except (OSError, ValueError, KeyError, MutagenError, subprocess.SubprocessError) as error:
+            if path not in inspected and path.exists():
+                inspected[path] = {'version': 1, 'revision': audio._file_revision(path), 'inspection_error': str(error)}
+    if album['tracks']:
+        mixie_events.emit('file_progress', phase='Fingerprinting', index=len(album['tracks']),
+                          total=len(album['tracks']), finished=True)
+    # Anchor each group at its shortest member. A chain of near durations must
+    # never collapse two recordings more than 50 ms apart.
+    groups = {}
+    for (fingerprint, channels), files in buckets.items():
+        anchor = None
+        for duration, leaf, position, quality in sorted(files, key=lambda item: (item[0], item[1])):
+            if anchor is None or duration - anchor > 50:
+                anchor = duration
+                group = groups[fingerprint, channels, anchor] = []
+            group.append((leaf, position, quality))
+    return groups, inspected
+
+
+def _confirmed_copies(leaves, rows, folder, same_audio, unique_slot):
+    """A shared fingerprint shortlists copies. Conflicting version labels need full stream proof."""
+    groups = []
+    for leaf in leaves:
+        label = _rendition(rows[leaf])
+        title, conflict = versions.effective_title(rows[leaf])
+        marker = versions.master_key(versions.master(title)[1])
+        for representative, labels, members in groups:
+            other_title, other_conflict = versions.effective_title(rows[representative])
+            if conflict or other_conflict or marker != versions.master_key(versions.master(other_title)[1]):
+                continue
+            if label in labels or (unique_slot and same_audio(folder / representative, folder / leaf)):
+                members.append(leaf)
+                labels.add(label)
+                break
+        else:
+            groups.append((leaf, {label}, [leaf]))
+    return [members for _, _, members in groups if len(members) > 1]
+
+
+def _duplicate_position(album, members, rows, folder, same_audio):
+    """Reconcile conflicting tags only when a numbered copy and the named tracklist agree."""
+    if len(members) < 2:
+        return None
+    slots = {(disc or 1, number) for _, (disc, number), _ in members}
+    if len(slots) < 2 or any(number is None for disc, number in slots):
+        return None
+    leads = mixie_album_defaults.album_artist(album['tracks'])
+    # Inspect the two occurrences here, not unrelated songs from the same album.
+    rows = {leaf: rows[leaf] for leaf, _, _ in members}
+    names = {labels.name_key(labels._base_title(row['title'][0])) for row in rows.values() if len(row.get('title') or ())==1}
+    if (not leads or not all(len(row.get('title') or ())==1 for row in rows.values()) or len(names)!=1 or
+            len({_rendition(row) for row in rows.values()}) != 1 or
+            len({versions.master_key(versions.master(versions.effective_title(r)[0])[1]) for r in rows.values()}) != 1 or
+            any(versions.effective_title(r)[1] for r in rows.values()) or
+            len({tuple(labels.name_key(v) for v in row.get('artist') or ()) for row in rows.values()}) != 1):
+        return None
+    marked = {leaf for leaf, (_,number), _ in members if
+              (m := re.match(r'^(\d{1,3})\s*[-.]\s*', Path(leaf).name)) and int(m[1]) == number}
+    if len(marked) != 1:
+        return None  # two explicitly numbered appearances may be intentional.
+    best = next(iter(marked))
+    qualities = {leaf:quality[:4] for leaf, _, quality in members}
+    if qualities[best] != max(qualities.values()) or not all(
+            same_audio(folder/best,folder/leaf) for leaf, _, _ in members if leaf != best):
+        return None
+    expected = next((disc or 1,n) for leaf,(disc,n),_ in members if leaf == best)
+    try:
+        ids = lookup.find_exact_album_releases(leads,album['album'])
+        found = False
+        for _, meta, sequence in mixie_delivery_context._references(ids):
+            if (labels.name_key(meta.get('album') or '')!=labels.name_key(album['album'])
+                    or not labels._credit_agrees(leads,meta.get('album_artist') or '',{})):
+                continue
+            occurrences = {pos for pos,t in sequence.items() if labels.name_key(labels._base_title(t['title'])) in names}
+            if occurrences and occurrences != {expected}:
+                return None
+            found |= occurrences == {expected}
+        return best if found else None
+    except (OSError, ValueError, lookup.musicbrainzngs.MusicBrainzError):
+        return None
+
+
+def _blocked(album, message, requested):
+    note = f"{album['album']}: {message}"
+    if requested:
+        raise ValueError(note)
+    print('Duplicate grouping deferred: ' + note, flush=True)
+    return {}
+
+
+def _merged_fields(issue, redirects):
+    """Combine compatible edits only after the audio grouping proved the two paths equivalent."""
+    result = deepcopy(issue.get('tag_edits') or {})
+    tracks = {}
+    for path, values in result.get('tracks', {}).items():
+        target = redirects.get(path, path)
+        chosen = tracks.setdefault(target, {})
+        for field, value in values.items():
+            if field in chosen and chosen[field] != value:
+                raise ValueError(f'Different saved {field} values on copies of {Path(target).name}. '
+                                 'Give both copies the same value before grouping.')
+            chosen[field] = value
+    if tracks:
+        result['tracks'] = tracks
+    return result
+
+
+def prepare(album, pinned, related_issues, *, requested=False):
+    """Publish a representative-only working folder and return the reusable local inspections."""
+    if not album.get('organized') or len(album['tracks']) < 2:
+        return {}
+    folder = Path(sort.staging_folder).absolute()
+    name, = {Path(row['path']).relative_to(folder).parts[0] for row in album['tracks']}
+    plans = staging.records()
+    transfer_edits = False
+    selected_art = None
+    prior = related_issues[0] if len(related_issues) == 1 else None
+    if name in pinned:
+        if name in staging._pinned_albums(plans, []):
+            return _blocked(album, 'An existing library or archive receipt owns this staged inventory. '
+                            'Recheck its library file or finish backup / cleanup first.', requested)
+        if prior is None or set(prior['tracks']) != {
+                Path(row['path']).relative_to(folder).as_posix() for row in album['tracks']}:
+            return _blocked(album, 'A different review owns files in this folder.', requested)
+        import mixie
+        import mixie_review_questions as questions
+        pin = mixie.review_fingerprint(prior)
+        draft = prior.get('interpretation') or {}
+        if (prior.get('source_fingerprint') != pin or prior.get('review_status') == 'reviewed'
+                or draft.get('user_approved') or draft.get('status') not in (None, 'draft')
+                or any(prior.get(k) for k in ('decisions','decision')) or questions.held_track(pin)):
+            return _blocked(album, 'A saved approval, file choice, or changed source needs attention '
+                            'before these copies can be regrouped.', requested)
+        chosen_cover = prior.get('artwork_decision') or questions.selected_cover(pin)
+        if chosen_cover:
+            if chosen_cover.get('kind') != 'review_artwork_file':
+                return _blocked(album, 'The existing artwork decision is bound to a source file.', requested)
+            mixie._review_artwork_snapshot(chosen_cover)
+            selected_art = chosen_cover
+        if (draft or prior.get('chosen_edition')) and not requested:
+            return _blocked(album, 'Open Review and check the copies before replacing this release draft.', False)
+        transfer_edits = True
+    if requested and prior is None:
+        raise ValueError('Refresh this album before checking duplicate files.')
+    folder = folder / name
+    plan = plans[name]
+    buckets, inspected = _local_fingerprints(album, folder)
+    if sort.file_manifest(folder) != plan['payload_hashes']:
+        raise RuntimeError('Working album changed during fingerprinting: ' + name)
+    if any(audio._file_revision(path) != entry['revision'] for path, entry in inspected.items()):
+        raise RuntimeError('A fingerprinted track changed: ' + name)
+    updated = deepcopy(plan)
+    sources = {}
+    removed = set()
+    grouped = []
+    import mixie_release_ownership as ownership
+    standalone = ownership.single(album)
+    rows = {Path(row['path']).relative_to(folder).as_posix(): row for row in album['tracks']}
+    recordings_by_slot = defaultdict(set)
+    for key, members in buckets.items():
+        for leaf, (disc, number), quality in members:
+            if number:
+                recordings_by_slot[disc or 1, number].add(key[0])
+    for key, members in buckets.items():
+        if standalone and len(members)>1:
+            # A single can inherit its position on the parent album. Validate the
+            # complete streams before collapsing copies at different positions.
+            first = folder/members[0][0]
+            if all(ownership.same_audio(first,folder/m[0]) for m in members[1:]):
+                members=[(leaf,(1,1),quality) for leaf,position,quality in members]
+
+        fingerprint = key[0]
+        confirmed = None if standalone else _duplicate_position(album, members, rows, folder, ownership.same_audio)
+        if confirmed:
+            groups = [[confirmed] + [leaf for leaf, _, _ in members if leaf != confirmed]]
+        else:
+            groups = _copy_groups(members)
+        for group in groups:
+            slots = [_position(rows[leaf], leaf) for leaf in group]
+            unique_slot = all(n and recordings_by_slot[d or 1,n] == {fingerprint} for d,n in slots)
+            for copies in _confirmed_copies(group, rows, folder, ownership.same_audio, unique_slot):
+                winner, *duplicates = copies
+                grouped.append((winner, duplicates, _position(rows[winner], winner)))
+                origins = {}
+                for leaf in copies:
+                    primary = plan['origins'][leaf]
+                    for source_path in plan['tracks'][leaf]:
+                        source, member = source_path.split('/', 1)
+                        if source not in sources:
+                            record = sort.staging_provenance(source, verify_payload=False)
+                            if not record or record.get('transaction_id') != plan['transactions'][source]:
+                                raise RuntimeError('Original download occurrence changed: ' + source)
+                            sources[source] = record
+                        digest = sources[source]['payload_hashes'][member]
+                        if source_path == primary and digest != plan['payload_hashes'][leaf]:
+                            raise RuntimeError('Fingerprint no longer refers to this physical original.')
+                        origins[source_path] = digest
+                updated['tracks'][winner] = sorted(origins)
+                proofs = updated.setdefault('fingerprint_copies', {})
+                proofs[winner] = {'fingerprint_sha256': hashlib.sha256(fingerprint.encode()).hexdigest(),
+                                  'sources': origins}
+                for leaf in duplicates:
+                    removed.add(leaf)
+                    for field in ('tracks', 'payload_hashes', 'origins', 'unfiled', 'fingerprint_copies'):
+                        if field in updated:
+                            updated[field].pop(leaf, None)
+    if not removed:
+        return inspected
+    redirects = {name + '/' + duplicate: name + '/' + winner for winner, copies, _ in grouped
+                 for duplicate in copies}
+    carry = transfer_edits or (requested and prior is not None)
+    if carry:
+        import mixie
+        try:
+            edits = _merged_fields(prior, redirects)
+        except ValueError as error:
+            return _blocked(album, str(error), requested)
+    staging.checked_plan(name, updated)
+    with sort._staging_lock():
+        if staging.records().get(name) != plan or sort.file_manifest(folder) != plan['payload_hashes']:
+            raise RuntimeError('Staged album changed before duplicate copies could be filed.')
+        intent = staging._location().with_name('album-replacement.json')
+        if intent.exists():
+            raise RuntimeError('Another staged album update needs recovery.')
+        change = {'old': {name: plan}, 'added': {name: updated}, 'reviews': related_issues,
+                  'representatives_only': True}
+        if carry:
+            if selected_art:
+                change['selected_cover'] = selected_art
+            change['copy_redirects'] = redirects
+            change['carry_duplicate_fields'] = True
+            change['merged_fields'] = edits
+            change['review_evidence_current'] = prior.get('source_fingerprint') == mixie.review_fingerprint(prior)
+        sort._atomic_json(intent, change)
+        staging._finish_replan()
+    # The replacement copied surviving files from their exact pinned originals.
+    # Rebind this pass's evidence only after checking the published file hashes.
+    if sort.file_manifest(folder) != updated['payload_hashes']:
+        raise RuntimeError('Representative tracks changed during publication.')
+    album['tracks'] = [r for r in album['tracks'] if Path(r['path']).relative_to(folder).as_posix() not in removed]
+    album['folder'] = Path(album['tracks'][0]['path']).parent
+    if carry:
+        album['_grouped_review_edits'] = True
+    for winner, duplicates, (disc, number) in grouped:
+        slot = f'disc {disc or 1}, track {number}' if number else 'same recording'
+        names = ', '.join(Path(name).name for name in duplicates)
+        note = f'{slot} · kept {Path(winner).name} · grouped {names}'
+        print(f'Confirmed duplicate in {album["album"]}: {note}', flush=True)
+        mixie_events.emit('duplicates_grouped', album_id=mixie_events.album_key(album), label=note)
+    print(f"Grouped {len(removed)} duplicate track(s) in {album['album']}. "
+          f"{len(album['tracks'])} track(s) continue to identification.", flush=True)
+    return {path: {**entry, 'revision': audio._file_revision(path)} for path, entry in inspected.items()
+            if path.relative_to(folder).as_posix() not in removed}

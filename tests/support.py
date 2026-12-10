@@ -186,10 +186,14 @@ def install_guard(*, profile=False):
 
 
 class WorkspaceCase(unittest.TestCase):
+    # Historical examples and pre-existing-library fixtures use numbered filenames.
+    filename_format = 'number_title'
+
     def setUp(self):
         if not os.environ.get("MIXIE_ISOLATED_TESTS"):
             raise RuntimeError("Run through tests/run_isolated.py only.")
         import archive
+        import mixie_config
         import sort
         import tag
         self.temporary = tempfile.TemporaryDirectory(prefix="case-")
@@ -205,6 +209,9 @@ class WorkspaceCase(unittest.TestCase):
             folder.mkdir(parents=True, exist_ok=True)
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.multiple(mixie_config, ROOT=self.script,
+                                                SETTINGS_PATH=self.script/'.mixie-settings.json'))
+        mixie_config.save(dict(mixie_config.defaults(), filename_format=self.filename_format))
         for module, values in (
             (tag, {"script_folder": self.script, "staging_folder": self.stage,
                    "library_folder": self.library}),

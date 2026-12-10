@@ -18,6 +18,7 @@ from pathlib import Path
 
 import constants
 import sort
+import mixie_archive_layout as layout
 
 MANIFEST_NAME = 'mixie-archive-manifest.json'
 _SOURCE_FIELDS = {'name', 'source_name', 'source_kind', 'source_hashes',
@@ -117,9 +118,12 @@ def delivery_descriptor(source):
         if not sort._safe_name(source[key]):
             raise RuntimeError('Invalid shared-originals delivery name.')
     original, stage = _path(source['source']), _path(source['stage'])
+    proof = source['provenance']
+    if not isinstance(proof, dict):
+        raise RuntimeError('Invalid shared-originals source provenance.')
+    stage_root = sort.original_store() if proof.get('album_storage') == 'private' else _path(sort.staging_folder)
     if (original.parent != _path(sort.inbox_folder) or original.name != source['source_name']
-            or stage.parent != _path(sort.staging_folder) or stage.name != source['name']
-            or not isinstance(source['provenance'], dict)):
+            or stage.parent != stage_root or stage.name != source['name']):
         raise RuntimeError('Shared-originals source/stage boundary mismatch.')
     _directory(original.parent, missing_ok=True)
     _directory(stage, missing_ok=True)
@@ -147,13 +151,15 @@ def _layout(backup_root, descriptor):
     root = _path(backup_root)
     _directory(root, missing_ok=True)
     if any(root.is_relative_to(Path(folder).resolve()) for folder in
-           (sort.inbox_folder, sort.staging_folder, sort.music_library_folder)):
+           (sort.inbox_folder, sort.staging_folder, sort.original_store(), sort.music_library_folder)):
         raise RuntimeError('Archive storage cannot be inside Inbox, staging, or Music Library.')
     shared = root / 'Originals' / 'Shared'
     _directory(shared / 'deliveries', missing_ok=True)
     _directory(shared / 'sha256', missing_ok=True)
     identity = hashlib.sha256(_json(descriptor)).hexdigest()
-    journal = shared / 'deliveries' / f'{identity}.json'
+    journal_root = layout.state(root) if layout.active(root) else shared
+    journal = journal_root / 'deliveries' / f'{identity}.json'
+    _directory(journal.parent, missing_ok=True)
     partial = journal.with_suffix('.partial')
     temporary = journal.with_suffix('.json.tmp')
     if os.path.lexists(temporary):
@@ -172,11 +178,31 @@ def _record(shared, identity, descriptor, digest):
 
 
 def _check_record(shared, identity, descriptor, record):
-    if (not isinstance(record, dict) or type(record.get('version')) is not int
-            or not sort._is_sha256(record.get('file_sha256'))
-            or record != _record(shared, identity, descriptor, record['file_sha256'])):
+    if not isinstance(record, dict) or not sort._is_sha256(record.get('file_sha256')):
+        raise RuntimeError('Invalid shared-originals record.')
+    backup = shared.parent.parent
+    marker = layout.active(backup)
+    digest = record['file_sha256']
+    if record.get('version') == 2 and marker:
+        if (set(record) != {'version','object_id','path','file_sha256','entries'}
+                or record['object_id'] != identity or record['entries'] != _entries(descriptor)):
+            raise RuntimeError('Invalid artist archive pin.')
+        rel = _path(record['path']).relative_to(backup)
+        return layout.visible(backup, rel, identity)
+    if type(record.get('version')) is not int or record != _record(shared, identity, descriptor, digest):
         raise RuntimeError('Shared-originals record identity/path/inventory mismatch.')
+    if marker:
+        mapped = marker['legacy'].get(identity)
+        if not mapped or mapped['sha256'] != digest:
+            raise RuntimeError('Missing or stale legacy archive migration binding.')
+        return layout.visible(backup, mapped['path'], identity)
     return Path(record['path'])
+
+
+def archive_path(backup, source, record):
+    descriptor = delivery_descriptor(source)
+    shared, ident, _, _ = _layout(backup, descriptor)
+    return _check_record(shared, ident, descriptor, record)
 
 
 def _read_journal(journal, shared, identity, descriptor):
@@ -398,7 +424,7 @@ def _write_partial(partial, source, descriptor):
     sort._sync_directory(partial.parent)
 
 
-def ensure_archive(backup_root, source):
+def ensure_archive(backup_root, source, *, artist=None):
     """Verify/reuse or durably publish one delivery; never modify source/stage."""
     descriptor = delivery_descriptor(source)
     shared, identity, journal, partial = _layout(backup_root, descriptor)
@@ -411,7 +437,13 @@ def ensure_archive(backup_root, source):
     if row is None and os.path.lexists(partial):
         raise RuntimeError('Unknown shared-originals partial without durable intent.')
     if row is None or (recovered and row['state'] == 'building'):
-        _preflight_new_build(shared, descriptor)
+        if layout.active(backup_root):
+            marker = layout.active(backup_root)
+            if identity in marker['legacy'] or any(
+                    p.name.endswith(f'--{identity[:16]}.zip') for p in (Path(backup_root)/'Originals').glob('*/*.zip')):
+                raise RuntimeError('Published delivery lacks its expected journal; restore the pin.')
+        else:
+            _preflight_new_build(shared, descriptor)
     _check_live(source, descriptor)
     if recovered and row is not None and row['state'] == 'building':
         _promote_journal(journal, row)  # Recover durable intent before touching its partial.
@@ -435,6 +467,9 @@ def ensure_archive(backup_root, source):
             digest = _verify(partial, descriptor, durable=True)
         _check_live(source, descriptor)
         record = _record(shared, identity, descriptor, digest)
+        if layout.active(backup_root):
+            relative = layout.relative_zip(artist or layout.delivery_artist(source), source['source_name'], identity)
+            record.update(version=2, path=str(layout.visible(backup_root, relative, identity)))
         if os.path.lexists(record['path']):
             raise RuntimeError('Unexplained published shared original; restore its journal, never overwrite.')
         row.update(state='sealed', archive=record)

@@ -155,7 +155,7 @@ class Named29AlbumFinalizationAcceptanceTests(WorkspaceCase):
                 for path in (self.backup / category).rglob('*.zip')}
 
     def shared_snapshot(self):
-        root = self.backup / 'Originals' / 'Shared'
+        root = self.script / '.mixie_state/archive-v2/deliveries'
         return {path.relative_to(root).as_posix(): (path.read_bytes(), path.stat().st_mtime_ns)
                 for path in root.rglob('*') if path.is_file()}
 
@@ -192,7 +192,7 @@ class Named29AlbumFinalizationAcceptanceTests(WorkspaceCase):
             self.assertEqual(11, len(paths))
             self.assertEqual(paths, set((self.backup / 'Originals').rglob('*.zip')))
             self.assertEqual(11, len({(path.stat().st_dev, path.stat().st_ino) for path in paths}))
-            journals = list((self.backup / 'Originals' / 'Shared' / 'deliveries').glob('*.json'))
+            journals = list((self.script / '.mixie_state/archive-v2/deliveries').glob('*.json'))
             self.assertEqual(11, len(journals))
             self.assertEqual(len(keys), len(list((self.backup / 'Library').rglob('*.zip'))))
 
@@ -255,13 +255,13 @@ class Named29AlbumFinalizationAcceptanceTests(WorkspaceCase):
 
             # A new call reloads persisted receipts/journal, as on restart. No
             # second archive or finalized receipt publication is allowed.
-            journal = (self.backup / final.LEDGER_NAME).read_bytes()
+            journal = (self.script / '.mixie_state/archive-v2' / final.LEDGER_NAME).read_bytes()
             with patch.object(final, '_write_zip', side_effect=AssertionError('Duplicate Library archive creation')), \
                  patch.object(store, '_write_partial', side_effect=AssertionError('Duplicate delivery object creation')), \
                  patch.object(final, '_write', side_effect=AssertionError('Duplicate finalized receipt')):
                 count, _problems = mixie.finalize_verified_imports()
             self.assertEqual(0, count)
-            self.assertEqual(journal, (self.backup / final.LEDGER_NAME).read_bytes())
+            self.assertEqual(journal, (self.script / '.mixie_state/archive-v2' / final.LEDGER_NAME).read_bytes())
             self.assertEqual(original_archives, self.archive_snapshot())
             self.assertEqual(original_shared, self.shared_snapshot())
             self.assert_sources(self.partial_units, 'restart leaves shared ZIP and sibling fingerprints intact')

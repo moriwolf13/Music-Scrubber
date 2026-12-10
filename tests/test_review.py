@@ -531,14 +531,14 @@ class InteractiveReviewTests(ReviewCase):
                 self.assertTrue(self.choose(issue, self.offline_answers()))
                 self.assertEqual("pending_application", issue["interpretation"]["status"])
 
-    def test_reopening_pending_interpretation_requires_fresh_exact_approval(self):
+    def test_opening_and_postponing_unchanged_approved_interpretation_retains_approval(self):
         issue = self.issue()
         self.assertTrue(self.choose(issue, self.offline_answers()))
         choices = deepcopy(issue["interpretation"]["tracks"])
         self.assertFalse(self.choose(issue, ["postpone"]))
         self.assertEqual(choices, issue["interpretation"]["tracks"])
-        self.assertEqual("draft", issue["interpretation"]["status"])
-        self.assertFalse(issue["interpretation"]["user_approved"])
+        self.assertEqual("pending_application", issue["interpretation"]["status"])
+        self.assertTrue(issue["interpretation"]["user_approved"])
 
 
 class PrepareInterpretationTests(ReviewCase):

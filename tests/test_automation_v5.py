@@ -123,7 +123,8 @@ class AutomationV5Tests(WorkspaceCase):
         with redirect_stdout(StringIO()) as out:
             terminal.track_summary(audits, album["tracks"], tag_service=tag)
         self.assertIn("MATCHED", out.getvalue())
-        self.assertIn("NEEDS REVIEW", out.getvalue())
+        self.assertIn("AWAITING ALBUM CONTEXT", out.getvalue())
+        self.assertNotIn("NEEDS REVIEW", out.getvalue())
         self.assertNotIn(" OK", out.getvalue())
 
     def test_compact_scan_uses_existing_audit_signature_and_hides_diagnostics(self):
@@ -143,5 +144,6 @@ class AutomationV5Tests(WorkspaceCase):
                 mixie.preview_album(album, "synthetic-offline-key")
         self.assertEqual(1, len(seen))
         self.assertEqual({}, seen[0][2])
-        self.assertIn("NEEDS REVIEW", out.getvalue())
+        self.assertIn("AWAITING ALBUM CONTEXT", out.getvalue())
+        self.assertNotIn("NEEDS REVIEW", out.getvalue())
         self.assertNotIn("LEGACY PER-TRACK DEBUG", out.getvalue())

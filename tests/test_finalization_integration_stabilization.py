@@ -269,7 +269,7 @@ class FinalizationIntegrationTests(WorkspaceCase):
         self.assert_retained()
         receipt_bytes = (self.script / '.verified_imports.json').read_bytes()
         self.assertEqual({}, final._state()['finalized'])
-        journals = list((self.backup / 'Originals' / 'Shared' / 'deliveries').glob('*.json'))
+        journals = list((self.script / '.mixie_state/archive-v2/deliveries').glob('*.json'))
         self.assertEqual(1, len(journals))
         journal_bytes, journal_mtime = journals[0].read_bytes(), journals[0].stat().st_mtime_ns
         journal = json.loads(journal_bytes)
@@ -356,7 +356,7 @@ class FinalizationIntegrationTests(WorkspaceCase):
             self.assertTrue(mixie.finalize_reviewed_album(pending[0], pending))
         record = self.assert_pair()
         original = Path(record['path'])
-        journal = self.backup / 'Originals' / 'Shared' / 'deliveries' / f'{record["object_id"]}.json'
+        journal = self.script / '.mixie_state/archive-v2/deliveries' / f'{record["object_id"]}.json'
         journal_bytes = journal.read_bytes()
         original.unlink()
         with self.offline_recovery(), patch.object(store, '_write_partial',
@@ -381,7 +381,7 @@ class FinalizationIntegrationTests(WorkspaceCase):
             self.assertTrue(mixie.finalize_reviewed_album(pending[0], pending))
         record = self.assert_pair()
         original = Path(record['path'])
-        journal = self.backup / 'Originals' / 'Shared' / 'deliveries' / f'{record["object_id"]}.json'
+        journal = self.script / '.mixie_state/archive-v2/deliveries' / f'{record["object_id"]}.json'
         journal_bytes = journal.read_bytes()
         original.write_bytes(b'corrupt pinned untouched delivery')
         pending = self.pending()
@@ -405,7 +405,7 @@ class FinalizationIntegrationTests(WorkspaceCase):
         record = self.assert_pair()
         original = Path(record['path'])
         original_before = original.read_bytes(), original.stat().st_mtime_ns
-        journal = self.backup / 'Originals' / 'Shared' / 'deliveries' / f'{record["object_id"]}.json'
+        journal = self.script / '.mixie_state/archive-v2/deliveries' / f'{record["object_id"]}.json'
         journal.unlink()
         pending = self.pending()
         with self.offline_recovery():

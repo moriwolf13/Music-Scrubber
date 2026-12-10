@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import constants
 import tag
+import mixie_progress as progress
 import zipfile
 import os
 
@@ -17,6 +18,12 @@ def file_hash(path):
 def snapshot_files(folder):
     import sort
     return sort.file_manifest(folder)
+
+
+def _operational_backup(kind):
+    import mixie_archive_layout as layout
+    root = _backup_root()
+    return layout.ops(root, kind, create=True) if layout.active(root) else root
 
 
 def _backup_root():
@@ -74,7 +81,7 @@ def backup_staged_import(album):
     import_id = hashlib.sha256(
         import_name.encode("utf-8")
     ).hexdigest()[:12]
-    backup = _backup_root()
+    backup = _operational_backup("source-snapshots")
     destination = backup / f"{import_id}-{snapshot_id}"
 
     # Payload equality alone does not verify the recovery/provenance manifest.
@@ -124,6 +131,11 @@ def backup_staged_import(album):
     return destination
 
 def create_verified_zip(source_folder, label):
+    with progress.task(scope='Full Music Library backup' if label == 'MusicLibrary' else label):
+        return _create_verified_zip(source_folder, label)
+
+
+def _create_verified_zip(source_folder, label):
     import sort
     source = sort._safe_directory(source_folder)
 
@@ -139,7 +151,7 @@ def create_verified_zip(source_folder, label):
         json.dumps(manifest, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
 
-    backup = _backup_root()
+    backup = _operational_backup("library-snapshots")
     destination = backup / f"{label}-{archive_id}.zip"
 
     if destination.resolve().is_relative_to(source):
@@ -170,8 +182,10 @@ def create_verified_zip(source_folder, label):
             compression=zipfile.ZIP_STORED,
             allowZip64=True
         ) as saved:
-            for name, (path, _) in sorted(files.items()):
-                saved.write(path, arcname=name)
+            size = sum(path.stat().st_size for path,_ in files.values())
+            with progress.phase('Writing ZIP', len(files), size) as meter:
+                for name, (path, _) in sorted(files.items()):
+                    progress.write_member(saved, path, name, meter)
         verify(temporary)
         with open(temporary, "rb") as completed:
             os.fsync(completed.fileno())
@@ -192,7 +206,7 @@ def update_original_downloads_archive():
     import sort
 
     inbox = sort._safe_directory(sort.inbox_folder)
-    backup = _backup_root()
+    backup = _operational_backup("bulk")
     destination = backup / "OriginalDownloads-Bulk.zip"
 
     current = sort.file_manifest(inbox)

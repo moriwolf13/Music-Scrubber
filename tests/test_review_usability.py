@@ -237,7 +237,7 @@ class ReviewUsabilityTests(ReviewCase):
         self.providers["search_album"].assert_called_once_with("Query artist", "Query album")
         self.providers["get_release_tracklist"].assert_called_once_with("chosen-release", refresh=True)
         self.assertEqual("chosen-release", issue["interpretation"]["release_id"])
-        self.assertNotIn("date", issue["interpretation"])
+        self.assertEqual("2021", issue["interpretation"]["date"])
         self.assertEqual(before, issue["details"])
         self.assertIn("Chosen edition (2021; GB)", self.output.getvalue())
 

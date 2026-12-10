@@ -103,6 +103,18 @@ class LiveReviewEvidenceDecisionTests(unittest.TestCase):
         self.assertEqual('complete', consensus['status'])
         self.assertEqual([], consensus['reasons'])
 
+    def test_equally_timed_competing_performance_needs_review_even_with_eleven_album_anchors(self):
+        audits, releases = self.rows('Endless Summer')
+        self.with_strong_album_anchors(audits)
+        standard = next(rid for rid, tracks in releases.items() if len(tracks) == 12)
+        rival = next(row for a in audits for row in a['assessment']['candidates']
+                     if 'instrumental' in ((row.get('details') or {}).get('title') or '').lower())
+        rival['duration_difference'] = .05
+        with patch.object(lookup, 'get_release_tracklist', side_effect=lambda rid: releases[rid]):
+            report = lookup.evaluate_release_candidate(audits, standard)
+        self.assertNotEqual('complete', report['status'])
+        self.assertTrue(report['review'])
+
     def test_endless_summer_instrumental_on_selected_edition_still_blocks(self):
         audits, releases = self.rows('Endless Summer')
         self.with_strong_album_anchors(audits)

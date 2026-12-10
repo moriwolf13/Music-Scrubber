@@ -5,6 +5,7 @@ preview/commit engine remains responsible for identity, release and archive proo
 """
 import hashlib
 import os
+import re
 import json
 from pathlib import Path
 import shlex
@@ -15,7 +16,9 @@ from copy import deepcopy
 from io import BytesIO
 
 from PIL import Image
+import mixie_album_defaults as defaults
 import mixie_artwork
+import mixie_versions as versions
 import mixie_terminal as terminal
 
 # Uniform violet/cyan headers, menu entries, and input prompts.
@@ -95,16 +98,62 @@ def reviewed(issue):
 
 
 def save_choice(service, issue, issues, *, field, value, relative=None):
+    return save_choices(service, issue, issues, [(relative,field,value)])
+
+
+def save_choices(service, issue, issues, changes):
+    """Persist the complete form atomically, keeping the original queue on any validation failure."""
+    if not changes:
+        return
+    original = issue
     fingerprint = service.review_fingerprint(issue)
     if issue.get("source_fingerprint") not in (None, fingerprint):
-        raise ValueError("Source changed; saved choices need fresh review before editing.")
-    original = issue
+        raise ValueError("Staged files changed. Reopen this album.")
     issue = deepcopy(issue)
+    for relative, field, value in changes:
+        _edit_draft(service, issue, relative, field, value, fingerprint)
+    if service.review_fingerprint(original) != fingerprint:
+        raise ValueError("Source changed during editing; choice not saved.")
+    previous = deepcopy(original)
+    original.clear()
+    original.update(issue)
+    try:
+        service.save_review_queue(issues)
+    except BaseException:
+        original.clear()
+        original.update(previous)
+        raise
+
+
+def parse_disc_totals(text):
+    counts = {}
+    for part in re.split(r'[,;]', text):
+        item = re.fullmatch(r'\s*(?:disc\s+)?([0-9]+)\s*[:=]\s*([0-9]+)\s*', part, re.I)
+        if not item:
+            raise ValueError('Enter a track total for each disc, such as Disc 1: 12; Disc 2: 8.')
+        disc = clean_value('disc_number', item[1])
+        if disc in counts:
+            raise ValueError('Each disc can have only one track total.')
+        counts[disc] = int(clean_value('track_total', item[2]))
+    return counts
+
+
+def _edit_draft(service, issue, relative, field, value, fingerprint):
     clearing_genre = field == "genre" and relative is None and value is None
-    if not clearing_genre:
+    per_disc = field == 'per_disc_totals' and relative is None
+    if per_disc:
+        if issue.get('chosen_edition'):
+            raise ValueError('The selected release supplies the per-disc track counts.')
+        value = parse_disc_totals(value)
+    elif not clearing_genre:
         value = clean_value(field, value)
     edits = tag_edits(issue)
-    if relative is None:
+    if per_disc:
+        issue['review_disc_totals'] = value
+        edits['album'].pop('track_total',None)
+    elif relative is None:
+        if field == 'track_total' or field == 'disc_layout' and value == 'single':
+            issue.pop('review_disc_totals',None)
         if field not in dict(ALBUM_FIELDS):
             raise ValueError("Not an album tag.")
         if field in ("date", "genre"):
@@ -151,6 +200,8 @@ def save_choice(service, issue, issues, *, field, value, relative=None):
     issue["review_status"] = "needs_review"  # An edit requires a fresh approval.
     draft = issue.get("interpretation")
     if draft is not None:
+        if isinstance(draft,dict) and draft.get('user_approved') and not draft.get('release_id'):
+            issue['reopened_offline_review'] = True
         if isinstance(draft, dict) and field == "genre" and relative is None:
             if clearing_genre:
                 draft.pop("genre", None)
@@ -167,6 +218,11 @@ def save_choice(service, issue, issues, *, field, value, relative=None):
                 for path, track in draft["tracks"].items():
                     if "artist" not in edits["tracks"].get(path, {}):
                         track["artist"] = value
+            elif per_disc:
+                for path, track in draft['tracks'].items():
+                    if str(track.get('disc')) in value:
+                        draft.setdefault('totals',{}).setdefault(path,{})['track_total'] = value[str(track['disc'])]
+                draft['retain_existing_totals'] = False
             elif field in ("track_total", "disc_total", "disc_layout"):
                 if draft.get("release_id") is not None:
                     raise ValueError("Online release totals/layout need advanced review; recording choices were retained.")
@@ -184,17 +240,6 @@ def save_choice(service, issue, issues, *, field, value, relative=None):
         draft.update(status="draft", user_approved=False)
         issue["interpretation"] = draft
     issue.pop("apply_problem", None)
-    if service.review_fingerprint(original) != fingerprint:
-        raise ValueError("Source changed during editing; choice not saved.")
-    previous = deepcopy(original)
-    original.clear()
-    original.update(issue)
-    try:
-        service.save_review_queue(issues)
-    except BaseException:
-        original.clear()
-        original.update(previous)
-        raise
 
 
 def _single(row, field):
@@ -247,6 +292,23 @@ def _interpretation_totals(service, saved, mapping):
         return {}  # An unfinished mapping is still a draft, not missing-release proof.
 
 
+def _review_artist_spellings(service, issue):
+    details = issue.get('details') or {}
+    fingerprint = issue.get('source_fingerprint')
+    if not fingerprint or details.get('source_fingerprint') != fingerprint:
+        return {}
+    key = ('artist_spellings', id(service), id(issue))
+    cache = _render_fingerprints.get()
+    if cache is not None and key in cache:
+        return cache[key]
+    spellings = versions.verified_spellings(details.get('tracks') or ())
+    if spellings and _read_only_fingerprint(service, issue) != fingerprint:
+        spellings = {}
+    if cache is not None:
+        cache[key] = spellings
+    return spellings
+
+
 def _review_edits(service, issue, mapping):
     edits = tag_edits(issue)
     saved = _saved_interpretation(service, issue, mapping)
@@ -256,10 +318,18 @@ def _review_edits(service, issue, mapping):
         tracks[path] = {target: str(track[source]) for source, target in
             (("title", "title"), ("artist", "artist"), ("disc", "disc_number"), ("number", "track_number"))
             if source in track}
-    # Saved interpretation incorporates field edits; its later choices win.
-    return {"album": {**edits["album"], **album}, "tracks": {
-        path: {**edits["tracks"].get(path, {}), **tracks.get(path, {})}
-        for path in set(edits["tracks"]) | set(tracks)}}
+    # Later saved choices take precedence over source-bound spelling suggestions.
+    album = {**edits['album'], **album}
+    tracks = {path:{**edits['tracks'].get(path, {}), **tracks.get(path, {})}
+              for path in set(edits['tracks']) | set(tracks)}
+    spellings = _review_artist_spellings(service, issue)
+    if spellings and 'artist' not in album:
+        for path,row in mapping.items():
+            raw = _single(row,'artist')
+            canonical = versions.canonical_spelling(raw, spellings)
+            if raw != canonical:
+                tracks.setdefault(path, {}).setdefault('artist', canonical)
+    return {'album':album, 'tracks':tracks}
 
 
 def _album_summary(service, issue, mapping):
@@ -312,6 +382,16 @@ def _album_summary(service, issue, mapping):
         discs = {values["disc_total"] for values in saved_totals.values() if "disc_total" in values}
         if len(discs) == 1:
             summary["disc_total"] = str(next(iter(discs)))
+    if summary['disc_layout'] == 'multiple' and not remote and not saved_totals:
+        explicit = issue.get('review_disc_totals') or {}
+        bins = {}
+        for path,row in mapping.items():
+            number = edits['tracks'].get(path,{}).get('disc_number') or service.tag.parse_disc_number(row['disc_number'])[0]
+            if number:
+                bins.setdefault(int(number),[]).append(row)
+        if bins:
+            summary['track_total'] = '; '.join(f"Disc {d}: {explicit.get(str(d)) or _review_track_total(service, group) or '?'}"
+                                              for d,group in sorted(bins.items()))
     # An audio-supported release may have resolved album-level metadata
     # before a separate track-artist conflict blocked automatic import.
     # Reuse it only while the complete release-numbering evidence remains
@@ -347,6 +427,15 @@ def _album_summary(service, issue, mapping):
     summary["genre_hint"] = None
     if str(summary["genre"]).strip().casefold() in ("unknown", "unclassified"):
         summary["genre"] = "Not set"
+    for field in ('genre','date'):
+        if summary[field] in ('Varies by track','Not set','Multiple values','Not confirmed'):
+            fallback = defaults.prevalent(rows, field)
+            if fallback and not (field=='genre' and all(len(row.get('genre') or ())>1 for row in rows)):
+                summary[field] = fallback
+    if summary['album_artist'] in ('Not set','Varies by track'):
+        summary['album_artist'] = defaults.album_artist(rows) or summary['album_artist']
+    if 'album_artist' not in edits['album'] and 'album_artist' not in manual:
+        summary['album_artist'] = versions.canonical_spelling(summary['album_artist'], _review_artist_spellings(service, issue))
     return summary
 
 
@@ -591,6 +680,8 @@ def _review_track_total(service, rows, *, explicit=None, remote=None, local_defa
                     for row in rows)):
         # A stale 13-of-14 total is not stronger than a complete 1..14
         # source sequence. Treat this as a provisional observed total.
+        if existing and max(existing) > len(rows):
+            return next(iter(existing)) if len(existing) == 1 else None
         return len(rows)
     return next(iter(existing)) if len(existing) == 1 else None
 
@@ -652,7 +743,7 @@ def preflight_issues(service, issue):
     for disc, relatives in sorted(by_disc.items()):
         saved_totals = {numbering.get(path, {}).get("track_total") for path in relatives}
         explicit = (next(iter(saved_totals)) if len(saved_totals) == 1 and None not in saved_totals else
-                    edits["album"].get("track_total") if layout == "single" else None)
+                    edits["album"].get("track_total") if layout == "single" else (issue.get("review_disc_totals") or {}).get(str(disc)))
         total = _review_track_total(service, [mapping[path] for path in relatives],
             explicit=explicit,
             remote=remote[1].get(disc) if remote else None,
@@ -987,9 +1078,8 @@ def _show_tracks(service, issue, issues):
         if choice == "0":
             return
         if choice == "r":
-            print("Opening recording choices: choose the album release first, then use track review")
-            print("and A batch-fill for album-resolved identities. Do not guess IDs from matching names.")
-            if service._choose_album_interpretation(issue, issues):
+            print("Opening recording choices for " + _display(service, relative))
+            if service._choose_album_interpretation(issue, issues, focus=relative):
                 return "approved"
             continue
         if choice == "n":
@@ -1044,6 +1134,40 @@ def _show_tracks(service, issue, issues):
             print(f"Not saved: {error}")
 
 
+def save_artwork_file(service, issue, issues, source):
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("Artwork must be an ordinary image file.")
+    if source.stat().st_size > 20_000_000:
+        raise ValueError("Artwork exceeds 20 MB.")
+    descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        metadata = os.fstat(descriptor)
+        if not __import__("stat").S_ISREG(metadata.st_mode) or metadata.st_size > 20_000_000:
+            raise ValueError("Invalid image file.")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            data = stream.read(20_000_001)
+    finally:
+        os.close(descriptor)
+    if len(data) > 20_000_000:
+        raise ValueError("Artwork exceeds 20 MB.")
+    # Normalize WebP to a Rockbox-compatible JPEG on the REVIEW copy only.
+    data, mime = mixie_artwork.normalized_image(data)
+    fingerprint = service._approval_fingerprint(issue)
+    choice = mixie_artwork.snapshot_artwork(
+        data, root=Path(service.tag.script_folder).resolve() / ".review_artwork")
+    if service.review_fingerprint(issue) != fingerprint:
+        raise ValueError("Source changed during artwork selection.")
+    issue["artwork_decision"] = choice
+    issue["source_fingerprint"] = fingerprint
+    # Changing only cover art must not erase an already approved release
+    # interpretation. Apply will still validate the snapshot and album.
+    if not (issue.get("interpretation") or {}).get("user_approved"):
+        issue["review_status"] = "needs_review"
+    issue.pop("artwork_details", None)
+    issue.pop("apply_problem", None)
+    service.save_review_queue(issues)
+
+
 def _artwork(service, issue, issues):
     """Snapshot a user-selected JPEG/PNG and preserve its exact bytes for apply."""
     current = issue.get("artwork_decision") or {}
@@ -1079,37 +1203,7 @@ def _artwork(service, issue, issues):
             if len(tokens) != 1:
                 raise ValueError("Enter one image path.")
             source = Path(tokens[0]).expanduser().absolute()
-        if source.is_symlink() or not source.is_file():
-            raise ValueError("Artwork must be an ordinary image file.")
-        if source.stat().st_size > 20_000_000:
-            raise ValueError("Artwork exceeds 20 MB.")
-        descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            metadata = os.fstat(descriptor)
-            if not __import__("stat").S_ISREG(metadata.st_mode) or metadata.st_size > 20_000_000:
-                raise ValueError("Invalid image file.")
-            with os.fdopen(descriptor, "rb", closefd=False) as stream:
-                data = stream.read(20_000_001)
-        finally:
-            os.close(descriptor)
-        if len(data) > 20_000_000:
-            raise ValueError("Artwork exceeds 20 MB.")
-        # Normalize WebP to a Rockbox-compatible JPEG on the REVIEW copy only.
-        data, mime = mixie_artwork.normalized_image(data)
-        fingerprint = service._approval_fingerprint(issue)
-        choice = mixie_artwork.snapshot_artwork(
-            data, root=Path(service.tag.script_folder).resolve() / ".review_artwork")
-        if service.review_fingerprint(issue) != fingerprint:
-            raise ValueError("Source changed during artwork selection.")
-        issue["artwork_decision"] = choice
-        issue["source_fingerprint"] = fingerprint
-        # Changing only cover art must not erase an already approved release
-        # interpretation. Apply will still validate the snapshot and album.
-        if not (issue.get("interpretation") or {}).get("user_approved"):
-            issue["review_status"] = "needs_review"
-        issue.pop("artwork_details", None)
-        issue.pop("apply_problem", None)
-        service.save_review_queue(issues)
+        save_artwork_file(service, issue, issues, source)
         print("Artwork saved for the eventual import. Your image and music originals are untouched.")
     except (ValueError, OSError, SyntaxError) as error:
         print(f"Artwork not saved: {error}")
@@ -1133,8 +1227,9 @@ def _build_user_interpretation(service, issue):
     mapping = _view(service, issue)
     if not mapping or set(mapping) != set(issue.get("tracks", ())):
         raise ValueError("Album source inventory changed; review again.")
-    edits = tag_edits(issue)
-    album = _album_summary(service, issue, mapping)
+    with _review_render_scope():
+        edits = _review_edits(service, issue, mapping)
+        album = _album_summary(service, issue, mapping)
     title = _confirmed_text(album["album"], "album")
     album_artist = album["album_artist"]
     if album_artist == "Not set" and album.get("album_artist_hint"):
@@ -1172,7 +1267,9 @@ def _build_user_interpretation(service, issue):
             disc = int(clean_value("disc_number", str(raw_disc)))
         position = (disc, number)
         if position in by_disc.get(disc, set()):
-            raise ValueError(f"Duplicate track {number} on disc {disc}; review numbering.")
+            other = next(path for path, row in tracks.items() if (row['disc'], row['number']) == position)
+            raise ValueError(f"Duplicate track {number} on disc {disc}: {Path(other).name} and "
+                             f"{Path(relative).name}. Check for verified copies or correct their positions.")
         by_disc.setdefault(disc, set()).add(position)
         tracks[relative] = {"recording_id": None, "title": song_title,
                             "artist": artist, "disc": disc, "number": number}
@@ -1196,12 +1293,15 @@ def _build_user_interpretation(service, issue):
         if disc_count is None or disc_count < max(discs):
             raise ValueError("Specify Disc Total under Album Tags before approving a multi-disc release.")
     totals = {}
+    explicit_counts = issue.get('review_disc_totals') or {}
+    if explicit_counts and (layout!='multiple' or set(explicit_counts)!={str(disc) for disc in discs}):
+        raise ValueError('Set a track total for each represented disc.')
     for relative, track in tracks.items():
         disc = track["disc"]
         positions = {number for _, number in by_disc[disc]}
         track_total = _review_track_total(service,
             [row for other, row in mapping.items() if tracks[other]["disc"] == disc],
-            explicit=edits["album"].get("track_total") if layout == "single" else None,
+            explicit=edits["album"].get("track_total") if layout == "single" else explicit_counts.get(str(disc)),
             remote=evidence[1].get(disc) if evidence else None,
             local_default=_allow_local_total_default(issue, layout))
         if track_total is None:
@@ -1224,27 +1324,47 @@ def _build_user_interpretation(service, issue):
     return decision
 
 
+def prepare_approval(service, issue, *, interactive_preview=False):
+    mapping = _view(service, issue)
+    inventory = {relative: Path(row["path"]).resolve() for relative, row in mapping.items()}
+    saved = issue.get("interpretation")
+    if saved is not None:
+        if not isinstance(saved, dict):
+            raise ValueError("Malformed saved interpretation; fresh advanced review is required.")
+        if (saved.get('status') == 'draft' and saved.get('release_id')
+                and saved['release_id'] == issue.get('chosen_edition')):
+            if set(saved['tracks']) != set(inventory):
+                raise ValueError('Map every remaining staged track with Choose edition before approval.')
+            saved = {**saved, 'status':'pending_application', 'user_approved':True}
+        if (saved.get('status')=='draft' and issue.get('reopened_offline_review') is True
+                and not saved.get('release_id') and set(saved.get('tracks') or {})==set(inventory)):
+            saved = {**saved, 'status':'pending_application','user_approved':True}
+        if saved.get("status") == "draft" and interactive_preview:
+            missing = sorted(set(inventory) - set(saved.get('tracks') or {}))
+            if missing:
+                raise ValueError('Choose a release slot or finish the track details for ' + Path(missing[0]).name + '.')
+            # Only a candidate for this preview. Persist approval after the exact
+            # same source and proposed output have been confirmed on screen.
+            saved = {**saved, 'status': 'pending_application', 'user_approved': True}
+        if saved.get("status") == "draft":
+            raise ValueError("Finish the advanced draft with APPROVE; it has not been approved.")
+        fingerprint = service.review_fingerprint(issue)
+        if issue.get("source_fingerprint") != fingerprint:
+            raise ValueError("Source changed; the advanced interpretation needs fresh review.")
+        decision = service.review._validate_decision(saved, inventory, fingerprint, final=True, approved=True)
+    else:
+        decision = _build_user_interpretation(service, issue)
+    plan = service.review._plan(inventory, decision,
+        service.review._draft_tracklist(issue.get("details") or {}, decision), mapping)
+    if plan["numbering_deferred"]:
+        raise ValueError("Track/Disc Totals still need explicit choices in advanced review before approval.")
+    return decision, plan
+
+
 def _approve_review(service, issue, issues):
     """Preview the effective choices and require a fresh, exact human confirmation."""
     try:
-        mapping = _view(service, issue)
-        inventory = {relative: Path(row["path"]).resolve() for relative, row in mapping.items()}
-        saved = issue.get("interpretation")
-        if saved is not None:
-            if not isinstance(saved, dict):
-                raise ValueError("Malformed saved interpretation; fresh advanced review is required.")
-            if saved.get("status") == "draft":
-                raise ValueError("Finish the advanced draft with APPROVE; it has not been approved.")
-            fingerprint = service.review_fingerprint(issue)
-            if issue.get("source_fingerprint") != fingerprint:
-                raise ValueError("Source changed; the advanced interpretation needs fresh review.")
-            decision = service.review._validate_decision(saved, inventory, fingerprint, final=True, approved=True)
-        else:
-            decision = _build_user_interpretation(service, issue)
-        plan = service.review._plan(inventory, decision,
-            service.review._draft_tracklist(issue.get("details") or {}, decision), mapping)
-        if plan["numbering_deferred"]:
-            raise ValueError("Track/Disc Totals still need explicit choices in advanced review before approval.")
+        decision, plan = prepare_approval(service, issue)
     except (OSError, ValueError) as error:
         print(f"Not ready for approval: {error}")
         print("Your saved edits remain intact. Correct the indicated field, then retry.")
@@ -1258,7 +1378,7 @@ def _approve_review(service, issue, issues):
     service.review._show_plan(decision, plan)
     print("Originals, decoding and working-copy verification remain mandatory.")
     if service._import_first_enabled():
-        print("Library ZIP backup is optional and separate from import.")
+        print("Full-library backup is optional. Album archive verification is required for source cleanup.")
     else:
         print("Archive proof is checked during final application.")
     try:
@@ -1313,7 +1433,51 @@ def _finish(service, issue, issues):
         return False
 
 
+def _decision_first(service, issue):
+    import mixie_review_questions as questions
+    q = questions.question(service, issue)
+    if not q:
+        return
+    while True:
+        print("\n" + _display(service, q['prompt']))
+        for i, option in enumerate(q['options'], 1):
+            print(f"{i}. {_display(service, option['label'])}")
+        for i, medium in enumerate(q['media'], 1):
+            print(f"P{i}. {_display(service, medium['label'])}")
+        if q['kind'] == 'cover':
+            print("V followed by a number opens a cover. F selects your own image file.")
+        print("E. Show evidence    T. Edit tags or supply a cover    0. Decide later")
+        value = input("Review choice: ").strip().lower()
+        if value in ('', '0'):
+            return 'next'
+        if value == 't':
+            return
+        if value == 'f' and q['kind'] == 'cover':
+            source = shlex.split(input("Cover file: ").strip())
+            if len(source) == 1:
+                print(questions.respond(service,issue,q['token'],'file',source[0]))
+                return 'next'
+            continue
+        if value == 'e':
+            print(_display(service, q['evidence']))
+            continue
+        action = 'play' if value.startswith('p') else 'view' if value.startswith('v') else 'choose'
+        number = value[1:] if action != 'choose' else value
+        if number.isascii() and number.isdecimal():
+            result = questions.respond(service, issue, q['token'], action, int(number)-1)
+            print(_display(service, result))
+            if action == 'choose':
+                return 'next'
+
+
 def _album_editor(service, issue, issues):
+    try:
+        if _decision_first(service, issue) == 'next':
+            return 'next'
+    except (KeyboardInterrupt, EOFError):
+        return 'list'
+    except (ValueError, RuntimeError, OSError) as error:
+        print(f"Review question unavailable: {_display(service, error)}")
     while True:
         print(f"\n=== Review: {_display(service, issue['album'])} ===")
         print(f"{len(issue['tracks'])} tracks | {_display(service, issue.get('reason', 'Check metadata'))}")
@@ -1344,6 +1508,7 @@ def _album_editor(service, issue, issues):
         print("4. Approve Album (save; import later)")
         print("5. Skip to Next Album")
         print("A. Auto-fill supported missing fields")
+        print("E. Choose edition and map tracks")
         print("R. Advanced recording / album interpretation (per-disc totals / partial albums)")
         print("0. Return to Review List")
         try:
@@ -1367,6 +1532,9 @@ def _album_editor(service, issue, issues):
                 _autofill_supported(service, issue, issues)
             elif action == "0":
                 return "list"
+            elif action == "e":
+                import mixie_manual_edition
+                mixie_manual_edition.terminal(service, issue, issues)
             elif action == "r":
                 print("Opening advanced recording / album interpretation; no import is started.")
                 if service._choose_album_interpretation(issue, issues):
@@ -1469,7 +1637,7 @@ def _apply(service, issues):
             source_fingerprint = service.review_fingerprint(issue)
             if not reviewed(issue) or issue.get("source_fingerprint") not in (None, source_fingerprint):
                 raise ValueError("Source changed; review choices need checking again.")
-            if service.finalize_reviewed_album(issue, issues):
+            if service.finalize_reviewed_album(issue, issues, allow_source_cleanup=True):
                 successes += 1
         except BaseException as error:
             if isinstance(error, (KeyboardInterrupt, SystemExit)):

@@ -324,7 +324,7 @@ class ManualReviewStabilizationTests(WorkspaceCase):
         issue["details"]["releases"] = []
         issue["details"]["kind"] = "identity_release"
         with patch.object(ui, "input", side_effect=["r", "0"]), \
-             patch.object(review, "input", side_effect=["2", "offline", "track 1", "2", "", "", "1", "1", "0"]), \
+             patch.object(review, "input", side_effect=["2", "", "", "s", "1"]), \
              redirect_stdout(StringIO()) as stream:
             ui._show_tracks(mixie, issue, [issue])
         restored = mixie.load_review_queue()[0]
@@ -333,12 +333,12 @@ class ManualReviewStabilizationTests(WorkspaceCase):
         self.assertEqual("recording-1-1-alternate", chosen["recording_id"])
         self.assertEqual("draft", restored["interpretation"]["status"])
         self.assertIn("Opening recording choices", stream.getvalue())
-        with patch.object(ui, "input", side_effect=["1", "r"]) as navigation, \
-             patch.object(review, "input", side_effect=["3", "Saved album", "Act", "2", "2024", "1",
-                                                        "4", "2", "1", "1", "5", "APPROVE"]), \
+        with patch.object(ui, "input", side_effect=["r"]) as navigation, \
+             patch.object(review, "input", side_effect=["2", "offline", "3", "Saved album", "Act", "2", "2024", "1",
+                                                        "4", "2", "1", "5", "APPROVE"]), \
              redirect_stdout(StringIO()):
             self.assertEqual("list", ui._album_editor(mixie, restored, [restored]))
-        self.assertEqual(2, navigation.call_count)
+        self.assertEqual(1, navigation.call_count)
         saved = mixie.load_review_queue()[0]
         self.assertTrue(ui.reviewed(saved))
         self.assertEqual(chosen, saved["interpretation"]["tracks"][relative])
@@ -479,7 +479,7 @@ class ManualReviewStabilizationTests(WorkspaceCase):
                      patch.object(mixie, "finalize_reviewed_album", return_value=result) as finalize, \
                      redirect_stdout(StringIO()):
                     ui._apply(mixie, issues)
-                finalize.assert_called_once_with(issue, issues)
+                finalize.assert_called_once_with(issue, issues, allow_source_cleanup=True)
                 self.assertEqual(before, issues)
 
     def test_apply_failure_binds_fresh_provider_evidence_to_the_pre_action_source(self):
@@ -515,7 +515,7 @@ class ManualReviewStabilizationTests(WorkspaceCase):
         assert isinstance(incoming, dict)
         certificate = incoming["verified_release_numbering"]
         assert isinstance(certificate, dict)
-        def fail_after_source_change(selected, _issues):
+        def fail_after_source_change(selected, _issues, *, allow_source_cleanup):
             path = self.stage / selected["tracks"][0]
             path.write_bytes(b"fixture source changed during failed Apply")
             self.originals[path] = path.read_bytes()
@@ -589,7 +589,7 @@ class ManualReviewStabilizationTests(WorkspaceCase):
     def test_apply_archive_pending_result_points_to_retry_not_reapproval(self):
         issue = self.issue()
         issue.update(interpretation=ui._build_user_interpretation(mixie, issue), review_status="reviewed")
-        def pending_archives(selected, issues):
+        def pending_archives(selected, issues, *, allow_source_cleanup):
             mixie._mark_archive_pending(selected)
             mixie.save_review_queue(issues)
             return False
@@ -886,7 +886,13 @@ class ManualReviewOutputTests(WorkspaceCase):
         destination = receipt.input_map[path.relative_to(self.stage).as_posix()]["destination"]
         output = tag.read_track_metadata(destination)
         assert output is not None, "Committed working-copy tags must be readable"
-        self.assertEqual((), output["genre"])
+        # No catalog or user genre was supplied. v4.1 intentionally writes
+        # a verified Unknown fallback to the working copy instead of leaving
+        # the finalized library track with a missing genre.
+        self.assertEqual(("Unknown",), output["genre"])
+        # The confirmed single-disc layout must never emit Rockbox's 1.xx prefix.
+        self.assertEqual((), output["disc_number"])
+        self.assertEqual((), output["disc_total"])
         self.assertEqual({12}, tag.get_track_totals(output))
         number = tag.parse_track_number(output["track_number"])[0]
         assert number is not None, "A reviewed track number must reach the final output"

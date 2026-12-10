@@ -91,7 +91,7 @@ class DuplicatePreflightTests(WorkspaceCase):
         self.assertEqual('Clash', queue[0]['album'])
         self.assertEqual(2, len(tuple(self.stage.iterdir())))
 
-    def test_saved_duplicate_review_choices_block_automatic_import_and_cleanup(self):
+    def test_fresh_run_rechecks_one_duplicate_and_discards_previous_choices(self):
         albums = self.fixture()
         first, second = tuple(albums)
         (self.script / '.mixie-import-first.json').write_text(
@@ -103,12 +103,14 @@ class DuplicatePreflightTests(WorkspaceCase):
              patch.object(tag, 'group_staged_albums', return_value=albums), \
              patch.object(mixie, 'get_acoustid_client_key', return_value='DISPOSABLE-TEST'), \
              patch.object(mixie.sys, 'argv', ['mixie.py']), \
-             patch.object(mixie, 'preview_album', side_effect=AssertionError('Should stop before importing')) as preview, \
-             redirect_stdout(StringIO()) as transcript:
+             patch.object(mixie, 'input', return_value='n'), \
+             patch.object(mixie, 'preview_album', side_effect=ValueError('Unresolved recording')) as preview, \
+             redirect_stdout(StringIO()):
             mixie._main('1')
-        self.assertEqual(0, preview.call_count)
-        self.assertIn('saved review choices', transcript.getvalue())
-        self.assertEqual(issue['decisions'], mixie.load_review_queue()[0]['decisions'])
+        preview.assert_called_once()
+        current, = mixie.load_review_queue()
+        self.assertEqual('Clash',current['album'])
+        self.assertFalse(current.get('decisions'))
         self.assertEqual(2, len(tuple(self.stage.iterdir())))
 
     def test_source_mutation_after_index_blocks_evidence_reuse(self):

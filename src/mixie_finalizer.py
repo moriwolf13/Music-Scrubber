@@ -12,26 +12,65 @@ All calls are made under MIXIE's existing process-wide ingest_session lock.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextvars import ContextVar
+from contextlib import contextmanager
 from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import tempfile
 import zipfile
 
+from mutagen import MutagenError
+
 import constants
 import mixie_shared_originals
+import mixie_progress as progress_events
+import mixie_archive_layout as layout
 import sort
+from mixie_partial_folders import live_path
 import tag
 
 
 LEDGER_NAME = '.mixie-finalization.json'
 MANIFEST_NAME = 'mixie-archive-manifest.json'
+SHARED_UNRESOLVED = ('Shared source still has unresolved album(s); '
+                     'verified albums archived independently, full original and staging retained.')
+SHARED_UNCLAIMED = 'Shared source has unaccounted audio; full original and staging retained.'
 QUARANTINE_NAME = '.mixie-finalization-quarantine'
 SHARED_ORIGINALS_FORMAT = 'shared_originals_v1'
+
+
+_observed = ContextVar('verified_album_archives', default=None)
+
+
+@contextmanager
+def observed_archives():
+    proofs = {'archived':set(), 'quarantined':set(), 'purged':set(), 'library_snapshots':set(), 'library_folders':set()}
+    token = _observed.set(proofs)
+    try:
+        yield proofs
+    finally:
+        _observed.reset(token)
+
+
+def _observe(issue, row):
+    proofs = _observed.get()
+    if proofs is not None:
+        proofs['archived'].add((issue['import_name'], tuple(sorted(issue['tracks']))))
+        if row.get('library_root'):
+            proofs['library_folders'].add(Path(row['library_root']))
+
+
+def _observe_cleanup(phase, transaction):
+    report = _observed.get()
+    if report is not None:
+        report[phase].update(source['name'] for source in transaction['sources'])
 
 
 def _sha(path):
@@ -46,13 +85,13 @@ def _root():
     from archive import _backup_root, backup_folder
     destination = Path(backup_folder).resolve()
     if any(destination.is_relative_to(Path(root).resolve()) for root in (
-            sort.inbox_folder, sort.staging_folder, sort.music_library_folder)):
+            sort.inbox_folder, sort.staging_folder, sort.original_store(), sort.music_library_folder)):
         raise RuntimeError('Archive storage cannot be inside Inbox, staging, or Music Library.')
     return _backup_root()
 
 
 def _state_path():
-    return _root() / LEDGER_NAME
+    return layout.ledger(_root())
 
 
 def _state():
@@ -82,6 +121,11 @@ def _safe_filename(name):
     return sort._safe_name(name) and not name.startswith('.')
 
 
+def _proof_path(path):
+    from mixie_release_ownership import historical
+    return historical(live_path(path))
+
+
 def _relative_output(receipt):
     """Find the exact Artist/Album root from receipt audio, not download names."""
     root = sort._safe_directory(sort.music_library_folder)
@@ -91,7 +135,7 @@ def _relative_output(receipt):
         if not isinstance(target, str):
             raise RuntimeError('Incomplete verified import mapping.')
         path = Path(target).absolute()
-        if path.is_symlink() or not path.is_file() or not path.is_relative_to(root):
+        if _proof_path(path).is_symlink() or not _proof_path(path).is_file() or not path.is_relative_to(root):
             raise RuntimeError('Verified import is no longer present under Music Library.')
         rel = path.relative_to(root)
         if len(rel.parts) < 3 or not all(_safe_filename(value) for value in rel.parts[:2]):
@@ -100,10 +144,10 @@ def _relative_output(receipt):
     if not tracks or len(set(tracks)) != 1:
         raise RuntimeError('Import receipt has inconsistent Artist/Album destinations.')
     artist, album = tracks[0]
-    album_root = sort._safe_directory(root / artist / album)
+    album_root = sort._safe_directory(_proof_path(root / artist / album))
     for target in receipt['receipt']:
         path = Path(target).absolute()
-        if not path.is_relative_to(album_root) or path.is_symlink():
+        if not path.is_relative_to(root / artist / album) or _proof_path(path).is_symlink():
             raise RuntimeError('Album receipt crosses the verified album boundary.')
     return artist, album, album_root
 
@@ -128,16 +172,18 @@ def _complete_source(name, tracks, *, allow_partial=False):
     """Verify the immutable full delivery, even when only some audio is claimed."""
     if not sort._safe_name(name):
         raise RuntimeError('Invalid staged import name.')
-    root = sort._safe_directory(sort.staging_folder)
-    stage = sort._safe_directory(root / name)
     provenance = sort.staging_provenance(name, verify_payload=False)
     if provenance is None:
         raise RuntimeError('Legacy stage needs explicit provenance reconciliation before cleanup.')
+    stage = sort._safe_directory(sort.delivery_folder(provenance))
     inbox = sort._safe_directory(sort.inbox_folder)
     source = inbox / provenance['source_name']
-    if source.is_symlink() or not source.exists() or not source.parent == inbox:
+    if provenance.get('staging_input') and os.path.lexists(source):
+        raise RuntimeError('A staging-only receipt cannot take ownership of an Inbox download.')
+    if source.is_symlink() or source.parent != inbox:
         raise RuntimeError('Original Inbox delivery is missing or unsafe.')
-    sort._verify_provenance_source(provenance, source)
+    if os.path.lexists(source):
+        sort._verify_provenance_source(provenance, source)
     payload = provenance['payload_hashes']
     present = {relative for relative in payload if Path(relative).suffix.casefold() in constants.music_file_types}
     claimed = _claimed_audio(name, tracks, payload)
@@ -192,10 +238,10 @@ def _zip_inventory(destination):
     return sort.zip_manifest(destination)
 
 
-def _write_zip(root, artist, album, files, descriptor):
+def _write_zip(root, artist, album, files, descriptor, *, existing_only=False):
     """Write once; verify every decompressed byte, reread sources, never overwrite."""
-    backup = sort._safe_directory(_root() / root, create=True)
-    folder = sort._safe_directory(backup / artist, create=True)
+    backup = sort._safe_directory(_root() / root, create=not existing_only)
+    folder = sort._safe_directory(backup / artist, create=not existing_only)
     manifest = {'version': 1, 'artist': artist, 'album': album, **descriptor,
                 'sha256': {key: value for key, (_src, value) in sorted(files.items())}}
     manifest_bytes = json.dumps(manifest, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
@@ -213,16 +259,29 @@ def _write_zip(root, artist, album, files, descriptor):
                 if _zip_inventory(existing) != expected:
                     raise RuntimeError('Backup archive name collision; refuse overwrite.')
     if not os.path.lexists(existing):
-        descriptor_fd, temporary = tempfile.mkstemp(prefix='.mixie-final-zip-', suffix='.tmp', dir=folder)
+        if existing_only:
+            raise RuntimeError('The verified revision needs a current album backup. Retry backup / cleanup.')
+        scratch = layout.ops(_root(), 'work', create=True) if layout.active(_root()) else folder
+        descriptor_fd, temporary = tempfile.mkstemp(prefix='.mixie-final-zip-', suffix='.tmp', dir=scratch)
         try:
             with os.fdopen(descriptor_fd, 'wb') as raw:
                 with zipfile.ZipFile(raw, 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as zipped:
                     zipped.writestr(MANIFEST_NAME, manifest_bytes)
-                    for member, (path, digest_expected) in sorted(files.items()):
-                        if (path.is_symlink() or not path.is_file() or _sha(path) != digest_expected
-                                or member.startswith('/') or any(part in ('', '.', '..') for part in member.split('/'))):
-                            raise RuntimeError('Archive input changed or unsafe.')
-                        zipped.write(path, arcname=member)
+                    size = sum(p.stat().st_size for p,_ in files.values())
+                    with progress_events.phase('Checking archive inputs',len(files),size) as check:
+                        for member,(path,expected_digest) in sorted(files.items()):
+                            if check:
+                                check.begin(member)
+                            if _sha(path) != expected_digest:
+                                raise RuntimeError('ZIP input changed during creation.')
+                            if check:
+                                check.done()
+                    with progress_events.phase('Writing ZIP', len(files), size) as meter:
+                        for member, (path, digest_expected) in sorted(files.items()):
+                            if (path.is_symlink() or not path.is_file()
+                                    or member.startswith('/') or any(part in ('', '.', '..') for part in member.split('/'))):
+                                raise RuntimeError('Archive input changed or unsafe.')
+                            progress_events.write_member(zipped,path,member,meter)
                 raw.flush()
                 os.fsync(raw.fileno())
             if _zip_inventory(Path(temporary)) != expected:
@@ -263,11 +322,25 @@ def _validate_shared_originals(row, batch=None):
         reference = originals['deliveries'][name]
         expected = {relative: source['stage_hashes'][relative]
                     for relative in _claimed_audio(name, claims[name], source['stage_hashes'])}
-        if (not isinstance(reference, dict)
-                or set(reference) != {'archive', 'claimed_audio_sha256'}
-                or reference['claimed_audio_sha256'] != expected):
+        if not isinstance(reference, dict) or reference.get('claimed_audio_sha256') != expected:
             raise RuntimeError('Shared-originals track inventory differs from album source claims.')
-        batch.validate(source, reference['archive'])
+        if set(reference) == {'unavailable', 'claimed_audio_sha256'} and reference['unavailable'] == 'inbox_absent':
+            # _validate_archives verifies the corrected album ZIP (or a legacy
+            # snapshot), including this receipt's output paths and checksums.
+            continue
+        elif set(reference) == {'library_retest','claimed_audio_sha256'}:
+            import mixie_retest_report
+            if not reference['library_retest'] or mixie_retest_report.reference(source,reference['library_retest']) != reference['library_retest']:
+                raise RuntimeError('Retest recovery image does not prove the original input.')
+        elif set(reference) == {'archive', 'claimed_audio_sha256'}:
+            batch.validate(source, reference['archive'])
+        else:
+            raise RuntimeError('Invalid shared-originals delivery reference.')
+    provenance = row['import_receipt']['source_manifest'].get('provenance') or {}
+    if provenance.get('kind') == 'organized_album':
+        import mixie_staging_finalize
+        mixie_staging_finalize.validate_owner(row, by_name)
+        return
     owner = by_name[row['import_name']]
     entry = row['import_receipt']
     if (row['tracks'] != sorted(claims[owner['name']])
@@ -284,7 +357,190 @@ def _validate_shared_originals(row, batch=None):
             raise RuntimeError('Shared-originals tracks differ from the verified input/output mapping.')
 
 
-def _validate_archives(transaction, batch=None):
+def archived_library_path(path):
+    """A whole-album archive also pins library files absent from the individual purchase receipts."""
+    state = _state()
+    relative = path.relative_to(Path(sort.music_library_folder).absolute())
+    root = Path(sort.music_library_folder).absolute().joinpath(*relative.parts[:2])
+    name = path.relative_to(root).as_posix()
+    rows = list(state['finalized'].values())
+    for txn in [*state['completed'].values(), state.get('active')]:
+        if txn:
+            rows.extend(txn.get('albums') or [txn])
+    for row in rows:
+        if any(live_path(p) == path for p in (row.get('receipt') or {})):
+            return True
+        if row.get('library_root') and live_path(row['library_root']) == root and name in (row.get('library_hashes') or {}):
+            return True
+        if row.get('library_root') is None and any(live_path(p).is_relative_to(root) for p in (row.get('receipt') or {})):
+            # Legacy journals can predate per-member inventory pins.
+            return True
+    return False
+
+
+def _library_snapshot_present(folder, archived, current):
+    """Old snapshots may gain only outputs individually pinned by subsequent purchases."""
+    if current == archived:
+        return True
+    if any(current.get(key) != value for key,value in archived.items()):
+        return False
+    extra = {str(folder/key):value for key,value in current.items() if key not in archived}
+    import mixie
+    entries = list(mixie._verified_imports().values())
+    entries.extend(row.get('import_receipt') for row in _state()['finalized'].values())
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get('evidence_version') != 2:
+            continue
+        evidence = entry.get('evidence') or {}
+        purchase = evidence.get('album_purchase') or {}
+        receipt = entry.get('receipt')
+        count = purchase.get('supplied_tracks')
+        provenance = evidence.get('provenance')
+        legacy = count == 1 and provenance == 'independently_verified_partial' and evidence.get('partial') is True
+        verified_merge = (purchase.get('folder_merge_version') == 1 and type(count) is int and count > 0
+                          and provenance in ('independently_verified','independently_verified_partial','source_consistent')
+                          and type(evidence.get('partial')) is bool)
+        if (not isinstance(receipt, dict) or not purchase.get('folder') or live_path(purchase['folder']) != folder
+                or purchase.get('verified_outputs') != receipt or not (legacy or verified_merge)):
+            continue
+        live = {str(live_path(p)):v for p,v in receipt.items()}
+        if not extra.keys() & live.keys():
+            continue
+        manifest = entry.get('source_manifest') or {}
+        issue = {'import_name': manifest.get('import_name'), 'tracks': entry.get('tracks')}
+        try:
+            if (not manifest.get('provenance') or len(issue['tracks']) != count
+                    or _relative_output(entry)[2] != folder):
+                continue
+            mixie._validate_input_map(entry, issue, manifest)
+        except (KeyError, TypeError, ValueError, RuntimeError, OSError):
+            continue
+        for path in extra.keys() & live.keys():
+            if sort._is_sha256(live[path]) and extra[path] == live[path]:
+                del extra[path]
+        if not extra:
+            return True
+    return False
+
+
+@lru_cache(maxsize=2)
+def _snapshot_inventory(path, stamp):
+    inventory = _zip_inventory(path)
+    if _SharedOriginalBatchProof._stamp(path) != stamp:
+        raise RuntimeError('Library backup changed during verification.')
+    identity = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+    if path.name != f'MusicLibrary-{identity[:16]}.zip':
+        raise RuntimeError('Library backup inventory differs from its name.')
+    return identity, inventory
+
+
+def _snapshot_record(path):
+    import archive
+    if path.parent != archive._operational_backup('library-snapshots') or path.is_symlink():
+        raise RuntimeError('Library snapshot is outside the configured backup folder.')
+    with progress_events.task(scope='Full Music Library backup'):
+        identity, inventory = _snapshot_inventory(path, _SharedOriginalBatchProof._stamp(path))
+    return {'scope': 'library_snapshot', 'path': str(path), 'inventory_sha256': identity}, inventory
+
+
+def _validate_snapshot(row):
+    record = row['library']
+    actual, inventory = _snapshot_record(Path(record['path']))
+    artist, album, folder = _relative_output(row['import_receipt'])
+    receipt = row['import_receipt']['receipt']
+    if any(row['library_hashes'].get(Path(live_path(p)).relative_to(live_path(row['library_root'])).as_posix()) != digest
+           for p, digest in receipt.items()):
+        raise RuntimeError('Verified output is missing from the library snapshot receipt.')
+    if (record != actual or folder != _proof_path(row['library_root'])
+            or not row['library_hashes'] or not all(
+                inventory.get(f'{artist}/{album}/{name}') == digest
+                for name, digest in row['library_hashes'].items())):
+        raise RuntimeError('Library backup does not cover this verified album.')
+
+
+def _changed_members(expected, current):
+    changes = []
+    for label, names in (('missing', expected.keys() - current.keys()),
+                         ('added', current.keys() - expected.keys()),
+                         ('changed', {name for name in expected.keys() & current.keys()
+                                      if expected[name] != current[name]})):
+        if names:
+            shown = sorted(names)[:4]
+            more = len(names) - len(shown)
+            changes.append(label + ' ' + ', '.join(shown) + (f' (+{more})' if more else ''))
+    return ' / '.join(changes)
+
+
+def _current_import_proves(path, digest):
+    """Only an actual source-to-output mapping can corroborate a retagged file."""
+    import mixie
+    for entry in mixie._verified_imports().values():
+        if entry.get('evidence_version') != 2:
+            continue
+        manifest = entry.get('source_manifest') or {}
+        if not manifest.get('provenance') or not any(
+                _proof_path(target) == path and value == digest
+                for target, value in (entry.get('receipt') or {}).items()):
+            continue
+        try:
+            issue = {'import_name': manifest['import_name'], 'tracks': entry['tracks']}
+            mixie._validate_input_map(entry, issue, manifest)
+            if any(_proof_path(record['destination']) == path and record['destination_sha256'] == digest
+                   for record in entry['input_map'].values()):
+                return True
+        except (KeyError, ValueError, RuntimeError, OSError):
+            continue
+    return False
+
+
+def _recheck_library_members(row, folder, current, *, prepare):
+    """Bridge an immutable historical ZIP and a separately verified current album ZIP."""
+    import mixie_album_purchase as purchase
+    import mixie_artwork as art
+    from mutagen import File
+    archived = row['library_hashes']
+    changed = {name for name in archived.keys() & current.keys() if archived[name] != current[name]}
+    if not changed or archived.keys() - current.keys() or not row.get('import_receipt'):
+        return {}
+    artist, album, _ = _relative_output(row['import_receipt'])
+    library = row['library']
+    revisions = {}
+    with zipfile.ZipFile(library['path']) as saved, tempfile.TemporaryDirectory() as tmp:
+        for name in sorted(changed):
+            path = folder / name
+            if path.suffix.lower() not in constants.music_file_types or path.is_symlink():
+                return {}
+            member = f'{artist}/{album}/{name}' if library.get('scope') == 'library_snapshot' else name
+            if member not in saved.namelist():
+                return {}
+            original = Path(tmp) / ('archived' + path.suffix)
+            with saved.open(member) as source, original.open('wb') as target:
+                shutil.copyfileobj(source, target)
+            if _sha(original) != archived[name] or not purchase.same_recording_bytes(original, path):
+                return {}
+            if not _current_import_proves(path, current[name]):
+                before, now = tag.read_track_metadata(original), tag.read_track_metadata(path)
+                if not before or not now:
+                    return {}
+                fields = [key for key in before.keys() | now.keys() if key != 'path']
+                if (any(before.get(key) != now.get(key) for key in fields)
+                        or art.picture_inventory(File(original)) != art.picture_inventory(File(path))):
+                    return {}
+            if _sha(path) != current[name]:
+                raise RuntimeError(f'{path.name} changed during library verification.')
+            revisions[name] = current[name]
+    if not _library_snapshot_present(folder, {**archived, **revisions}, current):
+        return {}
+    files = {name: (folder / name, digest) for name, digest in current.items()}
+    _write_zip('Library', artist, album, files, {'type': 'corrected_library'}, existing_only=not prepare)
+    if sort.file_manifest(folder) != current:
+        raise RuntimeError('Music Library album changed while verifying its revision.')
+    if prepare:
+        print('Reverified library audio and backup: ' + ', '.join(sorted(revisions)), flush=True)
+    return revisions
+
+
+def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
     # Every album's Library ZIP and every referenced original delivery must
     # verify before the complete physical source can move or resume purging.
     rows = transaction.get('albums') or [transaction]
@@ -305,37 +561,64 @@ def _validate_archives(transaction, batch=None):
             ('originals', 'Originals'), ('library', 'Library'))
         for key, category in archives:
             record = row[key]
+            if key == 'library' and isinstance(record, dict) and record.get('scope') == 'library_snapshot':
+                _validate_snapshot(row)
+                continue
             if (not isinstance(record, dict) or not isinstance(record.get('path'), str)
                     or not isinstance(record.get('entries'), dict) or not record['entries']
                     or not sort._is_sha256(record.get('file_sha256'))):
                 raise RuntimeError('Invalid finalization archive record.')
             path = Path(record['path'])
             sort._safe_directory(path.parent)
+            if layout.active(_root()) and len(path.relative_to(_root() / category).parts) != 2:
+                raise RuntimeError(f'{category} ZIP is outside its artist folder.')
             if (not path.is_absolute() or '..' in path.parts or not path.is_relative_to(_root() / category)
                     or path.suffix != '.zip' or path.is_symlink()
                     or _sha(path) != record['file_sha256'] or _zip_inventory(path) != record['entries']):
                 raise RuntimeError(f'Finalization {key} archive no longer verifies.')
+        revised_files = {}
         if row.get('library_root') is not None:
-            library_root = sort._safe_directory(row['library_root'])
-            if (not library_root.is_relative_to(sort._safe_directory(sort.music_library_folder))
-                    or sort.file_manifest(library_root) != row['library_hashes']):
-                raise RuntimeError('Music Library album inventory changed; cleanup blocked.')
+            original_root = live_path(row['library_root'])
+            library_root = sort._safe_directory(_proof_path(row['library_root']))
+            current = sort.file_manifest(library_root)
+            for name in row['library_hashes'].keys()-current.keys():
+                leaf = Path(name)
+                if leaf.is_absolute() or '..' in leaf.parts:
+                    raise RuntimeError('Invalid archived member path.')
+                original = original_root/leaf
+                retained = _proof_path(original)
+                if retained!=original and retained.is_file() and not retained.is_symlink():
+                    current[name] = _sha(retained)
+            if not Path(row['library_root']).is_relative_to(sort._safe_directory(sort.music_library_folder)):
+                raise RuntimeError('Library receipt is outside Music Library.')
+            if not _library_snapshot_present(library_root, row['library_hashes'], current):
+                try:
+                    revisions = _recheck_library_members(row, library_root, current, prepare=prepare_revisions)
+                except (OSError, ValueError, MutagenError, subprocess.SubprocessError) as error:
+                    raise RuntimeError(f'Music Library album inventory changed in {library_root.name}: '
+                                       f'{_changed_members(row["library_hashes"], current)}. {error}') from error
+                if not revisions:
+                    differences = _changed_members(row['library_hashes'], current)
+                    raise RuntimeError(f'Music Library album inventory changed in {library_root.name}: {differences}. '
+                                       'Compare the named library file with its album backup, then retry backup / cleanup.')
+                revised_files = {library_root / name: digest for name, digest in revisions.items()}
         for target, digest in row['receipt'].items():
-            path = Path(target)
+            path = _proof_path(target)
             sort._safe_directory(path.parent)
             if (not path.is_absolute() or '..' in path.parts
-                    or not path.is_relative_to(sort._safe_directory(sort.music_library_folder))
-                    or path.is_symlink() or not path.is_file() or _sha(path) != digest):
-                raise RuntimeError('Verified Music Library file changed; cleanup blocked.')
+                    or not Path(target).is_relative_to(sort._safe_directory(sort.music_library_folder))
+                    or path.is_symlink() or not path.is_file() or _sha(path) != revised_files.get(path, digest)):
+                raise RuntimeError(f'Verified Music Library file changed: {path}. Cleanup is pending.')
         if 'fingerprint' in row:
             if row['receipt'] != row['import_receipt']['receipt'] or not row['sources']:
                 raise RuntimeError('Finalized import mapping differs from its archive receipt.')
-            library_desc = _archive_descriptor(row['library'], 'corrected_library')
-            artist, album, library_root = _relative_output(row['import_receipt'])
-            if (str(library_root) != row['library_root']
-                    or library_desc['sha256'] != row['library_hashes']
-                    or library_desc.get('artist') != artist or library_desc.get('album') != album):
-                raise RuntimeError('Finalized Library ZIP differs from its import receipt.')
+            if row['library'].get('scope') != 'library_snapshot':
+                library_desc = _archive_descriptor(row['library'], 'corrected_library')
+                artist, album, library_root = _relative_output(row['import_receipt'])
+                if (library_root != _proof_path(row['library_root'])
+                        or library_desc['sha256'] != row['library_hashes']
+                        or library_desc.get('artist') != artist or library_desc.get('album') != album):
+                    raise RuntimeError('Finalized Library ZIP differs from its import receipt.')
             if not shared:
                 # Retain the exact validation rules for existing per-album ZIPs;
                 # recognizing old proof must not rewrite or migrate it.
@@ -368,7 +651,7 @@ def _check_source_item(source, original, *, kind, purging=False):
 
 
 def _quarantine_root(identifier):
-    backup = sort._safe_directory(_root() / QUARANTINE_NAME, create=True)
+    backup = layout.ops(_root(), QUARANTINE_NAME, create=True)
     if not isinstance(identifier, str) or len(identifier) != 64 or any(c not in '0123456789abcdef' for c in identifier):
         raise RuntimeError('Invalid transaction identifier.')
     return sort._safe_directory(backup / identifier, create=True)
@@ -380,7 +663,7 @@ def _check_source_record(source):
     if not sort._safe_name(name) or not sort._safe_name(original_name):
         raise RuntimeError('Invalid cleanup source name.')
     for field, root, leaf in (('source', sort.inbox_folder, original_name),
-                              ('stage', sort.staging_folder, name)):
+                              ('stage', sort.delivery_folder(source['provenance']).parent, name)):
         parent = sort._safe_directory(root)
         if Path(source[field]) != parent / leaf:
             raise RuntimeError('Finalization source escaped the configured folder.')
@@ -390,15 +673,18 @@ def _check_source_record(source):
             or provenance['source_kind'] != source['source_kind']
             or provenance['payload_hashes'] != source['stage_hashes']):
         raise RuntimeError('Finalization source provenance changed.')
+    if provenance.get('staging_input') and os.path.lexists(source['source']):
+        raise RuntimeError('A staging-only receipt cannot take ownership of an Inbox download.')
     expected = (source['stage_hashes'] if source['source_kind'] == 'directory'
                 else {original_name: provenance['source_sha256']})
     if source['source_hashes'] != expected:
         raise RuntimeError('Finalization original inventory differs from provenance.')
 
 
-def _check_retained_source(source):
+def _check_retained_source(source, *, stage_only=False):
     _check_source_record(source)
-    _check_source_item(Path(source['source']), source['source_hashes'], kind=source['source_kind'])
+    if not stage_only:
+        _check_source_item(Path(source['source']), source['source_hashes'], kind=source['source_kind'])
     _check_source_item(Path(source['stage']), source['stage_hashes'], kind='directory')
 
 
@@ -409,6 +695,8 @@ def _cleanup_items(txn, quarantined):
         for category, path_field, name_field, expected_field, kind in (
                 ('inbox', 'source', 'source_name', 'source_hashes', source['source_kind']),
                 ('stage', 'stage', 'name', 'stage_hashes', 'directory')):
+            if category == 'inbox' and source['name'] in txn.get('stage_only', ()):
+                continue
             leaf = source[name_field]
             if leaf in names[category]:
                 raise RuntimeError('Overlapping physical cleanup sources.')
@@ -443,6 +731,9 @@ def _check_cleanup_claims(txn):
     rows = txn.get('albums') or [txn]
     if not any('source_claims' in row for row in rows):
         return  # Backwards-compatible recovery of already prepared v1 journals.
+    stage_only = set(txn.get('stage_only', ()))
+    if not stage_only <= {s['name'] for s in txn['sources']}:
+        raise RuntimeError('Unknown staging-only cleanup source.')
     claimed = defaultdict(set)
     for row in rows:
         for name, tracks in row['source_claims'].items():
@@ -451,6 +742,9 @@ def _check_cleanup_claims(txn):
                 raise RuntimeError('Cleanup claim has no physical source.')
             if 'sources' in row and not any(saved == source for saved in row['sources']):
                 raise RuntimeError('Album backup and cleanup transaction pin different physical sources.')
+            reference = row.get('originals', {}).get('deliveries', {}).get(name, {})
+            if reference.get('unavailable') and name not in stage_only:
+                raise RuntimeError('Unarchived Inbox copy cannot be retired.')
             leaves = _claimed_audio(name, tracks, source['stage_hashes'])
             if claimed[name] & leaves:
                 raise RuntimeError('Two finalized albums claim the same source audio.')
@@ -486,6 +780,7 @@ def _resume_transaction(state, *, allow_source_cleanup=False):
     if not purging:
         txn['phase'] = 'purging'
         _write(state)
+        _observe_cleanup('quarantined',txn)
     _validate_archives(txn)
     _check_cleanup_items(items, purging=True)
     for _live, held, expected, kind in items:
@@ -502,8 +797,11 @@ def _resume_transaction(state, *, allow_source_cleanup=False):
     sort._sync_directory(quarantined.parent)
     fields = ('id', 'sources', 'albums') if txn.get('albums') else ('id', 'originals', 'library', 'receipt', 'sources')
     state['completed'][txn['id']] = {key: deepcopy(txn[key]) for key in fields}
+    if txn.get('stage_only'):
+        state['completed'][txn['id']]['stage_only'] = list(txn['stage_only'])
     state['active'] = None
     _write(state)
+    _observe_cleanup('purged',txn)
     return True
 
 
@@ -575,7 +873,7 @@ class _SharedOriginalBatchProof:
             self._proofs[key] = signatures
         return descriptor
 
-    def ensure(self, source):
+    def ensure(self, source, artist=None):
         descriptor = mixie_shared_originals.delivery_descriptor(source)
         identity = hashlib.sha256(mixie_shared_originals._json(descriptor)).hexdigest()
         previous = self._published.get(identity)
@@ -586,7 +884,8 @@ class _SharedOriginalBatchProof:
             _check_retained_source(source)
             self.validate(source, previous)
             return previous
-        result = mixie_shared_originals.ensure_archive(_root(), source)
+        result = (mixie_shared_originals.ensure_archive(_root(), source, artist=artist)
+                  if artist and layout.active(_root()) else mixie_shared_originals.ensure_archive(_root(), source))
         # ensure_archive already performed full SHA256/ZIP verification and
         # published its matching durable journal before returning.
         verified_descriptor, key, signatures = self._current(source, result)
@@ -618,6 +917,8 @@ def _verified_entry(service, issue, records):
         except FINALIZATION_ERRORS as error:
             raise RuntimeError(f'Import receipt is stale; source/library output no longer verifies: {error}') from error
     if any(row['import_name'] == issue['import_name'] and row['tracks'] == sorted(issue['tracks'])
+           and ((manifest.get('provenance') or {}).get('kind') != 'organized_album'
+                or row['import_receipt']['source_manifest']['provenance'] == manifest['provenance'])
            for row in _state()['finalized'].values()):
         raise RuntimeError('Finalized album receipt is stale; source or output verification changed.')
     return None
@@ -643,6 +944,12 @@ def _check_shared_original_pins(state, source, batch=None):
                     or not isinstance(originals.get('deliveries'), dict)):
                 raise RuntimeError('Published shared-original pin is damaged; owner restoration required.')
             reference = originals['deliveries'].get(previous['name'])
+            if isinstance(reference, dict) and reference.get('unavailable') == 'inbox_absent':
+                continue
+            if isinstance(reference,dict) and reference.get('library_retest'):
+                import mixie_retest_report
+                if mixie_retest_report.reference(previous,reference['library_retest']) == reference['library_retest']:
+                    continue
             if not isinstance(reference, dict) or 'archive' not in reference:
                 raise RuntimeError('Published shared-original reference is missing; owner restoration required.')
             if batch is None:
@@ -651,7 +958,15 @@ def _check_shared_original_pins(state, source, batch=None):
                 batch.validate(previous, reference['archive'])
 
 
-def _archive_album(service, issue, fingerprint, entry, sources, claims, *, batch=None):
+def _archive_album(service, issue, fingerprint, entry, sources, claims, *, batch=None, delivery_artist=None):
+    import mixie_events
+    mixie_events.emit('backup_album', album=issue['album'], scope='Album backup')
+    with progress_events.task(issue['album'], 'Album backup'):
+        return _archive_album_files(service, issue, fingerprint, entry, sources, claims,
+                                    batch=batch, delivery_artist=delivery_artist)
+
+
+def _archive_album_files(service, issue, fingerprint, entry, sources, claims, *, batch=None, delivery_artist=None):
     """Publish a durable album receipt; this never authorizes physical cleanup.
 
     Complete physical deliveries are stored once in the shared content store.
@@ -672,40 +987,55 @@ def _archive_album(service, issue, fingerprint, entry, sources, claims, *, batch
     if previous is not None:
         if any(previous.get(key) != value for key, value in identity.items()):
             raise RuntimeError('Finalized album receipt is stale; review required.')
-        _validate_archives(previous, batch=batch)
+        _validate_archives(previous, batch=batch, prepare_revisions=True)
         for source in sources:
-            _check_retained_source(source)
+            _check_retained_source(source, stage_only=not os.path.lexists(source['source']))
+        _observe(issue, previous)
         return previous, False
     artist, album_name, library_folder = _relative_output(entry)
     library_files, library_desc = _archive_entries_library(library_folder)
     for output, digest in entry['receipt'].items():
-        relative = Path(output).relative_to(library_folder).as_posix()
+        relative = live_path(output).relative_to(library_folder).as_posix()
         if library_files.get(relative, (None, None))[1] != digest:
             raise RuntimeError('Album archive candidates differ from verified import receipt.')
     originals = {'format': SHARED_ORIGINALS_FORMAT, 'deliveries': {}}
     for source in sources:
         name = source['name']
         _check_source_record(source)
-        _check_shared_original_pins(state, source, batch=batch)
-        originals['deliveries'][name] = {
-            'archive': batch.ensure(source),
-            'claimed_audio_sha256': {relative: source['stage_hashes'][relative]
-                for relative in sorted(_claimed_audio(name, claims[name], source['stage_hashes']))}}
-    library_path, library_sha, library_manifest = _write_zip(
-        'Library', artist, album_name, library_files, library_desc)
-    row = {**identity,
-           'originals': originals,
-           'library': {'path': library_path, 'file_sha256': library_sha, 'entries': library_manifest},
+        claimed = _claimed_audio(name, claims[name], source['stage_hashes'])
+        reference = {'claimed_audio_sha256': {relative: source['stage_hashes'][relative] for relative in sorted(claimed)}}
+        import mixie_retest_report
+        derived = mixie_retest_report.reference(source)
+        if derived:
+            reference['library_retest'] = derived
+        elif os.path.lexists(source['source']):
+            _check_shared_original_pins(state, source, batch=batch)
+            audio = {path for path in source['stage_hashes'] if Path(path).suffix.lower() in constants.music_file_types}
+            reference['archive'] = batch.ensure(source, artist if claimed == audio else delivery_artist)
+        else:
+            reference['unavailable'] = 'inbox_absent'
+        originals['deliveries'][name] = reference
+    library_path, library_sha, library_manifest = _write_zip('Library', artist, album_name, library_files, library_desc)
+    library = {'path': library_path, 'file_sha256': library_sha, 'entries': library_manifest}
+    row = {**identity, 'originals': originals, 'library': library,
            'library_root': str(library_folder),
            'library_hashes': {name: digest for name, (_path, digest) in library_files.items()},
            'receipt': dict(entry['receipt'])}
     _validate_archives(row, batch=batch)
     for source in sources:
-        _check_retained_source(source)  # Re-enumerate, catching added/missing sibling files too.
+        ref = originals['deliveries'][source['name']]
+        if 'unavailable' in ref or (ref.get('library_retest') and not os.path.lexists(source['source'])):
+            _check_retained_source(source, stage_only=True)
+        else:
+            _check_retained_source(source)
     if not service.is_library_import_verified(issue, {fingerprint: entry}):
         raise RuntimeError('Verified import changed during finalization.')
     state['finalized'][fingerprint] = row
     _write(state)  # Archive completion is durable even if later source cleanup fails.
+    _observe(issue, row)
+    proofs = _observed.get()
+    if proofs is not None and library.get('scope') == 'library_snapshot':
+        proofs['library_snapshots'].add(library['path'])
     return row, True
 
 
@@ -806,7 +1136,7 @@ def _legacy_album_finalized(service, issue, state):
             by_name = {source['name']: source for source in sources}
             if len(by_name) != len(sources) or issue['import_name'] not in by_name:
                 continue
-            held_root = sort._safe_directory(_root() / QUARANTINE_NAME, missing_ok=True)
+            held_root = layout.ops(_root(), QUARANTINE_NAME)
             if os.path.lexists(held_root / identifier):
                 continue
             _validate_archives(transaction)
@@ -858,7 +1188,7 @@ def _legacy_album_finalized(service, issue, state):
     return False
 
 
-def is_album_finalized(service, issue):
+def is_album_finalized(service, issue, *, expected_fingerprint=None):
     """True only for a live, validated archive pair and its exact source receipt.
 
     Retained shared sources count as finalized, not as physically purged. A stale
@@ -868,17 +1198,27 @@ def is_album_finalized(service, issue):
     try:
         state = _state()
         for fingerprint, row in state['finalized'].items():
+            if expected_fingerprint is not None and expected_fingerprint != fingerprint:
+                continue
             if row['import_name'] != issue['import_name'] or row['tracks'] != sorted(issue['tracks']):
                 continue
             entry = row['import_receipt']
             manifest = entry['source_manifest']
-            if (row['receipt'] != entry['receipt'] or not row['sources']
-                    or row['source_claims'].get(issue['import_name']) != sorted(issue['tracks'])
-                    or set(row['source_claims']) != {source['name'] for source in row['sources']}):
-                return False
-            owner = next(source for source in row['sources'] if source['name'] == issue['import_name'])
-            if owner['provenance'] != manifest['provenance'] or owner['stage_hashes'] != manifest['payload_hashes']:
-                return False
+            if (manifest.get('provenance') or {}).get('kind') == 'organized_album':
+                from mixie_staging import provenance
+                current = provenance(issue['import_name'], verify_payload=False)
+                if current is not None and current != manifest['provenance']:
+                    continue
+                import mixie_staging_finalize
+                mixie_staging_finalize.validate_owner(row, {s['name']:s for s in row['sources']})
+            else:
+                if (row['receipt'] != entry['receipt'] or not row['sources']
+                        or row['source_claims'].get(issue['import_name']) != sorted(issue['tracks'])
+                        or set(row['source_claims']) != {source['name'] for source in row['sources']}):
+                    return False
+                owner = next(source for source in row['sources'] if source['name'] == issue['import_name'])
+                if owner['provenance'] != manifest['provenance'] or owner['stage_hashes'] != manifest['payload_hashes']:
+                    return False
             if os.path.lexists(Path(sort.staging_folder) / issue['import_name']):
                 if service.completion_source_manifest(issue) != manifest:
                     return False
@@ -888,24 +1228,25 @@ def is_album_finalized(service, issue):
             _validate_archives(row)
             for source in row['sources']:
                 _check_source_record(source)
-            if all(os.path.lexists(source[field]) for source in row['sources'] for field in ('source', 'stage')):
+            if all(os.path.lexists(source['stage']) for source in row['sources']):
                 for source in row['sources']:
-                    _check_retained_source(source)
+                    _check_retained_source(source, stage_only=not os.path.lexists(source['source']))
                 return True
-            # After purge, the independent durable cleanup receipt must contain
-            # this exact album record. A missing source alone is never success.
-            return (all(not os.path.lexists(source[field]) for source in row['sources']
-                        for field in ('source', 'stage'))
+            return (all(not os.path.lexists(source['stage']) for source in row['sources'])
                     and any(row in transaction.get('albums', [])
-                            and transaction['sources'] == row['sources']
+                            and (all(s in transaction['sources'] for s in row['sources'])
+                                 if (manifest.get('provenance') or {}).get('kind') == 'organized_album'
+                                 else transaction['sources'] == row['sources'])
                             for transaction in state['completed'].values()))
-        return _legacy_album_finalized(service, issue, state)
+        return expected_fingerprint is None and _legacy_album_finalized(service, issue, state)
     except FINALIZATION_ERRORS:
         return False
 
 
 def _recover_verified_albums(service, albums, records):
     """Reconstruct receipt-owned work from staging, without ingestion or providers."""
+    import mixie_staging
+    organized = mixie_staging.records()
     result = dict(albums)
     existing = [set(service._album_issue(album)['tracks']) for album in albums.values()]
     for fingerprint, entry in records.items():
@@ -919,6 +1260,11 @@ def _recover_verified_albums(service, albums, records):
             if not sort._safe_name(name):
                 continue
             _claimed_audio(name, tracks, manifest['payload_hashes'])
+            # A later purchase may reuse the same public Artist - Album folder.
+            # Only recover a receipt for this exact set of source transactions.
+            proof = manifest.get('provenance') or {}
+            if (name in organized or proof.get('kind') == mixie_staging.KIND) and organized.get(name) != proof:
+                continue
             if not (Path(sort.staging_folder) / name).is_dir() or any(set(tracks) & paths for paths in existing):
                 continue
             key = (name, 'verified-recovery:' + fingerprint)
@@ -940,10 +1286,15 @@ def _cleanup_sources(sources, rows, *, allow_source_cleanup):
     identity = hashlib.sha256(json.dumps({'sources': sources, 'albums': rows},
                     sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
     transaction = {'id': identity, 'phase': 'prepared', 'sources': sources, 'albums': rows}
+    stage_only = {s['name'] for s in sources if not os.path.lexists(s['source'])}
+    stage_only.update(name for row in rows for name, ref in row['originals'].get('deliveries', {}).items()
+                      if ref.get('unavailable') == 'inbox_absent')
+    if stage_only:
+        transaction['stage_only'] = sorted(stage_only)
     _check_cleanup_claims(transaction)
-    _validate_archives(transaction)
+    _validate_archives(transaction, prepare_revisions=True)
     for source in sources:
-        _check_retained_source(source)
+        _check_retained_source(source, stage_only=source['name'] in stage_only)
     state['active'] = transaction
     _write(state)  # Durable journal BEFORE ANY source or staging rename.
     _resume_transaction(state, allow_source_cleanup=True)
@@ -967,9 +1318,17 @@ def _finish_shared_source(service, keys, albums, records, *, allow_source_cleanu
     if not any(verified):
         return 0, errors
     source = _complete_source(name, union, allow_partial=True)
-    output_roots = [_relative_output(pair[1])[2] for pair in verified if pair is not None]
+    outputs = [_relative_output(pair[1]) for pair in verified if pair is not None]
+    output_roots = [root for _, _, root in outputs]
     if len(set(output_roots)) != len(output_roots):
         raise RuntimeError('Two album imports share one library destination.')
+    audio = {relative for relative in source['stage_hashes']
+             if Path(relative).suffix.casefold() in constants.music_file_types}
+    claimed = _claimed_audio(name, union, source['stage_hashes'])
+    delivery_artist = 'Various Artists'
+    if all(verified) and claimed == audio:
+        artists = {artist for artist, _, _ in outputs}
+        delivery_artist = next(iter(artists)) if len(artists) == 1 else 'Various Artists'
     rows, count = [], 0
     for position, (issue, pair) in enumerate(zip(issues, verified), 1):
         if pair is None:
@@ -979,19 +1338,36 @@ def _finish_shared_source(service, keys, albums, records, *, allow_source_cleanu
         try:
             fingerprint, entry = pair
             row, created = _archive_album(service, issue, fingerprint, entry, [source],
-                                          {name: sorted(issue['tracks'])}, batch=batch)
+                                          {name: sorted(issue['tracks'])}, batch=batch, delivery_artist=delivery_artist)
             rows.append(row)
             count += int(created)
         except FINALIZATION_ERRORS as error:
             errors.append(f"{issue['album']}: {error}")
-    audio = {relative for relative in source['stage_hashes']
-             if Path(relative).suffix.casefold() in constants.music_file_types}
-    claimed = _claimed_audio(name, union, source['stage_hashes'])
+    selected_verified = len(rows) == len(issues)
+    if allow_source_cleanup and selected_verified and claimed != audio:
+        # Review applies one album at a time. A sibling already archived in
+        # this exact delivery no longer has a review row to select.
+        selected = {row['fingerprint'] for row in rows}
+        for fingerprint, sibling in _state()['finalized'].items():
+            if (fingerprint in selected or sibling['import_name'] != name
+                    or sibling['sources'] != [source] or sibling['source_claims'] != {name: sibling['tracks']}):
+                continue
+            own = _claimed_audio(name, sibling['tracks'], source['stage_hashes'])
+            if claimed & own:
+                raise RuntimeError('Two album receipts overlap within this delivery. Source retained.')
+            prior = {'import_name': name, 'tracks': sibling['tracks'], 'album': sibling['import_receipt']['album']}
+            if _verified_entry(service, prior, records) != (fingerprint, sibling['import_receipt']):
+                raise RuntimeError('Previously archived sibling no longer matches its verified import.')
+            folder = _relative_output(sibling['import_receipt'])[2]
+            if folder in output_roots:
+                raise RuntimeError('Two album imports share one library destination.')
+            output_roots.append(folder)
+            claimed.update(own)
+            rows.append(sibling)
     if claimed != audio:
-        errors.append(f'{name}: Shared source has unaccounted audio; full original and staging retained.')
-    elif len(rows) != len(issues):
-        errors.append(f'{name}: Shared source still has unresolved album(s); '
-                      'verified albums archived independently, full original and staging retained.')
+        errors.append(f'{name}: {SHARED_UNCLAIMED}')
+    elif not selected_verified:
+        errors.append(f'{name}: {SHARED_UNRESOLVED}')
     else:
         try:
             _cleanup_sources([source], rows, allow_source_cleanup=allow_source_cleanup)
@@ -1003,7 +1379,8 @@ def _finish_shared_source(service, keys, albums, records, *, allow_source_cleanu
     return count, errors
 
 
-def finish_verified_albums(service, albums, index=None, *, allow_source_cleanup=False, progress=None):
+def finish_verified_albums(service, albums, index=None, *, allow_source_cleanup=False, progress=None,
+                           selected_only=False):
     """Archive verified albums independently; physical cleanup is opt-in.
 
     Return (newly finalized album groups, deferred archive/cleanup explanations).
@@ -1018,9 +1395,23 @@ def finish_verified_albums(service, albums, index=None, *, allow_source_cleanup=
     records = service._verified_imports()
     if not records:
         return 0, []
-    albums = _recover_verified_albums(service, albums, records)
+    if not selected_only:
+        albums = _recover_verified_albums(service, albums, records)
+    if not albums and selected_only:
+        return 0, []
     successes, errors = 0, []
     batch = _SharedOriginalBatchProof()
+    import mixie_staging
+    plans = mixie_staging.records()
+    organized = {name: p for name, p in plans.items() if not p.get("direct")}
+    if organized:
+        import mixie_staging_finalize
+        successes, errors = mixie_staging_finalize.finish(service, albums, records, organized,
+                                                           batch, allow_source_cleanup, progress,
+                                                           selected_only=selected_only)
+        if _state()['active'] is not None:
+            return successes, errors
+        albums = {key: album for key, album in albums.items() if key[0] not in organized}
     by_import = defaultdict(list)
     for key in albums:
         by_import[service._album_issue(albums[key])['import_name']].append(key)
@@ -1072,4 +1463,10 @@ def finish_verified_albums(service, albums, index=None, *, allow_source_cleanup=
             errors.append(f'{albums[members[0]]["album"]}: {error}')
             if _state()['active'] is not None:
                 break
+    if plans and allow_source_cleanup:
+        import mixie_staging_finalize
+        direct = {k:p for k,p in plans.items() if not selected_only or k in by_import or p.get('direct') in by_import}
+        mixie_staging_finalize.retire_direct(direct)
+    if allow_source_cleanup and sort.clean_album_layout() and _state()['active'] is None:
+        mixie_staging.update_browser()
     return successes, errors

@@ -128,11 +128,11 @@ def check_main(mode):
             stack.enter_context(patch("builtins.input", side_effect=["1", "n"]))
             mixie.main()
 
-        assert events[0] == "sort_inbox", events
+        assert events[:2] == ["save_queue", "sort_inbox"] and saved_queues[0] == [], events
         assert not any("Unfinished Download" == item["import_name"] for item in recorded)
         if mode == "normal":
             assert len(recorded) == 1
-            assert len(saved_queues) == 2
+            assert len(saved_queues) == 3
             assert len(saved_queues[-1]) == 1
             assert saved_queues[-1][0]["album"] == "Album Two"
             assert events.index("library_archive") < events.index("record_completion")

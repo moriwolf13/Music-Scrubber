@@ -95,7 +95,7 @@ class ReviewContractV10ITests(WorkspaceCase):
         for text in ("Album", "Source Album Artist", "2020", "Rock", "track 1",
                      "Source Song 1", "Source Artist", "tracks: 2",
                      "NOT independently verified", "Reviewed — Not Applied",
-                     "Artist: Source Artist", "Library ZIP backup is optional"):
+                     "Artist: Source Artist", "Album archive verification is required"):
             self.assertIn(text, output)
         self.assertNotIn("archival proof remain mandatory", output)
         self.assertNotIn("Disc Layout:", output)

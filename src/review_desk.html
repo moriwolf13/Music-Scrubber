@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MIXIE · Album Review</title><link rel="stylesheet" href="/desk.css"><script src="/desk.js" defer></script></head>
+<body><main id="mixie-review-console"><section class="mx-window" aria-label="MIXIE album review">
+<header class="bar"><div class="bar-left"><i class="mx-logo" aria-hidden="true"></i><strong class="brand">MIXIE</strong><span class="crumb">/ Review</span></div>
+<span class="demo"><b>OMNIWOLF</b></span><select class="queue" id="mx-queue" aria-label="Pending albums" hidden></select></header>
+<section class="pad album" id="mx-album-panel" hidden aria-label="Album-wide tags">
+<div class="heading"><div><h2 id="mx-album-heading"></h2><p class="byline"><strong id="mx-artist-heading"></strong> <span id="mx-count"></span></p></div>
+<button id="mx-release" class="mx-release" aria-controls="mx-release-panel" aria-expanded="false">Choose release</button></div>
+<div class="album-body"><figure><button class="art" id="mx-open-art" aria-label="View album cover at full size"><img id="mx-cover" alt="Front cover" hidden><span id="mx-no-cover">Cover missing</span></button><figcaption id="mx-cover-name"></figcaption></figure>
+<div class="field-grid"><div class="scope"><h3>Album tags</h3><small>Will save across tracks</small></div>
+<div class="field"><label for="mx-album">Album name</label><input id="mx-album" data-album="album"><div data-source="album"></div></div>
+<div class="field"><label for="mx-album_artist">Album artist</label><input id="mx-album_artist" data-album="album_artist"><div data-source="album_artist"></div></div>
+<div class="field"><label for="mx-track_total">Track total</label><input id="mx-track_total" data-album="track_total"><div data-source="track_total"></div></div>
+<div class="field"><label for="mx-date">Release date</label><input id="mx-date" data-album="date"><div data-source="date"></div></div>
+<div class="field"><label for="mx-genre">Genre</label><input id="mx-genre" data-album="genre"><div data-source="genre"></div></div>
+<div class="field"><label for="mx-disc_total">Disc total</label><input id="mx-disc_total" data-album="disc_total" type="number" min="1"><div data-source="disc_total"></div></div>
+</div></div>
+<section class="fold" id="mx-sources" aria-label="On-file values" hidden><h3 id="mx-source-heading"></h3><div id="mx-source-list"></div><button id="mx-close-sources">Close</button></section>
+<section class="fold" id="mx-release-panel" hidden><h3><label for="mx-candidate">Release matches</label></h3>
+<div class="release-line"><select id="mx-candidate"></select><button id="mx-use">Use release tags</button><button id="mx-close-release">Close</button></div>
+<div class="release-line"><input id="mx-release-id" placeholder="Or enter a MusicBrainz release ID or URL" aria-label="Release ID or URL"></div>
+<div class="tools"><label for="mx-art-file">Choose front cover</label><input id="mx-art-file" type="file" accept="image/jpeg,image/png,image/webp"></div>
+<div class="release-line" id="mx-remap" hidden><select id="mx-slot" aria-label="Release slot for selected track"></select><button id="mx-map">Map selected track</button></div>
+</section></section>
+<section class="pad" id="mx-track-panel" hidden aria-label="Selected track">
+<div class="scope"><h3><label for="mx-track">Track review</label></h3><small id="mx-remain" aria-live="polite"></small></div>
+<div class="tracknav"><select id="mx-track" aria-label="Select a track"></select><button id="mx-next">Next flagged ›</button></div>
+<div class="decision" id="mx-conflict" hidden><p id="mx-conflict-text"></p><div class="choices"><button id="mx-group">Check duplicate files</button></div></div>
+<div class="decision" id="mx-decision" hidden><p id="mx-reason"></p><div class="choices" id="mx-choices"></div></div>
+<div class="decision" id="mx-album-reason" hidden><p id="mx-album-reason-text"></p></div>
+<div class="decision" id="mx-special" hidden><p id="mx-special-reason"></p><div class="choices" id="mx-special-choices"></div></div>
+<div class="trackfields">
+<div class="field"><label for="mx-title">Title</label><input id="mx-title" data-track="title"><small class="source" id="mx-file-title"></small></div>
+<div class="field"><label for="mx-artist">Track artist</label><input id="mx-artist" data-track="artist"><small class="source" id="mx-file-artist"></small></div>
+<div class="field"><label for="mx-track_number">Track number</label><input id="mx-track_number" type="number" min="1" data-track="track_number"><small class="source" id="mx-file-track_number"></small></div>
+<div class="field"><label for="mx-disc_number">Disc number</label><input id="mx-disc_number" type="number" min="1" data-track="disc_number"><small class="source" id="mx-file-disc_number"></small></div></div>
+<details class="tags" id="mx-tags"><summary>All file tags · on file / will save</summary><table><thead><tr><th>Tag</th><th>On file</th><th>Will save</th></tr></thead><tbody id="mx-rows"></tbody></table>
+<div class="tools"><button id="mx-play">Play staged track</button><button id="mx-native">Show native tags</button></div><pre id="mx-native-text"></pre></details></section>
+<footer class="foot"><div class="foot-status"><progress id="mx-meter" aria-label="Tracks ready" max="1" value="0"></progress><span id="mx-status" aria-live="polite">Opening Review…</span></div>
+<div class="actions"><button id="mx-save" hidden>Save edits</button><button id="mx-reload">Reload</button><button id="mx-apply" class="primary" disabled>Apply &amp; verify album</button></div>
+<p class="feedback" id="mx-message" role="status"></p></footer>
+<dialog id="mx-lightbox"><img id="mx-full-art" alt="Full-resolution album cover"><button id="mx-close-art">Close</button></dialog>
+</section></main></body></html>

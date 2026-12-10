@@ -7,6 +7,9 @@ import mixie_terminal as terminal
 print = terminal.themed_print
 input = terminal.themed_input
 import mixie_artwork
+from mixie_partial_folders import live_path as live_library_path
+import mixie_recording_tags as recording_tags
+import mixie_cue
 import lookup
 import tag
 import hashlib
@@ -29,7 +32,7 @@ import stat
 import re
 import fcntl
 from copy import deepcopy
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from threading import RLock
 from contextvars import ContextVar
 
@@ -37,9 +40,19 @@ _session_mutex = RLock()
 _session_depth = 0
 _review_checkpoint = ContextVar("mixie_review_checkpoint", default=False)
 
+def _require_installed(root):
+    for release in ('deck-librarian-20261124', 'recording-tags-20261124', 'album-delivery-20261124', 'source-evidence-20261124', 'edition-evidence-20261124', 'review-resolution-20261124', 'auto-ingest-20261124', 'archive-repair-20261125', 'album-staging-20261125', 'album-folders-20261125', 'album-consolidation-20261125', 'staging-reconcile-20261125', 'staging-pairing-20261125', 'release-review-20261130', 'staged-completion-20261201', 'album-review-20261201', 'workstation-20261201', 'review-desk-20261201', 'native-workstation-20261202', 'retest-workstation-20261202', 'current-ingest-20261209', 'review-batch-20261209', 'next-flagged-track-20261209', 'reviewed-cleanup-20261209'):
+        record = Path(root) / '.mixie_state' / 'installers' / release / 'install.json'
+        if not os.path.lexists(record):
+            continue
+        if record.is_symlink() or not record.is_file():
+            raise ValueError('Unsafe MIXIE installer receipt.')
+        if json.loads(record.read_text(encoding='utf-8')).get('phase') not in ('installed', 'rolled_back'):
+            raise RuntimeError('Code installation is incomplete. Resume the guarded installer first.')
+
 
 @contextmanager
-def ingest_session():
+def ingest_session(*, archive_maintenance=False):
     """Serialize user-visible ingest/review/cleanup, with crash-released locking."""
     global _session_depth
     with _session_mutex:
@@ -48,12 +61,23 @@ def ingest_session():
             root = Path(tag.script_folder)
             if root.is_symlink():
                 raise ValueError("Unsafe ingest lock directory.")
+            if os.path.lexists(root / ".mixie-retest-in-progress.json"):
+                raise RuntimeError("An interrupted library retest is pending recovery. Do not ingest.")
             descriptor = os.open(root / ".mixie-ingest.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
                 metadata = os.fstat(descriptor)
                 if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise ValueError("Unsafe ingest lock file.")
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _require_installed(root)
+                import mixie_archive_layout as layout
+                if not archive_maintenance and os.path.lexists(layout.state(archive.backup_folder) / layout.PENDING):
+                    raise RuntimeError('Archive migration is pending. Resume it offline with mixie.py --repair-archives.')
+                if not archive_maintenance and os.path.lexists(layout.state(archive.backup_folder) / 'loose-backup-relocation.json'):
+                    import mixie_legacy_snapshots as snapshots
+                    if snapshots.phase(archive.backup_folder) in ('shelving','restoring'):
+                        raise RuntimeError('Resume loose backup relocation before ingest.')
+
             except BaseException:
                 os.close(descriptor)
                 raise
@@ -82,14 +106,67 @@ class CleanupResults(list):
         self.errors = list(errors)
 
 
-def _ingest_report(success=0, already=0, deferred=0, errors=0, quarantined=(), purged=(), *, awaiting_cleanup=None, provider_waiting=0, verified_library=0):
+def _ingest_report(success=0, already=0, deferred=0, errors=0, quarantined=(), purged=(), *, awaiting_cleanup=None, provider_waiting=0, verified_library=0, inbox_problems=()):
     if awaiting_cleanup is None:
         awaiting_cleanup = len(set(quarantined) - set(purged))
     print("\n=== Ingest result ===")
-    for label, value in (("Success", success), ("Library imports verified (archive pending)", verified_library), ("Already verified", already), ("Deferred", deferred), ("Errors", errors),
+    for label, value in (("Success", success), ("Library imports verified (archive pending)", verified_library), ("Already verified", already), ("Deferred", deferred + len(inbox_problems)), ("Errors", errors),
                          ("Quarantined", len(quarantined)), ("Purged", len(purged)),
                          ("Awaiting safe cleanup", awaiting_cleanup), ("Waiting for online provider", provider_waiting)):
         print(f"{label}: {max(0, value)}")
+    if inbox_problems:
+        print(f"Inbox deliveries deferred before scanning: {len(inbox_problems)}")
+        for reason in inbox_problems:
+            print('  ' + terminal._safe(reason))
+
+
+def _prepare_artist_archives(*, mirror=None):
+    if _import_first_enabled():
+        import mixie_archive_layout as layout
+        import mixie_finalizer as final
+        backup = final._root()
+        try:
+            return layout.prepare_store(backup, mirror=mirror)
+        except layout.PendingLegacyPurchase as error:
+            # A previously interrupted Library ZIP may leave a valid Original
+            # ahead of its album receipt. Recover from staged purchase proofs
+            # before cutover, without scanning or removing either live source.
+            if not _verified_imports():
+                raise
+            count, problems = final.finish_verified_albums(sys.modules[__name__], {}, allow_source_cleanup=False)
+            if not count:
+                raise ValueError(f'{error}. ' + (' '.join(problems) or 'Restore its source and receipt before retrying.')) from error
+            return layout.prepare_store(backup, mirror=mirror)
+
+
+def _print_archive_layout(report):
+    counts = report['visible_zips']
+    print(f"Artist ZIP folders: {counts['Originals']} Originals, {counts['Library']} Library.")
+    print(f"Files outside the layout: {len(report['nonconforming_files'])}. "
+          f"Unexpected directories: {len(report['unexpected_directories'])}.")
+
+
+def _repair_artist_archives(mirror):
+    import mixie_archive_layout as layout
+    import mixie_finalizer as final
+    report = _prepare_artist_archives(mirror=mirror)
+    if final._state()['active'] is not None:
+        raise ValueError('A source cleanup transaction is pending. Archive repair does not authorize purging it.')
+    service = sys.modules[__name__]
+    retained = final._recover_verified_albums(service, {}, _verified_imports())
+    if retained:
+        count, problems = final.finish_verified_albums(service, retained, allow_source_cleanup=False)
+        print(f'Previously verified imports given a new archive pair: {count}.')
+        for problem in problems:
+            print('Source retained:', problem)
+        retained_messages = (': ' + final.SHARED_UNRESOLVED, ': ' + final.SHARED_UNCLAIMED)
+        hard = [p for p in problems if not p.endswith(retained_messages)]
+        if hard:
+            raise ValueError('Archive work remains pending: ' + hard[0])
+    if retained or 'zip_inventories_read' not in report:
+        report = layout.audit(archive.backup_folder, deep=True)
+        layout._require_clean(Path(archive.backup_folder), report)
+    return report
 
 
 class ProviderUnavailable(ValueError):
@@ -109,7 +186,7 @@ def _identity_review_error(audits, evaluations, reason, *, provider_errors=()):
     retryable = [error for error in errors if isinstance(error, dict) and error.get("retryable") is True]
     if retryable:
         details.update(reason="Online verification was interrupted. Retry after the provider recovers; other uncertainties may still need review.",
-                       provider_errors=retryable, uncertainty_reason=reason)
+                       provider_errors=retryable, uncertainty_reason=details["reason"])
         return ProviderUnavailable(details)
     return review.AlbumReviewRequired(details)
 
@@ -187,6 +264,16 @@ def album_asset_root(album, *, matched=None):
             raise ValueError("Album asset inventory changed.")
         if inventory == paths:
             return True
+        if (album.get('split_core') and all(p.parent == candidate for p in inventory)
+                and tag._normalize_label(candidate.name) == tag._normalize_label(album['album'])):
+            # Rebuild the ownership partition before trusting a cover in the
+            # named album folder. A second release label is never its extra.
+            siblings = [tag.read_track_metadata(p) for p in sorted(inventory)]
+            if all(r and r['album'] == (album['album'],) for r in siblings):
+                k = (import_root.name, album['album'])
+                partition = tag._split_delivered_extras({k: {**album, 'tracks': siblings}})
+                if len(partition) == 2 and {r['path'] for r in partition[k]['tracks']} == paths:
+                    return True
         labels = {tag._normalize_label(value) for track in metadata.values()
                   for value in track.get("album", ()) if value.strip()}
         credits = {tag._normalize_label(value) for track in metadata.values()
@@ -369,6 +456,11 @@ def select_album_art(album, release_ids, artwork_decision=None, *, matched=None)
 
     # Locate supplied artwork using our existing sorter
     root = album_asset_root(album, matched=matched)
+    if artwork_decision is None and album.get('tracks'):
+        selected, missing = mixie_artwork.local_cover(album, root)
+        if selected:
+            print(f"  Folder cover from {selected['source']}. Tracks missing a cover: {len(missing)}.")
+            return selected
     assets = sort.scan_import_assets(root) if root is not None else []
     local_files = sorted(
         Path(asset["path"])
@@ -509,55 +601,6 @@ def select_album_art(album, release_ids, artwork_decision=None, *, matched=None)
             "data": selected["data"],
             "source": selected["source"]
         }
-
-    # Use consistent embedded covers when no separate art exists
-    if not local_files:
-        selected = None
-        for track in album["tracks"]:
-            audio = File(track["path"])
-            if isinstance(audio, FLAC):
-                pictures = audio.pictures
-            elif isinstance(audio, MP3):
-                pictures = (
-                    audio.tags.getall("APIC")
-                    if audio.tags else []
-                )
-            else:
-                selected = None
-                break
-            fronts = [p for p in pictures if p.type == 3]
-            if len(fronts) != 1:
-                selected = None
-                break
-            picture = fronts[0]
-            if (
-                picture.mime not in ("image/jpeg", "image/png")
-                or not picture.data
-                or len(picture.data) > 20_000_000
-            ):
-                selected = None
-                break
-
-            # Validate actual image format, not just its tag
-            _, mime, _ = prepare_image(picture.data)
-            if mime != picture.mime:
-                raise ValueError("Embedded artwork MIME mismatch.")
-            if selected is None:
-                selected = {
-                    "mime": mime,
-                    "data": picture.data,
-                    "source": "Consistent embedded front cover"
-                }
-            elif (
-                selected["mime"] != mime
-                or selected["data"] != picture.data
-            ):
-                raise ValueError(
-                    "Embedded covers disagree across tracks."
-                )
-        if selected is not None:
-            print("  Using consistent embedded front artwork.")
-            return selected
 
     # Album-art lookup is an independent step from track identity. Explicitly
     # approved offline interpretations have no release ID; search by exact
@@ -776,6 +819,9 @@ def _reviewed_numbering(matched, totals):
     return proposals
 
 
+import mixie_album_defaults as album_defaults
+
+
 def _primary_credit(value):
     """Normalize only explicit featured-artist suffixes, not band-name joins."""
     if not isinstance(value, str):
@@ -826,7 +872,7 @@ def _suggest_album_artist(tracks):
 
 def _suggest_compilation_album_artist(tracks):
     """Show a Various Artists review hint; never grant write authority."""
-    if len(tracks) < 4:
+    if len(tracks) < 3:
         return None
     lead = [_primary_credit(track["artist"][0]) for track in tracks
             if len(track.get("artist") or ()) == 1]
@@ -834,7 +880,9 @@ def _suggest_compilation_album_artist(tracks):
         return None
     from collections import Counter
     values = Counter(lead)
-    return "Various Artists" if len(values) >= 3 and values.most_common(1)[0][1] < .6 * len(tracks) else None
+    # Three genuinely different lead artists already establish a compilation
+    # fallback. This is metadata only: never evidence that a release was matched.
+    return "Various Artists" if len(values) >= 3 and values.most_common(1)[0][1] < .8 * len(tracks) else None
 
 
 def _catalog_genre_hint(album, album_artist):
@@ -902,20 +950,14 @@ def _auto_album_metadata(album, common, evaluation, *, artist_hint=None, genre_h
                     # Refuse if the dissenters claim an unrelated album.
                     if all(tag._normalize_label(v) in (preferred,tag._normalize_label(title)) for v in labels):
                         fields['album']=f'{suffix[1].strip()} ({suffix[2].title()})'
-    artist=common.get('album_artist') or artist_hint
+    artist=common.get('album_artist') or artist_hint or album_defaults.album_artist(album['tracks'])
     if isinstance(artist,str) and artist.strip():fields['album_artist']=artist.strip()
-    known = common.get('date')
-    if isinstance(known, str) and known.strip():
+    known = common.get('date') or album_defaults.prevalent(album['tracks'], 'date')
+    if known:
         fields['date'] = tag.validate_manual_metadata({'date': known})['date']
-    # A source date is a fallback, not evidence against a verified release date.
-    genres = [v.strip() for row in album['tracks'] for v in row.get('genre', ())
-              if not tag.is_uncertain_genre(v)]
-    if genres:
-        votes=Counter(v.casefold() for v in genres);winner,count=votes.most_common(1)[0]
-        if count>=3 and count*4>=len(genres)*3 and list(votes.values()).count(count)==1:
-            fields['genre']=next(v for v in genres if v.casefold()==winner)
-    elif genre_hint and not tag.is_uncertain_genre(genre_hint):
-        fields['genre'] = genre_hint
+    genre = album_defaults.prevalent(album['tracks'], 'genre') or genre_hint
+    if genre and not tag.is_uncertain_genre(genre):
+        fields['genre'] = genre
     return fields
 
 
@@ -1004,6 +1046,8 @@ def _preferred_music_release(compatible, tracks, *, standard_us_digital=False):
         if isinstance(number, int) and number > 0:
             source_discs.add(number)
     wanted = len(source_discs) if len(source_discs) > 1 else 1
+    import mixie_config
+    region = mixie_config.load()['release_region'] if standard_us_digital else None
     def score(item):
         media = len({int(row["disc"]) for row in item[1]["tracklist"]})
         if not standard_us_digital:
@@ -1018,18 +1062,14 @@ def _preferred_music_release(compatible, tracks, *, standard_us_digital=False):
         except (OSError, ValueError, TypeError, KeyError, AttributeError,
                 lookup.musicbrainzngs.MusicBrainzError):
             metadata = {}
-        country = str(metadata.get("country") or "").strip().upper()
         status = str(metadata.get("status") or "").strip().casefold()
         # Explicitly unofficial/bootleg releases are never preferred over
         # official or unknown-status equivalents.
         unofficial = bool(status) and status != "official"
         # Exact sequence length is filtered by caller; no deluxe/bonus content
         # can become complete merely by ranking it above a standard edition.
-        digital_region = (0 if digital and country == "US" else
-                          1 if digital and country in ("XW", "") else
-                          2 if digital else
-                          3 if country == "US" else 4)
-        return (unofficial, digital_region, media != wanted, media, str(item[0]))
+        territory = mixie_config.region_rank(metadata, region)
+        return (unofficial, territory, not digital, media != wanted, media, str(item[0]))
     return min(compatible, key=score)
 
 
@@ -1140,11 +1180,124 @@ def _confirmed_complete_single_disc(source_tracks, expected):
     return numbers == {f"{number:02d}" for number in range(1, expected + 1)}
 
 
+def _album_discovery_names(album_name):
+    """Search source identity and its display-only Single suffix, never guess an edition.
+
+    A filename like ``Tapeworms - Single`` is an organization label, but the
+    MusicBrainz release itself may be named just ``Tapeworms``. Both queries
+    nominate candidates ONLY. They never authorize an audio mapping.
+    """
+    if not isinstance(album_name, str):
+        return ()
+    name = album_name.strip()
+    if not name or lookup.normalize_title(name) in ("unknown", "unknown album", "untitled"):
+        return ()
+    alternatives = [name]
+    bare = re.sub(r"\s*(?:\(single\)|[-–—]\s*single)\s*$", "", name, flags=re.I).strip()
+    if bare and bare != name:
+        alternatives.append(bare)
+    # Retail bundles often describe both masterings and the year alongside the album name.
+    if re.search(r'\boriginal\s+(?:and|&|\+)\s+remaster(?:ed)?\b', name, re.I):
+        base = re.split(r'\s+[-–—]\s+|\s*\(\s*(?:19|20)\d{2}\s*\)',name,maxsplit=1)[0].strip()
+        if base:
+            alternatives.append(base)
+    return tuple(dict.fromkeys(alternatives))
+
+
+def _nominate_named_album_releases(album_name, album_artist, audits):
+    """Bounded artist + exact-title discovery; a search hit is NEVER proof.
+
+    Require genuine assessment records before online fallback. Legacy/prepared
+    testing results without the full audit are not independently sufficient.
+    Fail visibly on unexpected test network access; ordinary provider failure
+    does not pretend that an album does not exist.
+    """
+    names = _album_discovery_names(album_name)
+    if (not names or not isinstance(album_artist, str) or not album_artist.strip()
+            or not audits or not all(isinstance(row.get("assessment"), dict) for row in audits)):
+        return []
+    existing = (audits[0].get('existing') or {}) if len(audits) == 1 else {}
+    song = (existing.get('title') or ('',))[0]
+    source_album = (existing.get('album') or ('',))[0]
+    query_single = (recording_tags.unspecified_parent(song, source_album)
+                    and lookup.edition_name(album_name) == lookup.edition_name(recording_tags._base_title(song)))
+    found = []
+    for name in names[:2]:
+        try:
+            discovered = (lookup.find_exact_album_releases(album_artist, name, official_single=True)
+                          if query_single else lookup.find_exact_album_releases(album_artist, name))
+        except AssertionError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, lookup.musicbrainzngs.MusicBrainzError):
+            continue
+        for candidate in discovered:
+            if isinstance(candidate, str) and candidate and candidate not in found:
+                found.append(candidate)
+    return found[:10]
+
+
+def _independent_named_single_partial(album, audits, report, source_manifest):
+    """A one-file partial parent release, with BOTH independent audio and catalog proof.
+
+    Source tags cannot identify a recording. The verified acoustic ID must map
+    uniquely to one position in the exact named public release, whose lead
+    credit and song title also agree. An explicit Single label must identify a
+    real Single release. Competing mapped positions are vetted later.
+    """
+    if (len(audits) != 1 or len(album.get('tracks') or ()) != 1
+            or not isinstance(source_manifest, dict) or not source_manifest.get('provenance')
+            or report.get('errors') or len(report.get('matched') or {}) != 1):
+        return False
+    audit = audits[0]
+    accepted = lookup._accepted_recording(audit, independent=True)
+    assessment = audit.get('assessment') or {}
+    if (accepted is None or assessment.get('errors') or assessment.get('complete') is not True):
+        return False
+    title = (album.get('tracks') or [{}])[0].get('title') or ()
+    title = title[0] if isinstance(title, (tuple, list)) and len(title) == 1 else None
+    source_artist = _suggest_album_artist(album['tracks'])
+    if not source_artist or not isinstance(title, str) or not title.strip():
+        return False
+    remote = { (int(row['disc']), int(row['number'])):row
+               for row in report.get('tracklist') or [] if isinstance(row, dict)
+               and str(row.get('disc','')).isdigit() and str(row.get('number','')).isdigit() }
+    position = next(iter(report['matched']))
+    item = remote.get(position)
+    if (not item or item.get('recording_id') != accepted['id']
+            or lookup.normalize_title(item.get('title') or '') != lookup.normalize_title(title)):
+        return False
+    # This extra catalog request only filters audio-mapped candidates; it does
+    # not select an album by text or suppress a conflicting audio version.
+    metadata = lookup.get_release_metadata(report['release_id'])
+    target_names = _album_discovery_names(album.get('album'))
+    if (not target_names or not isinstance(metadata, dict)
+            or not isinstance(metadata.get('album'), str)
+            or not any(lookup.normalize_title(value) == lookup.normalize_title(metadata['album'])
+                       for value in target_names)
+            or tag._normalize_label(metadata.get('album_artist') or '') != tag._normalize_label(source_artist)):
+        return False
+    source_label = album.get('album') or ''
+    if (re.search(r'(?:\(single\)|[-–—]\s*single)\s*$', source_label, flags=re.I)
+            and str(metadata.get('release_type') or '').casefold() != 'single'):
+        return False
+    # Avoid promoting a catalog edition when independent audio has a viable
+    # different live/remix/re-recorded identity, despite this partial match.
+    candidates = assessment.get('candidates') or ()
+    if lookup.unresolved_recording_version(accepted, candidates):
+        return False
+    return True
+
+
 @lookup.musicbrainz_album()
 def preview_album(
     album, api_key, reviewed_decision=None, artwork_decision=None,
     manual_fields=None, interpretation=None, tag_edits=None, *, auto_mode=False
 ):
+    if auto_mode and album.get("source_extra"):
+        raise ValueError("The complete parent sequence is separate. Assign these extra songs to their release: "
+                         + ", ".join(str((r.get("title") or [Path(r["path"]).name])[0]) for r in album["tracks"]))
+    if any(row.get("unreadable") for row in album["tracks"]):
+        raise ValueError("Unreadable audio or tags; original delivery retained for inspection.")
     paths = sorted(Path(track["path"]).resolve() for track in album["tracks"])
     source_issue = _album_issue(album)
     source_manifest = completion_source_manifest(source_issue)
@@ -1153,11 +1306,20 @@ def preview_album(
     standard_album_preference = auto_mode and not _source_names_explicit_edition(
         album.get("album"))
     fingerprint = completion_fingerprint(source_issue["import_name"], _source_rows(source_issue, source_manifest), source_manifest)
+    import mixie_review_questions as questions
+    saved_cover = None
+    if auto_mode and not interpretation and source_manifest.get('provenance'):
+        held = questions.held_track(fingerprint)
+        if held:
+            raise ValueError(f"Listening review: {held['file']} contains {held['heard']}. Replace that file or choose a reviewed interpretation.")
+        if choice := questions.selected_cover(fingerprint):
+            saved_cover = _review_artwork_snapshot(choice)
     edits = _validated_tag_edits(tag_edits, paths)
     decisions = _decision_list(reviewed_decision)
     numbering = [item for item in decisions if item.get("field") in tag._NUMBERING_FIELDS]
     text = [item for item in decisions if item.get("field") not in tag._NUMBERING_FIELDS]
     common_decisions = [item for item in text if item.get("field") not in ("artist", "title")]
+    terminal.publish_album_snapshot(album)
     terminal.header(f"Scanning: {album['album']}", f"{len(paths)} tracks")
     terminal.pass_status(1, "Audio fingerprint identification")
     evaluations, audits, prepared = [], [], {}
@@ -1187,9 +1349,10 @@ def preview_album(
                      if interpretation.get("release_id") else _reviewed_numbering(matched, prepared["numbering_totals"]))
         overrides = dict(common)
     else:
+        inspection_cache = album.pop('_fingerprint_cache', {})
         verbose = os.environ.get("MIXIE_VERBOSE", "0") == "1"
-        if verbose:
-            audits = audio.audit_tracks(paths, api_key, cache={})
+        if verbose and not terminal.mixie_events.enabled():
+            audits = audio.audit_tracks(paths, api_key, cache=inspection_cache)
         else:
             # Genuine per-track status without modifying the scanner's API.
             output = sys.stdout
@@ -1199,9 +1362,9 @@ def preview_album(
                 if phase == "complete":
                     observed[0] += 1
                 terminal.scan_event(phase, index, total, path, result,
-                                    metadata=by_path.get(Path(path).resolve()), stream=output)
-            with audio.audit_progress(progress), redirect_stdout(StringIO()):
-                audits = audio.audit_tracks(paths, api_key, cache={})
+                                    metadata=by_path.get(Path(path).resolve()), stream=output, events_only=verbose)
+            with audio.audit_progress(progress), (nullcontext() if verbose else redirect_stdout(StringIO())):
+                audits = audio.audit_tracks(paths, api_key, cache=inspection_cache)
             if observed[0] == 0:
                 terminal.track_summary(audits, album["tracks"], tag_service=tag)
         existing = {Path(track["path"]).resolve(): track for track in album["tracks"]}
@@ -1209,6 +1372,103 @@ def preview_album(
             audit["existing"] = existing.get(Path(audit["path"]).resolve())
         if len(audits) != len(paths) or {Path(row["path"]).resolve() for row in audits} != set(paths):
             raise ValueError("Audio audit did not account for the full album inventory.")
+        # A fully catalog-supported album must keep its original, independently
+        # verified import/receipt path. For zero-match files, source organization
+        # remains an early path. For albums with fingerprint matches, only try
+        # source consistency *after* the catalog route has failed cleanly.
+        source_reasons = []
+        source_root_cache = []
+        def local_asset_root():
+            if not source_root_cache:
+                source_root_cache.append(album_asset_root(album))
+            return source_root_cache[0]
+        reported_held_labels = False
+        def source_first_plan(*, after_catalog=False, single_only=False, edition_only=False):
+            nonlocal reported_held_labels
+            if (not auto_mode or reviewed_decision is not None or artwork_decision is not None
+                    or manual_fields or tag_edits):
+                return None
+            if not after_catalog and any(lookup._accepted_recording(row, independent=True) is not None
+                                         for row in audits):
+                return None
+            import mixie_source_librarian
+            source_plan = mixie_source_librarian.propose_source_album(
+                album, audits, source_manifest, fingerprint, local_asset_root(),
+                allow_preliminary=after_catalog, reasons=source_reasons,
+                **({'selected_cover':saved_cover} if saved_cover else {}),
+                edition_ids=[e['release_id'] for e in evaluations if e.get('release_id') and getattr(e.get('tracklist'), 'complete', True)
+                             and (len(paths) == 1 or len(e.get('tracklist') or ()) == len(paths))] if after_catalog else None,
+                search_singles=lambda artist, title: _nominate_named_album_releases(title, artist, audits))
+            if edition_only and not (source_plan or {}).get('_label_edition_ids'):
+                return None
+            if single_only and not ((source_plan or {}).get('source_confidence') or {}).get('single_release_id'):
+                return None
+            if source_plan is None and after_catalog and not reported_held_labels:
+                proposed = []
+                for audit in audits:
+                    proposed.extend(recording_tags.track_corrections(audit['existing'], audit))
+                if proposed:
+                    terminal.album_stage('Supported track tag changes await album verification')
+                    terminal.show_proposed_changes(album['tracks'], {}, proposed, {'album': {}, 'tracks': {}},
+                                                   tag_service=tag, artist=_suggest_album_artist(album['tracks']), album=album['album'])
+                    reported_held_labels = True
+            if source_plan is not None:
+                terminal.pass_status(2, 'Source album consistency and artwork')
+                if any(change.get('source') == recording_tags.SOURCE for change in source_plan['proposals']):
+                    terminal.album_stage('Applying fingerprint-supported track labels to the supplied album')
+                else:
+                    terminal.album_stage('Organizing supplied album tags and cover')
+                confidence = source_plan['source_confidence']
+                if confidence.get('tag_tracklist'):
+                    terminal.album_stage('Matched the supplied titles and artists one-to-one to a complete release tracklist.')
+                elif confidence.get('whole_delivery_timing'):
+                    terminal.album_stage(f"Matched all {len(paths)} supplied tracks to distinct positions on the named edition using timing and album context.")
+                elif confidence.get('printed_title_editions'):
+                    terminal.album_stage('Verified the printed track titles and recording IDs against the complete named edition.')
+                for entry in confidence.get('listening_confirmations', ()):
+                    terminal.album_stage(f"Listening confirmation: {entry['heard']} at disc {entry['disc']}, track {entry['position']}.")
+                total = source_plan['release_totals']['album_total']
+                terminal.album_stage(f"Source-organized: {confidence['edition']}, {len(paths)} supplied, "
+                                     f"total {total or 'unknown'}, {confidence['independent_anchors']} recording anchors"
+                                     + ("; catalog evidence incomplete" if confidence['provider_incomplete'] else ""))
+                terminal.pass_status(3, 'Metadata corrections proposed (not written)')
+                terminal.show_proposed_changes(album['tracks'], {}, source_plan['proposals'],
+                                               {'album': {}, 'tracks': {}}, tag_service=tag,
+                                               album=album['album'],
+                                               artist=source_plan['_batch_common']['album_artist'])
+                terminal.final_status(len(source_plan['matched']))
+            return source_plan
+
+        if (auto_mode and source_manifest.get('provenance') and reviewed_decision is None and not manual_fields
+                and not tag_edits and artwork_decision is None
+                and (Path(tag.script_folder) / '.mixie_state' / 'cue-confirmations').is_dir()
+                and any(key.casefold().endswith('.cue') for key in source_manifest.get('payload_hashes', {}))):
+            import mixie_source_librarian
+            cues = mixie_cue.album_tracks(album, source_manifest, local_asset_root())
+            cue_audits = {Path(audit['path']).resolve(): audit for audit in audits}
+            if mixie_source_librarian.confirmed_cue_tracks(cues, cue_audits, source_manifest):
+                confirmed_plan = source_first_plan(after_catalog=True)
+                if confirmed_plan:
+                    return confirmed_plan
+                # The other tracks may need the printed release lengths to distinguish candidates.
+
+        early_source = source_first_plan()
+        if early_source is not None:
+            # A locally coherent album can still benefit from a named tracklist.
+            # Query only for a completed no-hit lookup; provider outages keep the offline route.
+            if (len(paths) > 1 and not early_source['partial'] and
+                    all((r.get('evidence') or {}).get('matches') == [] and
+                        (r.get('evidence') or {}).get('lookup_state') == 'complete' for r in audits)):
+                import mixie_source_librarian
+                lead = album_defaults.album_artist(album['tracks'])
+                ids = _nominate_named_album_releases(album['album'], lead, audits)
+                if ids:
+                    described = mixie_source_librarian.propose_source_album(
+                        album, audits, source_manifest, fingerprint, local_asset_root(), allow_preliminary=True,
+                        edition_ids=ids, **({'selected_cover':saved_cover} if saved_cover else {}))
+                    if described and described['source_confidence'].get('tag_tracklist'):
+                        return described
+            return early_source
         compatible = []
         number_reasons = {f"{prefix}{field}{suffix}" for prefix in ("local_", "invalid_local_")
                           for field in tag._NUMBERING_FIELDS for suffix in (("_conflict",) if prefix == "local_" else ("",))}
@@ -1217,6 +1477,54 @@ def preview_album(
         candidate_ids = lookup.discover_release_candidates(
             audits, local_album=album["album"],
             local_artist=_suggest_album_artist(album["tracks"]))
+        # If a real audit provides no likely album (or all candidate memberships
+        # are irrelevant), look up the user's NAMED album before exhaustive
+        # per-recording retail editions. A text search only adds candidates:
+        # evaluate_release_candidate still requires an audio-to-tracklist map.
+        album_artist_hint = _suggest_album_artist(album['tracks']) or album_defaults.album_artist(album['tracks'])
+        if not album_artist_hint and len(album['tracks']) >= 3:
+            # Consistent explicit album-artist tags still make a discovery
+            # query possible when individual artist labels are missing.
+            supplied = [v.strip() for row in album['tracks'] for v in row.get('album_artist') or ()
+                        if isinstance(v, str) and v.strip()]
+            with_artist = sum(any(isinstance(v, str) and v.strip() for v in row.get('album_artist') or ())
+                              for row in album['tracks'])
+            if (with_artist * 2 > len(album['tracks'])
+                    and len({tag._normalize_label(v) for v in supplied}) == 1):
+                album_artist_hint = supplied[0]
+        named_candidates = []
+        if (auto_mode and len(candidate_ids) <= 24 and album_artist_hint
+                and (any(lookup._accepted_recording(row, independent=True) is not None for row in audits)
+                     or source_manifest.get('provenance') and len(paths) >= 3 and all((r.get('evidence') or {}).get('matches') == []
+                           and (r.get('evidence') or {}).get('lookup_state') == 'complete' for r in audits))
+                and all(isinstance(row.get("assessment"), dict) for row in audits)):
+            names = {lookup._discovery_album_key(value)
+                     for value in _album_discovery_names(album.get("album"))}
+            named_membership = False
+            for audit in audits:
+                details = ([audit.get("details")] + [row.get("details") for row in
+                           (audit.get("assessment") or {}).get("candidates") or ()
+                           if isinstance(row, dict)])
+                for detail in details:
+                    if not isinstance(detail, dict):
+                        continue
+                    for release in detail.get("release-list") or ():
+                        if (isinstance(release, dict) and release.get("id") in candidate_ids
+                                and lookup._discovery_album_key(release.get("title")) in names):
+                            named_membership = True
+                            break
+                    if named_membership:
+                        break
+                if named_membership:
+                    break
+            if not named_membership:
+                named_candidates = _nominate_named_album_releases(
+                    album.get("album"), album_artist_hint, audits)
+                if named_candidates:
+                    candidate_ids = list(dict.fromkeys(named_candidates + candidate_ids))
+                    terminal.album_stage(f"Exact named-album discovery nominated {len(named_candidates)} edition(s) for audio testing")
+                elif not candidate_ids:
+                    terminal.album_stage("No catalog release found by exact album/artist search; retaining review evidence")
         # A catalog-number suffix is a filename/edition hint, not a distinct
         # musical album. Search the exact core title early, but never let this
         # text-only discovery authorize a recording without audio evaluation.
@@ -1251,23 +1559,93 @@ def preview_album(
                 if prioritized:
                     candidate_ids = list(dict.fromkeys(prioritized + candidate_ids))
                     terminal.album_stage(f"Catalog search nominated {len(prioritized)} edition(s) for audio verification")
-        # Only a confirmed complete single-disc delivery may reject a retail
-        # edition with independently indexed, incompatible audio-track count.
-        # The fingerprint/recording gates stay mandatory after count screening.
-        if (auto_mode and len(candidate_ids) > lookup.MAX_RELEASE_EVALUATIONS
-                and _confirmed_complete_single_disc(album["tracks"], len(paths))):
-            candidate_ids, excluded_counts = lookup.filter_release_ids_by_audio_track_count(
-                candidate_ids, len(paths))
-            if excluded_counts:
+        # Prioritize candidate evaluations using only already retrieved
+        # recording-membership summaries. No source tag, fuzzy count, duration,
+        # release status or media format is proof that a recording belongs here.
+        # Soft count ranking replaces the old exact-count rejection: partial
+        # albums and alternate editions must remain eligible for audio tests.
+        if auto_mode:
+            prior = list(candidate_ids)
+            candidate_ids = lookup.prioritize_release_candidates(
+                audits, candidate_ids, local_album=album.get("album"),
+                local_artist=_suggest_album_artist(album["tracks"]),
+                delivered_count=len(paths))
+            if candidate_ids != prior:
                 terminal.album_stage(
-                    f"Audio-track count excluded {len(excluded_counts)} incompatible edition(s); "
-                    f"{len(candidate_ids)} candidate(s) retained")
+                    f"Audio-first release shortlist reordered {len(candidate_ids)} candidates "
+                    "(matched songs, album name, official status, approximate count/duration, digital edition)")
+        parent_key = lookup.edition_name(album.get('album'))
+        named_purchase = (len(paths) == 1 and bool(parent_key)
+                          and parent_key != lookup.edition_name((album['tracks'][0].get('title') or ('',))[0])
+                          and lookup._accepted_recording(audits[0], independent=True) is not None)
+        owned_disc = {}
+        if auto_mode and named_purchase and album_artist_hint and source_manifest.get('provenance'):
+            import mixie_album_purchase
+            owned_disc = mixie_album_purchase.owned_single_disc(album['tracks'][0])
+            if owned_disc:
+                members = (lookup._accepted_recording(audits[0], independent=True) or {}).get('release-list') or ()
+                if not any(isinstance(r,dict) and r.get('id') in candidate_ids
+                           and lookup.edition_name(r.get('title')) == parent_key
+                           and lookup._positive_integer(r.get('track-count')) == len(owned_disc) for r in members):
+                    try:
+                        counted = lookup.find_exact_album_releases(album_artist_hint, album['album'], track_count=len(owned_disc))
+                    except (ValueError, OSError, lookup.musicbrainzngs.MusicBrainzError):
+                        counted = []
+                    candidate_ids = list(dict.fromkeys(list(counted)[:5]+candidate_ids))
+        scoped_candidates = (auto_mode and standard_album_preference and (len(paths) >= 3 or named_purchase)
+                             and len(candidate_ids) > 24 and bool(_album_discovery_names(album.get('album')))
+                             and bool(source_manifest.get('provenance')) and all(
+                                 (row.get('album') and len(row['album']) == 1 and
+                                  lookup.edition_name(row['album'][0]) == lookup.edition_name(album['album']))
+                                 for row in album['tracks']))
+        cue_sequence = {}
+        if scoped_candidates and len(paths) > 1 and any(
+                name.casefold().endswith('.cue') for name in source_manifest.get('payload_hashes', {})):
+            cue_sequence = mixie_cue.album_tracks(album, source_manifest, local_asset_root())
+        removed = set()
+        choice_summary = {}
+        if auto_mode and (len(paths) > 1 or scoped_candidates):
+            discovered = len(candidate_ids)
+            if scoped_candidates:
+                # Exact name discovery runs before individual edition downloads.
+                named_candidates = _nominate_named_album_releases(album.get('album'), album_artist_hint, audits)
+                candidate_ids = list(dict.fromkeys(candidate_ids + named_candidates))
+            candidate_ids, too_small, other_albums = lookup.delivery_candidates(
+                audits, candidate_ids, album.get('album'), named_ids=named_candidates, scoped=scoped_candidates)
+            if scoped_candidates and len(paths) > 1 and len(candidate_ids) > 8:
+                layout_hint = {}
+                if cue_sequence:
+                    counts = {}
+                    for cue in cue_sequence.values():
+                        counts[cue['disc']] = cue['total']
+                    layout_hint['disc_counts'] = tuple(counts[d] for d in sorted(counts))
+                candidate_ids, indexed_short = lookup.filter_release_ids_by_audio_track_count(
+                    candidate_ids, len(paths), minimum_only=True, **layout_hint)
+                too_small.update(indexed_short)
+            removed = too_small | other_albums
+            if removed:
+                choice_summary = {'discovered': discovered + len(set(named_candidates) - set(prior)), 'shortlisted': len(candidate_ids),
+                                  'too_short': len(too_small), 'other_albums': len(other_albums)}
+                terminal.album_stage(f"Whole delivery: {len(paths)} tracks, {len(candidate_ids)} candidate editions; "
+                                     f"{len(too_small)} too short, {len(other_albums)} other-album appearances")
+        from mixie_release_ownership import tagged_edition
+        supplied_edition = tagged_edition(album) if auto_mode and len(paths)>1 else None
+        if supplied_edition and supplied_edition not in removed:
+            candidate_ids = [supplied_edition, *(rid for rid in candidate_ids if rid!=supplied_edition)]
+        consensus_rules = {'standard_album_preference': standard_album_preference}
+        if removed:
+            consensus_rules['excluded_release_ids'] = removed
+        from mixie_versions import paired_tracks, same_master_slot
+        master_pairs = paired_tracks(album['tracks'])
         checked_ids = candidate_ids[:lookup.MAX_RELEASE_EVALUATIONS]
         # After a bounded first pass, search the *named album* itself rather
         # than checking an endless parade of compilation/retail releases.
         # This is discovery only; every returned release must still pass the
         # exact audio-to-tracklist evaluator and the normal import gates.
-        targeted_done = False
+        targeted_done = bool(scoped_candidates)
+        broad_album = scoped_candidates and len(paths) > 1 and len(checked_ids) > 3
+        if broad_album:
+            terminal.album_stage(f"Checking the first 3 editions against all {len(paths)} delivered tracks.")
         for release_index, release_id in enumerate(checked_ids, 1):
             if (auto_mode and not targeted_done and not compatible
                     and len(candidate_ids) > 24 and release_index == min(8, len(checked_ids))):
@@ -1287,7 +1665,7 @@ def preview_album(
                     if targeted:
                         consumed = set(checked_ids[:release_index])
                         front = [identifier for identifier in targeted
-                                 if identifier not in consumed and isinstance(identifier, str)]
+                                 if identifier not in consumed and identifier not in removed and isinstance(identifier, str)]
                         # Include newly discovered IDs in the retained audit set.
                         for identifier in front:
                             if identifier not in candidate_ids:
@@ -1295,19 +1673,67 @@ def preview_album(
                         unique = list(dict.fromkeys(checked_ids[:release_index] + front + candidate_ids))
                         checked_ids[:] = unique[:lookup.MAX_RELEASE_EVALUATIONS]
                         terminal.album_stage(f"Exact album search prioritized {len(front)} release candidate(s)")
+            if broad_album and release_index == 4:
+                import mixie_source_librarian
+                if cue_sequence:
+                    by_cue_path = {Path(row['path']).resolve():row for row in audits}
+                    listened = mixie_source_librarian.confirmed_cue_tracks(cue_sequence, by_cue_path, source_manifest)
+                    problem = mixie_source_librarian._bound_cue_conflict(
+                        cue_sequence, by_cue_path, album.get('album') or '', confirmed=listened)
+                else:
+                    problem = mixie_source_librarian.named_sequence_conflict(album, audits, evaluations)
+                if problem:
+                    raise review.AlbumReviewRequired(review.issue_details(audits, evaluations, problem))
+                if not compatible:
+                    fallback = source_first_plan(after_catalog=True, edition_only=not bool(cue_sequence))
+                    if fallback is not None:
+                        fallback['catalog_search'] = {**choice_summary, 'evaluated':len(evaluations), 'exhaustive':False}
+                        terminal.album_stage(f"Used the supplied sequence after {len(evaluations)} detailed edition checks.")
+                        return fallback
+                terminal.album_stage('First three editions did not settle the whole delivery. Checking further candidates.')
+            if auto_mode and not compatible and len(candidate_ids) > 24 and release_index == 13:
+                fallback = source_first_plan(after_catalog=True)
+                if fallback is not None:
+                    fallback['catalog_search'] = {'discovered': len(candidate_ids),
+                                                  'evaluated': len(evaluations), 'exhaustive': False}
+                    terminal.album_stage(f"Retained source sequence after {len(evaluations)} of "
+                                         f"{len(candidate_ids)} candidate editions; edition unresolved")
+                    return fallback
             terminal.album_stage("Checking editions", release_index, len(checked_ids))
             evaluation = lookup.evaluate_release_candidate(audits, release_id, local_tracks=album["tracks"])
             evaluations.append(evaluation)
             mapping = evaluation["matched"]
+            if auto_mode and master_pairs and mapping:
+                slots = {(str(t.get('disc')),str(t.get('number'))):t for t in evaluation.get('tracklist') or ()}
+                if any(path in master_pairs and not same_master_slot(master_pairs[path],
+                        ' & '.join(existing[path].get('artist') or ()),slots.get(tuple(map(str,pos)),{}))
+                        for pos,source in mapping.items() for path in (Path(source).resolve(),)):
+                    continue
             fully_accounted = (bool(mapping) and len(mapping) == len(paths)
                                and {Path(path).resolve() for path in mapping.values()} == set(paths)
                                and not evaluation.get("errors")
                                and getattr(evaluation["tracklist"], "complete", True))
+            if (auto_mode and fully_accounted and len(paths) == len(evaluation['tracklist']) == 1
+                    and source_manifest.get('provenance')):
+                row = album['tracks'][0]
+                parent = lookup.edition_name(album.get('album'))
+                song = lookup.edition_name((row.get('title') or ('',))[0])
+                if (parent and parent not in (('unknown','album'),('unknown',),('untitled',))
+                        and parent != song and row.get('album') and lookup.edition_name(row['album'][0]) == parent
+                        and len(_album_discovery_names(album.get('album'))) == 1):
+                    release_parent = _online_album_call(lookup.get_release_metadata, audits, evaluations, release_id)
+                    if lookup.edition_name(release_parent.get('album')) != parent:
+                        continue
             is_partial_album = len(mapping) < len(evaluation["tracklist"])
             only_numbering = set(evaluation["reasons"]) <= number_reasons | {
                 "resolved_by_independent_anchors", "resolved_by_whole_album_fingerprints",
                 "resolved_by_audio_verified_title", "resolved_by_album_context", "missing_release_tracks"}
             if not fully_accounted or not (evaluation["status"] == "complete" or only_numbering):
+                continue
+            # Never authorize an explicitly nonofficial catalog entry as the
+            # automatic baseline. Retain its evaluated evidence for review;
+            # missing/contradictory status is *unknown*, not proof of Official.
+            if auto_mode and lookup.release_is_known_unofficial(audits, release_id):
                 continue
             # In automatic mode, a release can account for EVERY supplied audio
             # file without claiming that the user owns all of its tracks.
@@ -1315,10 +1741,20 @@ def preview_album(
             # album-identity policy below.
             if is_partial_album:
                 independent_count = sum(lookup._accepted_recording(row, independent=True) is not None for row in audits)
-                if (not auto_mode or independent_count < 3
-                        or source_manifest.get("provenance") is None):
-                    # Without several independent fingerprints and managed
-                    # source provenance, keep the existing human approval path.
+                single_partial = False
+                if auto_mode and len(paths) == 1 and independent_count == 1:
+                    try:
+                        single_partial = _independent_named_single_partial(
+                            album, audits, evaluation, source_manifest)
+                    except AssertionError:
+                        raise
+                    except (OSError, ValueError, TypeError, KeyError, lookup.musicbrainzngs.MusicBrainzError):
+                        single_partial = False  # provider missing = no approval
+                if (not auto_mode or source_manifest.get("provenance") is None
+                        or (independent_count < 3 and not single_partial)):
+                    # Unnamed/ambiguous single-file partials still need review.
+                    # Three independently accepted tracks keep the established
+                    # strongly anchored partial-release path.
                     continue
             remote = {(int(track["disc"]), int(track["number"])): track for track in evaluation["tracklist"]}
             signature = tuple(sorted((str(Path(path).resolve()), int(disc), int(number),
@@ -1333,9 +1769,31 @@ def preview_album(
                              if identifier not in {row['release_id'] for row in evaluations}]
                 consensus = lookup.compare_release_candidate_reports(
                     audits, evaluations, unexamined_release_ids=remaining,
-                    standard_album_preference=standard_album_preference)
+                    **consensus_rules)
                 if consensus['status'] == 'complete':
                     break
+        if auto_mode and len(paths) == 1 and source_manifest.get('provenance'):
+            anchor = lookup._accepted_recording(audits[0], independent=True) or {}
+            source_title = (album['tracks'][0].get('title') or ('',))[0]
+            if anchor and not recording_tags.same_song_label(source_title, anchor.get('title')):
+                parent_plan = source_first_plan(after_catalog=True, edition_only=True)
+                if (parent_plan or {}).get('source_confidence', {}).get('parent_release_id'):
+                    return parent_plan
+        if (auto_mode and len(paths) >= 3 and re.search(r'\b(?:edit|mix|version|edition|remaster(?:ed)?)\b',
+                                                        album.get('album') or '', re.I)):
+            edition_plan = source_first_plan(after_catalog=True, edition_only=True)
+            if edition_plan:
+                return edition_plan
+        if (auto_mode and len(paths) == 1 and len(compatible) > 1 and source_manifest.get('provenance')
+                and recording_tags.unspecified_parent((album['tracks'][0].get('title') or ('',))[0], album.get('album'))):
+            # Both official albums and singles can contain exactly the same recording.
+            # A lone file without a stronger parent can choose the official single.
+            types = {_online_album_call(lookup.get_release_metadata, audits, evaluations, rid).get('release_type')
+                     for rid, _, _ in compatible}
+            if 'Single' in types and types != {'Single'}:
+                single_plan = source_first_plan(after_catalog=True, single_only=True)
+                if single_plan is not None:
+                    return single_plan
         scanned_ids = {row.get("release_id") for row in evaluations}
         unexamined_ids = [identifier for identifier in candidate_ids if identifier not in scanned_ids]
         if unexamined_ids:
@@ -1345,6 +1803,9 @@ def preview_album(
                 "unexamined_release_ids": unexamined_ids,
             })
             if not auto_mode or not compatible:
+                fallback = source_first_plan(after_catalog=True)
+                if fallback is not None:
+                    return fallback
                 raise _identity_review_error(
                     audits, evaluations, "Release evaluation budget exhausted; unexamined candidates require review.")
             # Full albums must pass the cross-release consensus gate below.
@@ -1367,18 +1828,32 @@ def preview_album(
                 terminal.album_stage(
                     f"Using audio-supported partial album; {len(unexamined_ids)} retail candidate(s) retained as unknown")
         if not compatible:
+            fallback = source_first_plan(after_catalog=True)
+            if fallback is not None:
+                return fallback
             raise _identity_review_error(
-                audits, evaluations, "No complete, independently supported release mapping; review identity/release evidence.")
+                audits, evaluations, source_reasons[-1] if source_reasons else
+                "No complete, independently supported release mapping; review identity/release evidence.")
         if auto_mode:
             if any(len(item[1]['tracklist']) == len(paths) for item in compatible):
                 consensus = lookup.compare_release_candidate_reports(
                     audits, evaluations, unexamined_release_ids=unexamined_ids,
-                    standard_album_preference=standard_album_preference)
+                    **consensus_rules)
                 if consensus['status'] != 'complete':
-                    raise _identity_review_error(
-                        audits, evaluations,
-                        'Album recording/version evidence remains unresolved: '
-                        + ', '.join(consensus['reasons']))
+                    fallback = source_first_plan(after_catalog=True)
+                    if fallback is not None:
+                        return fallback
+                    from mixie_source_librarian import named_sequence_conflict
+                    conflict = named_sequence_conflict(album, audits, evaluations)
+                    if not conflict and source_reasons and isinstance(source_reasons[-1], review.TrackReviewProblems):
+                        conflict = source_reasons[-1]
+                    reason = ', '.join(consensus['reasons'])
+                    if isinstance(conflict, review.TrackReviewProblems):
+                        by_path = [(p, f'{message} ({reason})') for p, message in conflict.by_path.items()]
+                        conflict = review.TrackReviewProblems(by_path)
+                    else:
+                        conflict = f'{conflict or "Choose a release to compare track order and versions."} ({reason})'
+                    raise _identity_review_error(audits, evaluations, conflict)
             anchors = sum(lookup._accepted_recording(row, independent=True) is not None for row in audits)
             cohort_supported = any(("resolved_by_whole_album_fingerprints" in
                                     item[1].get("reasons", ()) or
@@ -1391,6 +1866,35 @@ def preview_album(
                     "Album context lacks independent fingerprint anchors.")
             complete = [item for item in compatible if len(item[1]["tracklist"]) == len(paths)]
             pool = complete or compatible
+            if owned_disc and not complete:
+                same_disc = [item for item in pool if mixie_album_purchase.matches_owned_disc(item[1],owned_disc)
+                             and _online_album_call(lookup.get_release_metadata, audits, evaluations, item[0]).get('status') == 'Official']
+                if same_disc:
+                    pool = same_disc
+                    terminal.album_stage(f"The purchase and the complete {len(owned_disc)}-track library sequence agree with an official edition.")
+                else:
+                    terminal.album_stage(f"Purchase and library indicate {len(owned_disc)} tracks. The catalog candidate verifies this song and slot; the existing library copy keeps its own numbering.")
+            if len(paths) == 1 and not complete and len(pool) > 1:
+                stated = tag.get_track_totals(album['tracks'][0])
+                if len(stated) == 1 and len({item[2] for item in pool}) > 1:
+                    standard = [item for item in pool if len(item[1]['tracklist']) in stated
+                                and all(str(t.get('disc')) == '1' for t in item[1]['tracklist'])
+                                and _online_album_call(lookup.get_release_metadata, audits, evaluations, item[0]).get('status') == 'Official']
+                    if len(standard) >= 2 and len({item[2] for item in standard}) == 1:
+                        pool = standard
+                        terminal.album_stage('Official editions matching the supplied disc total agree on the purchased track position.')
+            if len(paths) == 1 and not complete:
+                # Two compatible parent editions with different album positions
+                # are not equivalent numbering evidence for a lone file.
+                # Never select the shortest retail album as a guess.
+                mapped_positions = {
+                    (next(iter(item[1]["matched"])),
+                     next(row.get("recording_id") for row in item[1]["tracklist"]
+                          if (int(row["disc"]), int(row["number"])) == next(iter(item[1]["matched"]))))
+                    for item in pool}
+                if len(mapped_positions) != 1:
+                    raise _identity_review_error(audits, evaluations,
+                        "Named partial release editions disagree on recording position; review required.")
             # Source-number agreement is NOT release evidence. Distinct full
             # musical orders/IDs require a real comparison, not guessing the
             # standard release by whichever edition preserves bad source tags.
@@ -1418,7 +1922,7 @@ def preview_album(
             selected_signature = lookup._musical_song_signature(representative[1])
             compatible = [row for row in pool if lookup._musical_song_signature(row[1]) == selected_signature]
             # When the source names no deliberate retail pressing or edition,
-            # choose the user's US standard digital representation among the
+            # choose the user's preferred regional representation among the
             # *already audio-verified and musically equivalent* releases.
             if standard_album_preference:
                 representative = _preferred_music_release(
@@ -1478,6 +1982,11 @@ def preview_album(
         # calls for several discs. Never erase genuine multi-disc structure.
         release_id, evaluation, _unused = (_preferred_music_release(compatible, album["tracks"])
                                               if not auto_mode else representative)
+        selected = next((item for item in compatible if item[0]==supplied_edition
+                         and len(item[1]['tracklist'])==len(paths)),None)
+        if selected:
+            release_id, evaluation, _unused = selected
+            compatible = [selected]
         compatible_ids = [item[0] for item in compatible]
         automatic_partial = auto_mode and len(evaluation["tracklist"]) > len(paths)
         tracklist = [{**track, "disc": str(int(track["disc"])), "number": str(int(track["number"]))}
@@ -1597,7 +2106,12 @@ def preview_album(
         proposals = tag.propose_release_numbering(matched, tracklist,
                          reviewed_decision=selected_numbering or None,
                          allow_partial=automatic_partial,
-                         independently_verified=bool(automatic_positions))
+                         independently_verified=bool(automatic_positions),
+                         # A fully accounted, independently identified parent
+                         # may repair a source total even when a *position*
+                         # replacement needs stronger independent anchors.
+                         independently_verified_totals=bool(auto_mode and not selected_numbering
+                             and len(matched) == len(paths) and compatible_ids))
         if auto_mode:
             corrected = sum(1 for item in proposals if item['field'] in ('track_number', 'disc_number')
                             and item.get('verified_release_position'))
@@ -1650,6 +2164,14 @@ def preview_album(
                     or item.get("reference_value") != identities[str(path)][field]):
                 raise ValueError("Source or reference identity text changed since review.")
             identities[str(path)].update({field: item["value"], "verified": False, "user_approved": True})
+    label_changes = []
+    if (auto_mode and interpretation is None and not reviewed_decision and not tag_edits
+            and source_manifest.get('provenance')):
+        audit_by_path = {Path(row['path']).resolve(): row for row in audits}
+        for track in album['tracks']:
+            path = Path(track['path']).resolve()
+            label_changes.extend(recording_tags.track_corrections(track, audit_by_path[path], identities[str(path)]))
+    supported_credits = {change['path'] for change in label_changes if change['field'] == 'artist'}
     if interpretation is None:
         for metadata in album["tracks"]:
             path = Path(metadata["path"]).resolve()
@@ -1659,7 +2181,7 @@ def preview_album(
                     and tuple(tag._normalize_label(value) for value in metadata["artist"])
                     != (tag._normalize_label(credit),)):
                 if not (auto_mode and len(metadata['artist']) == 1 and
-                        (tag.joint_credit_equivalent(metadata['artist'][0], credit) or
+                        (path in supported_credits or tag.joint_credit_equivalent(metadata['artist'][0], credit) or
                          (_primary_credit(metadata['artist'][0]) == tag._normalize_label(credit)
                           and re.search(r'\b(?:feat\.?|ft\.?|featuring)\b', identities[str(path)]['title'], re.I)) or
                          # A verified full musical release can correct a source
@@ -1701,24 +2223,39 @@ def preview_album(
                                 audits, evaluations,
                                 "Independent album positions verified; artist credit needs review.")
                     raise conflict
-    artist = common.get('album_artist') or _suggest_album_artist(album['tracks'])
-    genre_hint = None  # Uncertain genre stays unset; catalog guesses add no authority.
+    # Once recording-to-release identity is independently established, a local
+    # dominant lead artist or a genuine mixed-artist compilation supplies an
+    # album-artist fallback. These guesses never authenticate recording IDs.
+    artist = (common.get('album_artist') or _suggest_album_artist(album['tracks'])
+              or _suggest_compilation_album_artist(album['tracks']))
+    # A consistent genre from *other albums* by the same identified artist is
+    # descriptive metadata, not release-verification evidence. No online guess.
+    source_has_genre = any(not tag.is_uncertain_genre(value)
+                           for row in album['tracks'] for value in row.get('genre', ()))
+    genre_hint = (_catalog_genre_hint(album, artist)
+                  if auto_mode and artist and not source_has_genre
+                  and artist != 'Various Artists' else None)
     auto_album_fields = (_auto_album_metadata(album,common,evaluation,artist_hint=artist,genre_hint=genre_hint)
                          if auto_mode and interpretation is None else {})
     blocked=set(edits.get('album',()))|set(manual_fields or {})
     blocked.update(item.get('field') for item in common_decisions)
     for field in blocked:auto_album_fields.pop(field,None)
-    proposals += tag.propose_required_album_metadata(matched, common, manual_fields=manual_fields,
+    required_common = dict(common)
+    if auto_album_fields.get('date'):
+        if not required_common.get('date'):
+            required_common['date'] = auto_album_fields['date']
+    proposals += tag.propose_required_album_metadata(matched, required_common, manual_fields=manual_fields,
                                                       contextual_genre=genre_hint,
                                                       allow_unclassified=auto_mode,
                                                       canonical_genre=auto_album_fields.get('genre'))
 
+    proposals.extend(label_changes)
     terminal.pass_status(3, "Metadata corrections proposed (not written)")
     terminal.show_proposed_changes(album["tracks"], identities, proposals, edits,
                                    tag_service=tag, album=album['album'], artist=artist)
     # Select verified artwork for this album
     print("\nSelecting album artwork...")
-    artwork = select_album_art(
+    artwork = saved_cover or select_album_art(
         album, compatible_ids, artwork_decision=artwork_decision, matched=matched
     )
     if os.environ.get("MIXIE_VERBOSE", "0") == "1":
@@ -1732,6 +2269,8 @@ def preview_album(
 
     return {
         "proposals": proposals,
+        **({"catalog_search": {**choice_summary, "evaluated": sum(bool(e.get("release_id")) for e in evaluations)}}
+           if locals().get("choice_summary") else {}),
         "auto_album_fields": auto_album_fields,
         "artwork": artwork,
         "matched": matched,
@@ -1794,7 +2333,7 @@ def _receipt_protected_destinations(recent_receipts=()):
         for path, expected in receipt.items():
             if not isinstance(path, str) or not isinstance(expected, str):
                 raise ValueError("Invalid protected completion entry.")
-            result.setdefault(str(Path(path).absolute()), set()).add(expected)
+            result.setdefault(str(live_library_path(Path(path).absolute())), set()).add(expected)
     for identity, entry in load_completed_reviews().items():
         # Retained history records are immutable audit evidence, not active
         # completion authority. A file may legitimately have multiple historical
@@ -1834,7 +2373,7 @@ def _import_first_enabled():
     """
     path = _state_path('.mixie-import-first.json')
     if not path.exists():
-        return False
+        return sort.clean_album_layout()
     with path.open('r', encoding='utf-8') as stream:
         state = json.load(stream)
     if state != {'version': 1, 'mode': 'verified_library_first'}:
@@ -1915,6 +2454,9 @@ def _refresh_staged_import_receipts(albums):
             current = completion_source_manifest(issue)
             # Source ownership, all audio hashes, output hashes and asset hashes
             # must validate as a complete set, not just a common album name.
+            old_proof = entry['source_manifest'].get('provenance') or {}
+            if old_proof.get('kind') == 'organized_album' and old_proof != current.get('provenance'):
+                raise ValueError('The grouped album belongs to a different set of original deliveries.')
             trial = deepcopy(entry)
             trial['source_manifest'] = current
             _validate_library_only_entry(trial, issue, current)
@@ -1930,7 +2472,12 @@ def _refresh_staged_import_receipts(albums):
         return (0, 0)
     history_path = _state_path('.retired_import_receipts.json')
     history = {'version': 1, 'entries': _retired_import_receipts()}
+    from mixie_review_session import fresh
+    if fresh.get():
+        history['entries'] = {k:{'receipt':v['receipt']} for k,v in history['entries'].items()}
     for key, row in retired.items():
+        if fresh.get():
+            row={'receipt':row['receipt']}
         if key in history['entries'] and history['entries'][key] != row:
             raise RuntimeError('Historical receipt collision; refuse refresh.')
         history['entries'][key] = row
@@ -1965,7 +2512,11 @@ def _validate_library_only_entry(entry, issue, manifest):
     for destination, expected in receipt.items():
         if not isinstance(destination, str) or not isinstance(expected, str):
             raise RuntimeError('Invalid import-only file checksum.')
-        path = Path(destination)
+        from mixie_release_ownership import historical
+        logical = live_library_path(destination)
+        if not logical.is_relative_to(library) or '..' in logical.parts:
+            raise RuntimeError('Library receipt crosses its root.')
+        path = historical(logical)
         # Reject links at any destination component, even if a parent symlink
         # happens to resolve back inside the Music Library tree.
         current_parent = path.parent
@@ -1976,7 +2527,7 @@ def _validate_library_only_entry(entry, issue, manifest):
                 break
             current_parent = current_parent.parent
         if (unsafe_parent or path.is_symlink() or not path.is_file()
-                or not path.resolve().is_relative_to(library)
+                or path.resolve() != path
                 or sort.file_checksum(path).hex() != expected):
             raise RuntimeError(f'Verified library destination changed: {destination}')
     return True
@@ -2008,6 +2559,9 @@ def is_staged_album_already_imported(issue, entries=None):
         for entry in candidates:
             manifest = entry['source_manifest']
             try:
+                if ((manifest.get('provenance') or {}).get('kind') == 'organized_album'
+                        and completion_source_manifest(issue) != manifest):
+                    continue
                 source_rows = _source_rows(issue, manifest)
                 if set(entry.get('input_map') or {}) != set(tracks):
                     continue
@@ -2093,12 +2647,21 @@ def _mark_archive_pending(issue, reason='required album archives not yet verifie
                  reason='Library import verified; archive pending: ' + reason)
 
 
+def _verify_recording_tags(path, expected):
+    metadata = tag.read_track_metadata(path)
+    for field, value in expected.items():
+        if metadata is None or metadata[field] != (value,):
+            raise RuntimeError(f"Recording tag verification failed for {field} on {Path(path).name}.")
+
+
 def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipts=(),
                     preserve_staged_backup=True):
     from shutil import copy2
     from tempfile import TemporaryDirectory
     from mutagen import File
     from mutagen.mp3 import MP3
+    from mutagen.wave import WAVE
+    from mutagen.aiff import AIFF
     from mutagen.flac import FLAC
 
     if commit:
@@ -2130,7 +2693,7 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
     for decision in _decision_list(plan.get("reviewed_decision")):
         if decision.get("source_fingerprint", current_fingerprint) != current_fingerprint:
             raise ValueError("Saved metadata/numbering source approval changed.")
-    if plan.get("partial") and plan.get("provenance") != "independently_verified_partial" and not (
+    if plan.get("partial") and plan.get("provenance") not in ("independently_verified_partial", "source_consistent") and not (
             isinstance(plan.get("interpretation"), dict)
             and plan["interpretation"].get("status") == "pending_application"
             and plan["interpretation"].get("user_approved") is True):
@@ -2146,6 +2709,11 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
     for change in plan.get("proposals", ()):
         if not isinstance(change, dict) or change.get("verified_release_position") is not True:
             continue
+        # The official single uses a complete catalog tracklist. Its immutable
+        # source plan, including every proposed value, is rebuilt below.
+        if (plan.get('provenance') == 'source_consistent' and auto and source_manifest.get('provenance')
+                and any((plan.get('source_confidence') or {}).get(k) for k in ('single_release_id', 'parent_release_id'))):
+            continue
         if (not auto or plan.get("provenance") not in
                 ("independently_verified", "independently_verified_partial")
                 or interpretation is not None or not plan.get("compatible_ids")
@@ -2155,8 +2723,15 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
         owner = Path(change.get("path", "")).resolve()
         position = next((pos for pos, source in plan["matched"].items()
                          if Path(source).resolve() == owner), None)
-        expected = (str(position[0]) if change.get("field") == "disc_number" else
-                    str(position[1]) if change.get("field") == "track_number" else None) if position else None
+        field = change.get("field")
+        if position and field == "track_total":
+            expected = str(sum(int(row["disc"]) == int(position[0])
+                               for row in plan["release_tracks"]))
+        elif position and field == "disc_total":
+            expected = str(len({int(row["disc"]) for row in plan["release_tracks"]}))
+        else:
+            expected = (str(position[0]) if field == "disc_number" else
+                        str(position[1]) if field == "track_number" else None) if position else None
         if owner not in originals or not isinstance(identities.get(str(owner)), dict) or identities[str(owner)].get("verified") is not True:
             raise ValueError("Automatic numbering replacement has no verified recording identity.")
         if expected is not None and str(change.get("value")) != expected:
@@ -2166,15 +2741,73 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
                     "evaluations", "release_tracks", "compatible_ids"}
         if not required <= plan.keys() or plan["source_manifest"] != source_manifest:
             raise ValueError("Managed commits require the complete, snapshot-bound identification plan.")
-        if (set(identities) != {str(path) for path in originals}
+        if ((plan.get("provenance") != "source_consistent"
+             and set(identities) != {str(path) for path in originals})
                 or {Path(row["path"]).resolve() for row in plan["audits"]} != inventory
                 or not plan["release_tracks"]):
             raise ValueError("Managed commit identity evidence is incomplete.")
-        if interpretation is None and (not plan["evaluations"] or not plan["compatible_ids"]
+        if plan.get("provenance") == "source_consistent":
+            # This is preservation of supplied tags and art, not proof of a
+            # catalog recording ID. Never accept fabricated release identities.
+            if (not auto or interpretation is not None or identities or plan['compatible_ids']
+                    or plan['evaluations'] or plan.get('auto_album_fields') or plan.get('album_overrides')
+                    or plan.get('reviewed_decision') or plan.get('artwork_decision') or plan.get('manual_fields')
+                    or plan.get('numbering_totals') or any((plan.get('tag_edits') or {}).values())
+                    ):
+                raise ValueError("Source-consistent album claimed unsupported catalog evidence.")
+            import mixie_source_librarian
+            import mixie_review_questions as questions
+            choice = questions.selected_cover(current_fingerprint)
+            rechecked = mixie_source_librarian.propose_source_album(
+                album, plan['audits'], source_manifest, current_fingerprint,
+                album_asset_root(album),
+                **({'selected_cover':_review_artwork_snapshot(choice)} if choice else {}),
+                allow_preliminary=plan.get('_source_after_catalog') is True,
+                edition_ids=plan.get('_label_edition_ids', ()),
+                search_singles=lambda artist, title: _nominate_named_album_releases(title, artist, plan['audits']))
+            if rechecked is None or any(rechecked[field] != plan.get(field) for field in (
+                    'matched', 'partial', 'release_totals', 'release_tracks', 'proposals', 'artwork',
+                    '_batch_common', 'source_confidence')):
+                raise ValueError("Source-consistent album evidence changed since preview.")
+        elif interpretation is None and (not plan["evaluations"] or not plan["compatible_ids"]
                 or plan.get("provenance") not in ("independently_verified", "independently_verified_partial")):
             raise ValueError("Managed automatic commits require corroborated release evidence.")
         for identity in identities.values():
             tag.validate_recording_identity(identity)
+    if auto and source_manifest.get('provenance') and not interpretation:
+        import mixie_review_questions as questions
+        if questions.held_track(current_fingerprint):
+            raise ValueError('This delivery has an outstanding listening decision.')
+        choice = questions.selected_cover(current_fingerprint)
+        if choice and _review_artwork_snapshot(choice) != plan['artwork']:
+            raise ValueError('The selected cover changed after the preview.')
+    label_changes = [p for p in plan.get('proposals', ()) if p.get('source') == recording_tags.SOURCE]
+    filing_changes = [p for p in plan.get('proposals', ()) if p.get('source') == 'official_single_filing']
+    source_text = [p for p in plan.get('proposals', ()) if p.get('source') == 'source_album_labels']
+    cue_numbering = any(p.get('source') == 'complete_source_cue' or p.get('cue_position') for p in plan.get('proposals', ()))
+    edition_numbers = any(p.get('source') == 'complete_named_edition' or p.get('edition_position')
+                          for p in plan.get('proposals', ()))
+    if edition_numbers and not (plan.get('source_confidence') or {}).get('printed_title_editions'):
+        raise ValueError('Edition numbering requires confirmed, printed track credits.')
+    local_counts = any(p.get('local_track_total') or p.get('source')=='complete_local_sequence' for p in plan.get('proposals', ()))
+    if (source_text or cue_numbering or edition_numbers or local_counts) and not (auto and source_manifest.get('provenance')
+            and plan.get('provenance') == 'source_consistent'):
+        raise ValueError('Source label or cue corrections require a rechecked managed delivery.')
+    if filing_changes and not (auto and source_manifest.get('provenance') and plan.get('provenance') == 'source_consistent'
+                               and (plan.get('source_confidence') or {}).get('single_release_id')):
+        raise ValueError("An official Single filing needs a verified source-bound plan.")
+    if label_changes:
+        if not auto or interpretation is not None or not source_manifest.get('provenance'):
+            raise ValueError("Recording tag replacements require an independently checked automatic plan.")
+        if plan.get('provenance') != 'source_consistent':
+            audit_by_path = {Path(row['path']).resolve(): row for row in plan['audits']}
+            checked = []
+            for track in album['tracks']:
+                path = Path(track['path']).resolve()
+                checked.extend(recording_tags.track_corrections(track, audit_by_path[path], identities.get(str(path))))
+            if (checked != label_changes or plan.get('reviewed_decision')
+                    or any((plan.get('tag_edits') or {}).values())):
+                raise ValueError("Recording tag evidence changed since preview.")
     if identities and set(identities) != {str(path) for path in originals}:
         raise ValueError("Identity evidence does not cover every source exactly once.")
     staging_root = tag.staging_folder.resolve()
@@ -2188,7 +2821,7 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
     if not preserve_staged_backup:
         if (not auto or not _import_first_enabled() or
                 plan.get("provenance") not in
-                ("independently_verified", "independently_verified_partial") or
+                ("independently_verified", "independently_verified_partial", "source_consistent") or
                 source_manifest.get("provenance") is None):
             raise ValueError("Skipping a loose backup requires managed independent import-first evidence.")
         print("Staged originals retained; no redundant loose backup created.")
@@ -2223,11 +2856,21 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
                 **proposal,
                 "path": copies[Path(proposal["path"]).resolve()]
             }
-            for proposal in plan["proposals"]
+            for proposal in plan["proposals"] if proposal.get("source") not in (recording_tags.SOURCE, "official_single_filing", "source_album_labels")
         ]
         writes = tag.apply_corrections(
             corrections, approved=True
         )
+
+        labels_by_source = {}
+        for change in label_changes + filing_changes + source_text:
+            source, field = change['path'], change['field']
+            metadata = tag.read_track_metadata(copies[source])
+            previous = (change['previous'],) if change['source'] == recording_tags.SOURCE else change['previous']
+            if metadata is None or metadata[field] != previous:
+                raise ValueError('Recording tag on working copy differs from the reviewed source.')
+            writes += tag.replace_reviewed_text_on_copy(copies[source], working_folder, field, change['value'])
+            labels_by_source.setdefault(source, {})[field] = change['value']
 
         # Automatic album metadata is authorized only by a complete,
         # independently corroborated source-to-release mapping.
@@ -2314,42 +2957,13 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
                 if saved is None or saved[field] != (value,):
                     raise RuntimeError("Manual metadata verification failed.")
 
-        # Embed or replace artwork on working copies only
-        approved_artwork = plan.get("artwork_decision")
-
-        for target in copies.values():
-            # Always replace stale front art on the temporary working copy;
-            # leave every other image and the original audio untouched.
-            tag.replace_reviewed_front_art_on_copy(target, working_folder, plan['artwork'])
-
-            audio_file = File(target)
-            if isinstance(audio_file, MP3):
-                pictures = audio_file.tags.getall("APIC")
-            elif isinstance(audio_file, FLAC):
-                pictures = audio_file.pictures
-            else:
-                raise ValueError(f"Unsupported format: {target.name}")
-
-            fronts = [
-                picture for picture in pictures
-                if picture.type == 3
-            ]
-
-            verified = bool(fronts) and all(
-                artwork_difference(
-                    picture.data,
-                    picture.mime,
-                    plan["artwork"]["data"],
-                    plan["artwork"]["mime"]
-                ) <= 6.0
-                for picture in fronts
-            )
-
-            if not verified:
-                raise RuntimeError(
-                    f"Artwork verification failed: {target.name}"
-                )
-
+        filled = []
+        for source, target in copies.items():
+            if tag.preserve_or_fill_cover(source, target, working_folder, plan['artwork']):
+                filled.append(source.name)
+        terminal.album_stage(f"Embedded covers kept on {len(copies)-len(filled)} tracks, filled on {len(filled)}, missing 0.")
+        for name in filled:
+            terminal.album_stage(f"Filled missing cover: {name}")
 
         # Disc count is determined by the selected full release or explicit
         # user-approved local interpretation, never by counting source folders.
@@ -2361,8 +2975,43 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
             writes += tag.remove_uncertain_genre_on_copy(target, working_folder)
             if full_disc_count == 1:
                 writes += tag.remove_single_disc_tags_on_copy(target, working_folder)
+        # Final classification fallback, only AFTER cleaning legacy unknowns.
+        # An actual genre or catalog consensus always takes precedence.
+        # Unknown is a descriptive label, never identity/release evidence.
+        genres = {target: tag.read_track_metadata(target)["genre"] for target in copies.values()}
+        present_genres = [value for row in genres.values() for value in row
+                          if not tag.is_uncertain_genre(value)]
+        source_genre = None
+        if plan.get('provenance') == 'source_consistent':
+            # Coherent album classification may fill individual missing tags.
+            # A mixed-genre album retains all existing classifications.
+            groups = {tag._normalize_label(value) for value in present_genres}
+            if len(groups) == 1 and len(present_genres) >= 2:
+                source_genre = present_genres[0]
+            elif not present_genres:
+                artist_for_genre = (plan.get('_batch_common') or {}).get('album_artist')
+                if artist_for_genre and artist_for_genre != 'Various Artists':
+                    source_genre = _catalog_genre_hint(album, artist_for_genre)
+        unknown_genre_targets = set()
+        for target, values in genres.items():
+            if any(not tag.is_uncertain_genre(value) for value in values):
+                continue
+            if source_genre:
+                writes += tag.replace_reviewed_text_on_copy(target, working_folder,
+                                                           'genre', source_genre)
+            else:
+                writes += tag.set_unknown_genre_on_copy(target, working_folder)
+                unknown_genre_targets.add(target)
+        for source, expected in labels_by_source.items():
+            _verify_recording_tags(copies[source], expected)
         plan['_verified_changes'] = terminal.show_verified_changes(
             album['tracks'], copies, tag_service=tag)
+
+        if plan.get("provenance") == "source_consistent":
+            import mixie_library_merge
+            for source, target in copies.items():
+                if not mixie_library_merge.identical_encoded_audio(source, target):
+                    raise RuntimeError(f"Audio stream changed during metadata writing: {source.name}")
 
         # Prepare library sorting from verified working copies
         print("\nPlanning library destinations...")
@@ -2392,7 +3041,9 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
             actual_number, _ = tag.parse_track_number(
                 metadata["track_number"]
             )
-            if actual_number is None or int(actual_number) != int(number):
+            unknown_position = (plan.get("provenance") == "source_consistent" and plan.get("partial")
+                                and int(number) == 0 and not metadata["track_number"])
+            if not unknown_position and (actual_number is None or int(actual_number) != int(number)):
                 raise ValueError(
                     f"Track number verification failed: {target.name}"
                 )
@@ -2413,23 +3064,31 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
                 raise ValueError("Full-release or explicit reviewed disc total is unavailable.")
             if disc_count > 1 and tag.get_disc_totals(metadata) != {disc_count}:
                 raise ValueError(f"Disc total verification failed: {target.name}")
-            if not (plan.get("provenance") == "independently_verified_partial" and not metadata["date"]):
+            if not (plan.get("provenance") in ("independently_verified_partial", "source_consistent") and not metadata["date"]):
                 required("date")
             if any(tag.is_uncertain_genre(value) for value in metadata['genre']):
-                raise ValueError(f'Uncertain genre placeholder survived output cleanup: {target.name}')
+                # An intentionally written, read-back-verified final Unknown
+                # label is permitted. Uncleaned source placeholders are not.
+                if not (target in unknown_genre_targets and metadata['genre'] == ('Unknown',)):
+                    raise ValueError(f'Uncertain genre placeholder survived output cleanup: {target.name}')
             disc_size = (full_totals or {}).get("track_totals", {}).get(str(disc), explicit.get("track_total"))
-            if not isinstance(disc_size, int) or disc_size < int(number):
+            unknown_total = (plan.get("provenance") == "source_consistent" and plan.get("partial")
+                             and disc_size is None and not tag.get_track_totals(metadata))
+            if not unknown_total and (not isinstance(disc_size, int) or disc_size < int(number)):
                 raise ValueError("Full-release or explicit reviewed track total is unavailable.")
             totals = tag.get_track_totals(metadata)
             allowed_totals = ({disc_size}, {(full_totals or {}).get("album_total", disc_size)})
-            if totals not in allowed_totals:
+            if not unknown_total and totals not in allowed_totals:
                 raise ValueError(f"Track total verification failed: {target.name}")
+            terminal.mixie_events.emit('verify_progress', index=len(verified_tracks)+1, total=len(copies), filename=source.name)
             verified_tracks.append({
                 "path": target,
+                "artist": " & ".join(metadata["artist"]),
                 "album_artist": required("album_artist"),
                 "album": required("album"),
                 "title": required("title"),
-                "track_number": required("track_number"),
+                "track_number": None if unknown_position else required("track_number"),
+                "unknown_position": unknown_position,
                 "disc_number": (
                     f"{disc}/{disc_count}" if disc_count > 1 else None
                 )
@@ -2505,6 +3164,90 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
                 "album": verified_tracks[0]["album"]
             })
 
+        parent = sort.filing_directory(sort.music_library_folder, verified_tracks[0]["album_artist"])
+        base_label = sort.filing_directory(parent,verified_tracks[0]["album"]).name
+        import mixie_release_ownership as ownership
+        edition = ownership.edition_info(plan,album) if auto else None
+        if edition:
+            routed = (ownership.edition_folder(sys.modules[__name__],parent,base_label,edition)
+                      if not plan.get("partial") or plan.get("interpretation") else base_label)
+            if routed != base_label:
+                for row in verified_tracks + verified_assets:
+                    row['folder_album']=routed
+                base_label=routed
+            if commit and _import_first_enabled() and not plan.get('partial') and not plan.get('interpretation'):
+                exact=ownership.full_copy_receipt(sys.modules[__name__],album,parent/base_label,edition,copies,plan)
+                if exact is not None:
+                    print('Confirmed duplicate edition. Existing album and original delivery verified.')
+                    return exact
+        partial_name = re.compile(re.escape(base_label) + r" \(Incomplete, [0-9]+ of (?:[0-9]+|unknown)\)", re.I)
+        prior_partials = {p for p in parent.iterdir() if partial_name.fullmatch(p.name)} if parent.is_dir() else set()
+        existing_partial = None
+        total = (full_totals or {}).get('album_total')
+        canonical = parent / base_label
+        managed = (auto and bool(source_manifest.get('provenance')) and plan.get('interpretation') is None
+                   and plan.get('provenance') in ('independently_verified_partial','independently_verified','source_consistent'))
+        catalog_purchase = (managed and plan.get('provenance') == 'independently_verified_partial'
+                            and len(originals) == 1 and bool(plan.get('compatible_ids')))
+        purchase = catalog_purchase
+        purchase_folder, purchase_before, purchase_reuse, purchase_repairs = None, {}, {}, {}
+        purchase_comparisons = {}
+        move_to = None
+        label = base_label
+        if plan.get('partial') and managed:
+            if total is not None and (type(total) is not int or len(verified_tracks) >= total):
+                raise ValueError("Partial album completion evidence is invalid.")
+            label = f"{verified_tracks[0]['album']} (Incomplete, {len(verified_tracks)} of {total or 'unknown'})"
+        if len(prior_partials) > 1 or prior_partials and os.path.lexists(canonical):
+            raise ValueError('The library contains multiple possible parent folders for this purchase.')
+        if managed and (prior_partials or canonical.is_dir()):
+            candidate = next(iter(prior_partials), canonical)
+            sort._safe_directory(candidate)
+            snapshot = sort.file_manifest(candidate)
+            owned = [candidate/n for n in snapshot if Path(n).suffix.casefold() in constants.music_file_types]
+            # A source-only extension needs an established parent count. A whole
+            # delivery can also finish a previously receipted, incomplete parent.
+            growing = bool(type(total) is int and owned and len(owned) < total)
+            pins = _receipt_protected_destinations(same_batch_receipts) if growing else {}
+            has_history = bool(growing and all(pins.get(str(p)) == {snapshot[p.relative_to(candidate).as_posix()]}
+                                               for p in owned))
+            import mixie_partial_folders
+            recovering = (not has_history and
+                          mixie_partial_folders.recovery_matches(candidate, snapshot, current_fingerprint))
+            # An existing incomplete folder can receive the same occupied slot without a
+            # directory move. The purchase reconciler checks credits, parent totals and
+            # decoded audio before reusing anything. Other slots still require ownership.
+            same_partial_slots = False
+            if (candidate in prior_partials and plan.get('partial') and not has_history and owned
+                    and candidate == parent/sort.safe_path_part(label) and len(owned)==len(verified_tracks)):
+                from mixie_album_purchase import _position
+                existing = [tag.read_track_metadata(path) for path in owned]
+                if all(existing):
+                    slots = {_position(row) for row in existing}
+                    same_partial_slots = len(slots)==len(owned) and slots=={
+                        (int(d),int(n)) for d,n in plan['matched']}
+            purchase = catalog_purchase or has_history or recovering or same_partial_slots
+            if purchase:
+                purchase_folder, purchase_before = candidate, snapshot
+                label = candidate.name
+                if candidate in prior_partials and growing and not recovering and not same_partial_slots:
+                    if not has_history:
+                        raise ValueError('A matching prior import receipt is required to move this partial album.')
+                    move_to = canonical
+            elif prior_partials and (not plan.get('partial') or candidate != parent/sort.safe_path_part(label)):
+                raise ValueError('Existing partial album needs a verified parent sequence and matching receipt.')
+            elif plan.get('partial'):
+                if candidate == canonical:
+                    raise ValueError('Existing album needs a receipt-safe partial merge; leave it for review.')
+                existing_partial = candidate
+        elif purchase:
+            purchase_folder = canonical
+            label = canonical.name
+        elif prior_partials:
+            raise ValueError('A prior partial edition needs a receipt-safe merge before publishing the full album.')
+        if managed and (plan.get('partial') or purchase):
+            for row in verified_tracks + verified_assets:
+                row['folder_album'] = label
         artwork_plan = sort.plan_album_assets(
             verified_assets, working_folder
         )
@@ -2514,25 +3257,6 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
         if not artwork_plan or len(artwork_plan) > len(verified_assets):
             raise RuntimeError("Album artwork planning failed.")
 
-        if plan.get("provenance") == "independently_verified_partial":
-            total = (full_totals or {}).get("album_total")
-            if not isinstance(total, int) or len(verified_tracks) >= total:
-                raise ValueError("Partial album completion evidence is invalid.")
-            label = f"{verified_tracks[0]['album']} (Incomplete, {len(verified_tracks)} of {total})"
-            for row in verified_tracks:
-                row["folder_album"] = label
-            for asset in verified_assets:
-                asset["folder_album"] = label
-            # Never split an already published library album into a second,
-            # differently numbered partial folder. Growth requires a separate
-            # receipt-aware transaction; defer rather than breaking old proof.
-            parent = Path(sort.music_library_folder) / sort.safe_path_part(verified_tracks[0]["album_artist"])
-            if parent.is_dir() and any(p.is_dir() and (p.name == sort.safe_path_part(verified_tracks[0]["album"])
-                    or re.fullmatch(re.escape(sort.safe_path_part(verified_tracks[0]["album"])) +
-                                    r" \(Incomplete, [0-9]+ of [0-9]+\)", p.name))
-                    for p in parent.iterdir()):
-                raise ValueError("Existing album needs a receipt-safe partial merge; leave it for review.")
-            artwork_plan = sort.plan_album_assets(verified_assets, working_folder)
         sorting_plan = sort.plan_library_sort(
             verified_tracks,
             approved=True,
@@ -2542,11 +3266,94 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
 
         if len(sorting_plan) != len(verified_tracks):
             raise RuntimeError("Library sorting plan is incomplete.")
+        if purchase and purchase_before:
+            import mixie_album_purchase
+            import mixie_finalizer
+            def repair_protected(path):
+                return (str(path) in _receipt_protected_destinations(same_batch_receipts)
+                        or mixie_finalizer.archived_library_path(path))
+            purchase_reuse, purchase_repairs = mixie_album_purchase.reconcile(
+                purchase_folder, purchase_before, sorting_plan, artwork_plan, plan['release_tracks'],
+                plan['artwork'], artwork_difference, protected=repair_protected, parent_totals=full_totals,
+                source_sequence=plan.get('provenance') == 'source_consistent',
+                comparisons=purchase_comparisons, purchase_input=(originals[0], original_hashes[originals[0]].hex())
+                if purchase and len(originals) == 1 else None)
+            for path, repair in purchase_repairs.items():
+                values = repair['written_tags']
+                fields = [f"{field} = {values[field]}" if field in values else field for field in repair['fields']]
+                terminal.album_stage(f"{Path(path).name}: {mixie_album_purchase.describe_comparison(purchase_comparisons[path])}, verified library repair of {', '.join(fields)}")
+            for path in purchase_reuse:
+                comparison = purchase_comparisons[path]
+                text = mixie_album_purchase.describe_comparison(comparison)
+                if comparison['kind'] != 'owner_kept_library':
+                    text += '. Using the existing library copy with matching credits and cover'
+                terminal.album_stage(f"{Path(path).name}: {text}.")
+            if any(item['kind'] == 'owner_kept_library' for item in purchase_comparisons.values()):
+                # This exact purchase is retained in the verified original-delivery archive.
+                # The owned album (including its existing artwork and extras) stays byte-identical.
+                artwork_plan = [asset for asset in artwork_plan
+                                if Path(asset['destination']).parent == purchase_folder
+                                and Path(asset['destination']).name in purchase_before
+                                and Path(asset['destination']).stem.casefold() in ('cover','front','folder')]
+                if not artwork_plan:
+                    raise ValueError('Keeping the existing album requires a verified existing front-cover file for its archive receipt.')
+        if managed and not purchase and any(Path(item['destination']).is_file() for item in sorting_plan):
+            import mixie_library_merge
+            import mixie_finalizer
+            pins = _receipt_protected_destinations(same_batch_receipts)
+            def bound(path):
+                return str(path) in pins or mixie_finalizer.archived_library_path(path)
+            for item in sorting_plan:
+                dest = Path(item['destination'])
+                repair = mixie_library_merge.prepare_existing_cover_merge(
+                    Path(item['source']), dest, working_folder, protected=bound)
+                if repair:
+                    purchase_repairs[str(dest)] = repair
+                    terminal.album_stage(f"{dest.name}: existing library pictures retained, verified corrections to {', '.join(repair['fields'])}.")
+        from mixie_album_purchase import same_recording_bytes as reviewed_same_audio
+        reviewed_merge = auto and plan.get('provenance') == 'user_approved' and bool(interpretation)
+        if (managed or reviewed_merge) and not purchase and not commit:
+            import mixie_library_merge
+            try:
+                projected = mixie_library_merge.commit_verified_audio_plan(sorting_plan + artwork_plan,
+                    (item['destination'] for item in sorting_plan), protected=_receipt_protected_destinations(same_batch_receipts),
+                    allow_stale_receipt_reuse=_import_first_enabled(), purchase_repairs=purchase_repairs,
+                    preview=True, reviewed_audio=reviewed_merge)
+                if reviewed_merge:
+                    notes = []
+                    for item in sorting_plan:
+                        if str(item['destination']) not in projected.reused_stream:
+                            continue
+                        incoming = tag.read_track_metadata(item['source'])
+                        existing = tag.read_track_metadata(item['destination'])
+                        fields = [k for k in ('title','artist','album','album_artist','date','genre','track_number',
+                                  'track_total','disc_number','disc_total') if incoming[k] != existing[k]]
+                        if fields:
+                            notes.append(Path(item['destination']).name + ' (' + ', '.join(fields) + ')')
+                    plan['_review_keeps_library_tags'] = notes
+            except mixie_library_merge.LibraryAudioConflict as error:
+                originals_by_copy = {str(copy):str(source) for source,copy in copies.items()}
+                error.incoming = originals_by_copy.get(error.incoming, error.incoming)
+                raise
+        if purchase and total:
+            from mixie_album_purchase import _position
+            occupied = {_position(tag.read_track_metadata(purchase_folder/n)) for n in purchase_before
+                        if Path(n).suffix.casefold() in constants.music_file_types}
+            occupied.update(_position(tag.read_track_metadata(Path(item['source']))) for item in sorting_plan)
+            terminal.album_stage(f"Album coverage after this delivery: {len(occupied)} of {total} tracks.")
+            if move_to and len(occupied) < total:
+                next_label = f"{base_label} (Incomplete, {len(occupied)} of {total})"
+                next_folder = parent / next_label
+                move_to = None if next_folder == purchase_folder else next_folder
+            if move_to:
+                terminal.album_stage(f"Verified album folder move on import: {purchase_folder.name} → {move_to.name}")
+        if existing_partial is not None:
+            desired = {str(Path(item['destination']).relative_to(existing_partial)):
+                       sort.file_checksum(item['source']).hex() for item in sorting_plan + artwork_plan}
+            if desired != sort.file_manifest(existing_partial):
+                raise ValueError("Existing partial album has different files. Preserve both deliveries for review.")
         print(f"Library destinations verified: {len(sorting_plan)}")
-        print(
-            f"Album artwork destination: "
-            f"{artwork_plan[0]['destination']}"
-        )
+        print(f"Album artwork destination: {artwork_plan[0]['destination']}")
 
         # Confirm original staged files were not modified
         for source, expected_hash in original_hashes.items():
@@ -2575,12 +3382,53 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
             else:
                 merge_result = None
                 try:
-                    if (auto and plan.get('provenance') in
-                            ('independently_verified', 'independently_verified_partial')
+                    if reviewed_merge or (auto and plan.get('provenance') in
+                            ('independently_verified', 'independently_verified_partial', 'source_consistent')
                             and plan.get('interpretation') is None):
                         import mixie_library_merge
+                        if move_to:
+                            import mixie_partial_folders
+                            new_outputs = {Path(item['destination']).relative_to(purchase_folder).as_posix():
+                                           sort.file_checksum(item['source']).hex()
+                                           for item in sorting_plan + artwork_plan}
+                            mixie_partial_folders.adopt(purchase_folder, move_to, purchase_before,
+                                                       fingerprint=current_fingerprint, outputs=new_outputs)
+                            for item in sorting_plan + artwork_plan:
+                                item['destination'] = str(live_library_path(item['destination']))
+                            purchase_reuse = {str(live_library_path(k)):v for k,v in purchase_reuse.items()}
+                            purchase_repairs = {str(live_library_path(k)):v for k,v in purchase_repairs.items()}
+                            purchase_comparisons = {str(live_library_path(k)):v for k,v in purchase_comparisons.items()}
+                            purchase_folder = move_to
                         protected = _receipt_protected_destinations(same_batch_receipts)
-                        merge_options = {'protected': protected}
+                        merge_options = {'protected': protected, 'purchase_repairs':purchase_repairs}
+                        if reviewed_merge:
+                            merge_options['reviewed_audio'] = True
+                        if purchase:
+                            current = sort.file_manifest(purchase_folder) if purchase_folder.exists() else {}
+                            if current != purchase_before:
+                                raise RuntimeError('The parent album changed after verifying the purchase.')
+                            for rel, digest in purchase_before.items():
+                                name = str(purchase_folder/rel)
+                                if name in purchase_repairs:
+                                    if repair_protected(Path(name)):
+                                        raise ValueError('A new receipt now protects the library file awaiting tag repair.')
+                                    continue
+                                if name in protected and digest not in protected[name]:
+                                    # Only claim the outputs of this purchase. A different
+                                    # song in the parent directory keeps its historical pins.
+                                    if name in purchase_reuse:
+                                        comparison = purchase_comparisons.get(name, {})
+                                        if (purchase_reuse[name] != digest or comparison.get('kind') != 'identical'):
+                                            raise review.LibraryFileConflict(name, 'The saved checksum and current audio differ.')
+                                        terminal.album_stage(f'{rel}: reverified identical audio, album slot, credits and cover. Refreshing the import receipt.')
+                                    elif any(str(item['destination']) == name for item in sorting_plan + artwork_plan):
+                                        if not any(str(item['destination']) == name and sort.file_checksum(item['source']).hex() == digest
+                                                   for item in artwork_plan):
+                                            raise review.LibraryFileConflict(name, 'The saved checksum differs from the verified output.')
+                                    else:
+                                        continue
+                                protected[name] = {digest}
+                            merge_options.update(purchase_reuse=purchase_reuse, purchase_repairs=purchase_repairs)
                         if _import_first_enabled():
                             merge_options['allow_stale_receipt_reuse'] = True
                         merge_result = mixie_library_merge.commit_verified_audio_plan(
@@ -2604,13 +3452,26 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
 
                         if sort.file_checksum(item["source"]) != \
                                 sort.file_checksum(destination):
-                            if (merge_result is None or
+                            repair = purchase_repairs.get(str(destination))
+                            if repair:
+                                if (merge_result is None or str(destination) not in merge_result.upgraded
+                                        or sort.file_checksum(destination).hex() != repair['after']):
+                                    raise RuntimeError('Library tag repair failed final checksum verification.')
+                            elif (merge_result is None or
                                     (str(destination) not in merge_result.reused_assets and
                                      (str(destination) not in merge_result.reused_stream or
-                                      not mixie_library_merge.identical_encoded_audio(item["source"], destination)))):
+                                      not (purchase_reuse.get(str(destination)) == sort.file_checksum(destination).hex()
+                                           or mixie_library_merge.identical_encoded_audio(item["source"], destination)
+                                           or reviewed_merge and reviewed_same_audio(item["source"], destination))))):
                                 raise RuntimeError(
                                     f"Library verification failed: {destination}"
                                 )
+
+                    by_copy = {target.resolve(): source for source, target in copies.items()}
+                    for item in sorting_plan:
+                        owner = by_copy[Path(item['source']).resolve()]
+                        if owner in labels_by_source:
+                            _verify_recording_tags(item['destination'], labels_by_source[owner])
 
                     print(
                         f"\nImported and verified "
@@ -2622,7 +3483,6 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
                     # Pin explicit source -> output evidence; a file count is not proof.
                     files = {str(Path(item["destination"]).resolve()): sort.file_checksum(item["destination"]).hex()
                              for item in sorting_plan + artwork_plan}
-                    by_copy = {target.resolve(): source for source, target in copies.items()}
                     input_map = {}
                     for item in sorting_plan:
                         source = by_copy[Path(item["source"]).resolve()]
@@ -2631,6 +3491,8 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
                         input_map[relative] = {"source_sha256": original_hashes[source].hex(),
                                                "destination": destination, "destination_sha256": files[destination],
                                                "identity": identities.get(str(source))}
+                        if purchase_comparisons.get(destination, {}).get('kind') == 'owner_kept_library':
+                            input_map[relative]['relationship'] = 'different_audio_owner_kept_library'
                     if completion_source_manifest(source_issue) != source_manifest:
                         raise RuntimeError("Source payload or provenance changed during import; completion refused.")
                     evidence = {"provenance": plan.get("provenance", "legacy_plan"),
@@ -2638,13 +3500,37 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
                                 "decisions": plan.get("reviewed_decision"),
                                 "source_fingerprint": current_fingerprint,
                                 "partial": plan.get("partial", False), "release_totals": full_totals,
+                                "source_confidence": plan.get("source_confidence"), "catalog_search": plan.get("catalog_search"),
                                 "numbering_totals": approved_totals}
-                    if plan.get("audits"):
+                    if edition:
+                        evidence['edition'] = edition
+                    if purchase:
+                        import mixie_album_purchase
+                        mixie_album_purchase.preserved(purchase_folder, purchase_before, files, purchase_repairs)
+                        evidence['album_purchase'] = {'folder':str(purchase_folder),
+                            'verified_outputs':dict(files), 'supplied_tracks':len(originals), 'folder_merge_version':1,
+                            'existing_tracks_reused':len(purchase_reuse), 'audio_comparisons':purchase_comparisons, 'repaired_tracks':{
+                                path:{k:v for k,v in change.items() if k != 'source'}
+                                for path,change in purchase_repairs.items()}}
+                    if source_text:
+                        evidence['source_label_repairs'] = [
+                            {'file':p['path'].relative_to(staging_root).as_posix(),'field':p['field'],
+                             'old':p['previous'],'new':p['value']} for p in source_text]
+                    if label_changes:
+                        evidence['recording_tag_corrections'] = [
+                            {'track': change['path'].relative_to(staging_root).as_posix(),
+                             'field': change['field'], 'old': change['previous'], 'new': change['value'],
+                             'recording_ids': change['recording_ids'], 'basis': change['basis'], 'source': recording_tags.SOURCE}
+                            for change in label_changes]
+                    if plan.get("audits") and not _import_first_enabled():
                         evidence["identity_release"] = review.issue_details(plan["audits"], plan.get("evaluations", []), "Committed interpretation evidence.")
                     receipt = CommitReceipt(files, input_map=input_map, source_manifest=source_manifest,
                         asset_outputs={str(Path(item["destination"]).resolve()): files[str(Path(item["destination"]).resolve())]
                                        for item in artwork_plan}, evidence=review._json_safe(evidence))
-                except BaseException:
+                except BaseException as error:
+                    if hasattr(error,'incoming') and hasattr(error,'destination'):
+                        originals_by_copy = {str(copy):str(source) for source,copy in copies.items()}
+                        error.incoming = originals_by_copy.get(error.incoming,error.incoming)
                     if merge_result is not None:
                         merge_result.rollback()
                     raise
@@ -2704,6 +3590,9 @@ def completion_source_manifest(issue):
     # rehashing, then compare the freshly hashed payload with its pins below.
     # Never trust metadata alone or cache hashes between operations.
     provenance = sort.staging_provenance(name, verify_payload=False)
+    if (provenance or {}).get('kind') == 'organized_album':
+        import mixie_staging
+        mixie_staging.verify_transactions(provenance)
     payload = sort.file_manifest(stage)
     if not payload or (provenance is not None and payload != provenance["payload_hashes"]):
         raise ValueError("Source payload changed since staging.")
@@ -2827,10 +3716,10 @@ def _validate_completed_entry(entry, issue, manifest):
     for destination, digest in receipt.items():
         if not isinstance(destination, str) or not isinstance(digest, str):
             raise RuntimeError("Invalid completion receipt.")
-        path = Path(destination)
+        path = live_library_path(destination)
         if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(library):
             raise RuntimeError("Unsafe completion destination.")
-        relative = path.resolve().relative_to(library).as_posix()
+        relative = Path(destination).relative_to(library).as_posix()
         if sort.file_checksum(path).hex() != digest or library_manifest.get(relative) != digest:
             raise RuntimeError("Completion receipt or library archive changed.")
     return True
@@ -2980,7 +3869,7 @@ def record_completed_review(issue, receipt, originals_zip, library_zip):
 
     # Every committed file must match its receipt and archive
     for destination, expected_hash in receipt.items():
-        path = Path(destination)
+        path = live_library_path(destination)
 
         if (
             path.is_symlink()
@@ -3021,7 +3910,7 @@ def record_completed_review(issue, receipt, originals_zip, library_zip):
 
 # Preserve unresolved reviews and previously approved choices
 def _invalidate_stale_choices(issue):
-    fields = ("decision", "decisions", "artwork_decision", "manual_fields", "interpretation", "artwork_details", "tag_edits", "review_status", "apply_problem")
+    fields = ("decision", "decisions", "artwork_decision", "manual_fields", "interpretation", "artwork_details", "tag_edits", "review_status", "apply_problem", "chosen_edition", "review_disc_totals", "reopened_offline_review")
     try:
         current = review_fingerprint(issue)
         same = issue.get("source_fingerprint") == current
@@ -3072,6 +3961,7 @@ def reconcile_review_queue(fresh_issues, *, duplicate_owners=None, checkpoint_on
             seen.add(identity(old))
     completed, pending = ({} if checkpoint_only else load_completed_reviews()), []
     import_only = (_verified_imports() if _import_first_enabled() and not checkpoint_only else {})
+    import mixie_review_session
     for entry in import_only.values():
         manifest = entry.get('source_manifest') or {}
         name, tracks = manifest.get('import_name'), entry.get('tracks')
@@ -3081,6 +3971,8 @@ def reconcile_review_queue(fresh_issues, *, duplicate_owners=None, checkpoint_on
         # Only a CURRENT verified import can create archive-pending work.
         # Stale/absent receipt evidence belongs to recovery logs and history,
         # never the human metadata review queue.
+        if mixie_review_session.fresh.get() and not all((Path(tag.staging_folder)/p).is_file() for p in tracks):
+            continue
         if identity(issue) not in seen and is_library_import_verified(issue, import_only):
             _mark_archive_pending(issue)
             combined.append(issue)
@@ -3089,6 +3981,10 @@ def reconcile_review_queue(fresh_issues, *, duplicate_owners=None, checkpoint_on
         if import_only:
             import mixie_finalizer
             if mixie_finalizer.is_album_finalized(sys.modules[__name__], issue):
+                if ((issue.get('details') or {}).get('phase') == 'source_cleanup'
+                        and os.path.lexists(Path(tag.staging_folder) / issue['import_name'])):
+                    pending.append(issue)
+                    continue
                 print(f"Previously archived and verified: {issue['album']}")
                 continue
             if is_library_import_verified(issue, import_only):
@@ -3098,6 +3994,9 @@ def reconcile_review_queue(fresh_issues, *, duplicate_owners=None, checkpoint_on
             # result. It is an independent archive/library recovery issue.
         old = previous.get(identity(issue))
         if old is not None:
+            # Preserve deliberate queue membership and opt-outs. Changed choices invalidate the stamp.
+            if 'apply_queue' in old:
+                issue.setdefault('apply_queue', deepcopy(old['apply_queue']))
             # Historical diagnostics remain evidence even after choices go stale.
             history = deepcopy(old.get("review_evidence_history", []))
             if any(old.get(field) != issue.get(field) for field in ("details", "artwork_details")):
@@ -3119,7 +4018,7 @@ def reconcile_review_queue(fresh_issues, *, duplicate_owners=None, checkpoint_on
                     history.append(deepcopy(retired))
             if same:
                 for field in ("decision", "decisions", "artwork_decision", "manual_fields", "interpretation",
-                              "artwork_details", "source_fingerprint", "tag_edits", "review_status", "apply_problem"):
+                              "artwork_details", "source_fingerprint", "tag_edits", "review_status", "apply_problem", "chosen_edition"):
                     if field in old:
                         issue[field] = deepcopy(old[field])
         _invalidate_stale_choices(issue)
@@ -3157,9 +4056,26 @@ def _queued_album_claims(issues):
 def finalize_verified_imports(*, allow_source_cleanup=False):
     """Recover required album archives from receipts, without another ingestion."""
     import mixie_finalizer
-    count, problems = mixie_finalizer.finish_verified_albums(
-        sys.modules[__name__], _queued_album_claims(load_review_queue()),
-        allow_source_cleanup=allow_source_cleanup)
+    import mixie_archive_layout as layout
+    old_store = not layout.active(archive.backup_folder)
+    if allow_source_cleanup and old_store:
+        # Only the explicit recovery command can finish an already journaled v1
+        # cleanup. New archive work below always uses artist directories.
+        finish_prior_cleanup_before_ingest(allow_source_cleanup=True)
+    claims = _queued_album_claims(load_review_queue())
+    # Reconciling an absent, already completed legacy album is read-only with
+    # respect to archive storage. Archive repair has its own offline entry point.
+    if (not old_store or mixie_finalizer._state()['active'] is not None
+            or mixie_finalizer._recover_verified_albums(sys.modules[__name__], claims, _verified_imports())):
+        _prepare_artist_archives()
+    with mixie_finalizer.observed_archives() as proofs:
+        count, problems = mixie_finalizer.finish_verified_albums(
+            sys.modules[__name__], claims, allow_source_cleanup=allow_source_cleanup)
+    if allow_source_cleanup:
+        if sort.clean_album_layout():
+            import mixie_staging
+            mixie_staging.update_browser(existing_only=True)
+        print(f"Verified source deliveries retired this pass: {len(proofs['purged'])}")
     pending = reconcile_review_queue([])
     save_review_queue(pending)
     print(f'Newly verified album archive pairs: {count}')
@@ -3194,7 +4110,7 @@ def _pending_retry_diagnostic(issue, error, fingerprint):
     """Update only diagnostics; reconciliation preserves human decisions/history."""
     result = deepcopy(issue)
     details = deepcopy(error.details) if isinstance(
-        error, (review.AlbumReviewRequired, ProviderUnavailable)
+        error, (review.AlbumReviewRequired, review.LibraryFileConflict, ProviderUnavailable)
     ) else {}
     if isinstance(error, tag.MetadataConflictError):
         details = {
@@ -3259,7 +4175,171 @@ def _save_pending_retry_diagnostic(refreshed):
     save_review_queue(queue)
 
 
-def retry_pending_albums(*, preview_only=False, allow_source_cleanup=False):
+def confirm_pending_cue(album_name, filename, digest, heard, rejected):
+    """Save one deliberately auditioned, source-bound cue label without importing the album."""
+    if (not _safe_component(filename) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+        raise ValueError('Supply an exact filename and its full lowercase SHA-256.')
+    issues = [issue for issue in load_review_queue() if issue['album'] == album_name
+              and not _pending_retry_has_user_choices(issue) and not _archive_pending(issue)]
+    if len(issues) != 1:
+        raise ValueError('A unique, active pending album without saved edits is required.')
+    issue = issues[0]
+    manifest = completion_source_manifest(issue)
+    stage = Path(tag.staging_folder)
+    tracks = [tag.read_track_metadata(stage / name) for name in issue['tracks']]
+    if not tracks or any(row is None for row in tracks):
+        raise ValueError('A source track could not be read.')
+    group = {'album':album_name, 'tracks':tracks}
+    cues = mixie_cue.album_tracks(group, manifest, album_asset_root(group))
+    matches = [path for path in cues if path.name == filename]
+    if len(matches) != 1:
+        raise ValueError('The requested file must have one position in a complete, verified supplied cue.')
+    path = matches[0]
+    decision = mixie_cue.listening_record(path, cues[path], manifest, heard, rejected)
+    if decision['sha256'] != digest:
+        raise ValueError('Audio SHA-256 differs from the auditioned file. No confirmation saved.')
+    mixie_cue.listening_confirmation(decision, save=True)
+    print(f"Listening confirmation saved for {filename} at {cues[path]['disc']}/{cues[path]['number']}. Music retained.")
+    return decision
+
+
+def keep_pending_purchase(album_name, filename, source_sha, library_relative):
+    """Pin an owner's choice for one repeat purchase. No music, archive or queue writes."""
+    import mixie_album_purchase as purchase
+    relative = Path(library_relative)
+    if (not _safe_component(filename) or not re.fullmatch(r'[0-9a-f]{64}',source_sha)
+            or relative.is_absolute() or '..' in relative.parts or len(relative.parts) < 2):
+        raise ValueError('Provide the exact source filename, checksum and relative library path.')
+    issues = [i for i in load_review_queue() if i.get('album') == album_name and len(i.get('tracks',())) == 1
+              and not _pending_retry_has_user_choices(i) and not _archive_pending(i)]
+    if len(issues) != 1:
+        raise ValueError('A unique active single-track purchase without pending edits is required.')
+    issue = issues[0]
+    manifest = completion_source_manifest(issue)
+    source = Path(tag.staging_folder)/issue['tracks'][0]
+    target = Path(sort.music_library_folder)/relative
+    sort._safe_directory(target.parent)
+    if source.name != filename or target.is_symlink() or not target.is_file():
+        raise ValueError('The requested library file or staged purchase could not be verified.')
+    if not manifest.get('provenance') or sort.file_checksum(source).hex() != source_sha or (
+            manifest['payload_hashes'].get(source.relative_to(Path(tag.staging_folder)/issue['import_name']).as_posix()) != source_sha):
+        raise ValueError('The purchased original differs from the supplied SHA-256.')
+    incoming, owned = tag.read_track_metadata(source), tag.read_track_metadata(target)
+    if not owned or not incoming or not purchase.same_purchase_slot(owned,incoming):
+        raise ValueError('The two tracks must share the credited title, artist, album and slot.')
+    record = purchase.keep_library_record(source,source_sha,target,sort.file_checksum(target).hex())
+    purchase.keep_library_choice(record,save=True)
+    print(f'Purchase choice saved for {filename}. Keep the current library audio and archive the purchased original on verified ingest.')
+    return record
+
+
+def inspect_pending_sources(album_names=()):
+    """Read the selected pending files and compare existing purchases without any provider calls."""
+    import mixie_album_purchase as purchase
+    selected = {tag._normalize_label(n) for n in album_names}
+    seen = set()
+    for issue in load_review_queue():
+        album = issue['album']
+        key = tag._normalize_label(album)
+        if selected and key not in selected:
+            continue
+        seen.add(key)
+        print(f"\n{album} | local inspection")
+        name = issue['import_name']
+        if not _safe_component(name):
+            raise ValueError('Unsafe pending import name.')
+        stage = sort._safe_directory(tag.staging_folder)
+        sort._safe_directory(stage / name)
+        paths, rows = [], []
+        for ref in issue['tracks']:
+            rel = Path(ref)
+            if rel.is_absolute() or '..' in rel.parts or len(rel.parts) < 2 or rel.parts[0] != name:
+                raise ValueError('Unsafe pending source path.')
+            path = stage / rel
+            sort._safe_directory(path.parent)
+            if path.is_symlink() or not path.is_file() or path.suffix.casefold() not in constants.music_file_types:
+                raise ValueError('The queued audio file is unavailable.')
+            row = tag.read_track_metadata(path)
+            if row is None:
+                print(f'  Unreadable source tags in {path.name!r}')
+                continue
+            paths.append(path)
+            rows.append(row)
+        if not rows:
+            continue
+        group = {'album':album,'tracks':rows}
+        local_root = Path(os.path.commonpath([p.parent for p in paths]))
+        provenance = sort.staging_provenance(name,verify_payload=False)
+        manifest = {'import_name':name,'payload_hashes':(provenance or {}).get('payload_hashes') or {},
+                    'provenance':provenance}
+        cues = mixie_cue.album_tracks(group, manifest, local_root)
+        print(f'  {len(rows)} readable files. {len(cues)} positions bound to complete supplied cues.')
+        saved = {r['path']:r for r in (issue.get('details') or {}).get('tracks',())
+                 if isinstance(r, dict) and isinstance(r.get('path'),str)}
+        for path, row in zip(paths, rows):
+            hints = []
+            for field in ('title','artist','album','album_artist'):
+                raw = row.get(field) or ()
+                if len(raw) != 1 or not raw[0].strip():
+                    hints.append(f"{field}={raw!r}")
+            prior = saved.get(path.relative_to(stage).as_posix(),{})
+            candidate = (prior.get('details') or {}).get('title') if prior.get('status') == 'preliminary_match' else None
+            # Also show independent names with missing cached evidence when a
+            # source tag and its filename disagree. Neither asserts audio identity.
+            title = (row.get('title') or ('',))[0]
+            if title and mixie_cue.file_key(path.stem) != mixie_cue.name_key(title):
+                hints.append(f'title={title!r}')
+            if candidate and (not title or not recording_tags.same_song_label(title, candidate)):
+                hints.append(f'saved fingerprint={candidate!r}')
+            cue = cues.get(path)
+            if hints and cue:
+                hints.append(f"cue={cue['title']!r} ({cue['disc']}/{cue['number']})")
+            if hints:
+                print(f'  {path.name!r}: ' + ', '.join(hints))
+        if len(rows) != 1:
+            continue
+        row, path = rows[0], paths[0]
+        artist = _suggest_album_artist(rows) or next(iter(row.get('artist') or ()),None)
+        if not artist:
+            continue
+        library = sort._safe_directory(sort.music_library_folder,missing_ok=True)
+        parent = sort._safe_directory(library / sort.safe_path_part(artist) / sort.safe_path_part(album),missing_ok=True)
+        if not parent.is_dir():
+            continue
+        owned_tracks = 0
+        disc_totals = {}
+        for other in parent.rglob('*'):
+            if other.suffix.casefold() not in constants.music_file_types:
+                continue
+            sort._safe_directory(other.parent)
+            if other.is_symlink() or not other.is_file():
+                raise ValueError('Unsafe library audio path.')
+            old = tag.read_track_metadata(other)
+            if not old:
+                continue
+            owned_tracks += 1
+            disc = tag.parse_disc_number(old['disc_number'])[0] or 1
+            disc_totals.setdefault(disc, set()).update(tag.get_track_totals(old))
+            song = next(iter(old.get('title') or ()), '')
+            same_title = recording_tags.same_song_label(song, (row.get('title') or ('',))[0])
+            if not same_title and mixie_cue.file_key(path.stem) != mixie_cue.file_key(other.stem):
+                continue
+            print(f'  Library comparison with {other.name!r}')
+            for field in ('title','artist','album_artist','album','track_number','track_total'):
+                if row[field] != old[field]:
+                    print(f'    {field}: purchase {row[field]!r}, library {old[field]!r}')
+            comparison = purchase.compare_recordings(path,other)
+            print(f"    {purchase.describe_comparison(comparison)} | purchase {purchase._audio_format(path)} | library {purchase._audio_format(other)}")
+        if owned_tracks:
+            totals = ', '.join(f"disc {d}: {', '.join(map(str,sorted(values))) or 'unspecified'}"
+                               for d, values in sorted(disc_totals.items()))
+            print(f"  Existing album has {owned_tracks} readable track(s). Stated totals by disc: {totals}.")
+    if selected - seen:
+        print('  Names absent from the active queue: ' + ', '.join(sorted(selected - seen)))
+    print('Local inspection finished. No music, receipts or queue entries were written.')
+
+
+def retry_pending_albums(*, preview_only=False, allow_source_cleanup=False, album_names=(), selected_issue=None):
     """Recheck exact queued albums using the verified album-first automatic path.
 
     No Inbox restaging, source cleanup, silent human approval or broader catalog
@@ -3269,10 +4349,26 @@ def retry_pending_albums(*, preview_only=False, allow_source_cleanup=False):
     """
     if preview_only and allow_source_cleanup:
         raise ValueError("A pending-album dry check cannot authorize source cleanup.")
-    finish_prior_cleanup_before_ingest(allow_source_cleanup=allow_source_cleanup)
+    if album_names and not preview_only:
+        raise ValueError("Selecting pending albums by name requires --check-pending.")
+    if not preview_only:
+        _prepare_artist_archives()
+        finish_prior_cleanup_before_ingest(allow_source_cleanup=allow_source_cleanup)
     queue = load_review_queue()
     candidates = [issue for issue in queue if issue.get("status") != "archive_pending"
                   and not is_library_import_verified(issue)]
+    if selected_issue is not None:
+        candidates = [r for r in candidates if r['import_name'] == selected_issue['import_name']
+                      and set(r['tracks']) == set(selected_issue['tracks'])]
+        if len(candidates) != 1:
+            raise ValueError('The selected file review has changed. Reopen Review.')
+    if album_names:
+        selected = {tag._normalize_label(name) for name in album_names}
+        available = {tag._normalize_label(issue.get('album', '')) for issue in candidates}
+        missing = selected - available
+        if missing:
+            raise ValueError("Album absent from the active pending queue: " + ", ".join(sorted(missing)))
+        candidates = [issue for issue in candidates if tag._normalize_label(issue['album']) in selected]
     print(f"Pending album recheck: {len(candidates)} album(s); "
           f"mode={'verify only' if preview_only else 'verify and import'}")
     if not candidates:
@@ -3338,6 +4434,7 @@ def retry_pending_albums(*, preview_only=False, allow_source_cleanup=False):
             # unlike a generic error, interruption must stop the batch.
             stats["deferred"] += 1
             print(f"  Still needs review: {error}")
+            review.show_track_problems(getattr(error, "details", None))
             if not preview_only:
                 try:
                     stable = (current == review_fingerprint(issue))
@@ -3365,7 +4462,13 @@ def retry_pending_albums(*, preview_only=False, allow_source_cleanup=False):
                 break
 
     if not preview_only:
-        finalize_verified_imports(allow_source_cleanup=allow_source_cleanup)
+        if selected_issue is None:
+            finalize_verified_imports(allow_source_cleanup=allow_source_cleanup)
+        elif stats['verified']:
+            current_queue = load_review_queue()
+            selected = next(row for row in current_queue if row['import_name'] == selected_issue['import_name']
+                            and set(row['tracks']) == set(selected_issue['tracks']))
+            finalize_reviewed_album(selected, current_queue, allow_source_cleanup=allow_source_cleanup, backup_only=True)
     print("\nPending retry results: " + ", ".join(f"{name}={value}" for name, value in stats.items()))
     if allow_source_cleanup:
         print("Verified, fully accounted source deliveries may now be cleaned; unresolved shared deliveries remain protected.")
@@ -3415,7 +4518,8 @@ def _retire_absent_review_issues(issues):
             active.append(issue)
             continue
         retired.append(deepcopy(issue))
-    if not retired:
+    import mixie_review_session
+    if not retired or mixie_review_session.fresh.get():
         return active
     history_path = _state_path('.retired_reviews.json')
     if history_path.exists():
@@ -3443,7 +4547,8 @@ def _retire_absent_review_issues(issues):
 # Save unresolved albums for review after ingestion
 def save_review_queue(issues):
     destination = _state_path(".needs_review.json")
-    _write_state(destination, {"version": 1, "issues": review._json_safe(issues)})
+    import mixie_review_session
+    _write_state(destination, {"version": 1, "issues": [mixie_review_session.pack(review._json_safe(row)) for row in issues]})
     return destination
 
 
@@ -3464,7 +4569,8 @@ def load_review_queue():
     ):
         raise ValueError("Invalid review queue format.")
 
-    return data["issues"]
+    import mixie_review_session
+    return [mixie_review_session.unpack(row) for row in data["issues"]]
 
 # Ask the user to approve a local album cover
 def _approval_fingerprint(issue):
@@ -3754,7 +4860,7 @@ def choose_metadata_resolution(issue):
 
 # Test a saved review decision without committing to the library
 @_serialized
-def test_review_decision(issue, commit=False):
+def test_review_decision(issue, commit=False, *, check_destinations=False):
     decision = _issue_decisions(issue) or None
     interpretation = issue.get("interpretation")
     if isinstance(interpretation, dict) and interpretation.get("status") == "draft":
@@ -3826,7 +4932,7 @@ def test_review_decision(issue, commit=False):
         with terminal.compact_operation(f"Verifying and importing {album['album']}", root=tag.script_folder):
             receipt = test_album_plan(plan, album, commit=True, auto=True)
     else:
-        receipt = test_album_plan(plan, album, commit=False, auto=False)
+        receipt = test_album_plan(plan, album, commit=False, auto=check_destinations)
 
     if commit:
         if receipt is None:
@@ -3838,15 +4944,28 @@ def test_review_decision(issue, commit=False):
         print("\nReviewed metadata passed working-copy verification.")
         print("Music Library and staged originals remain unchanged.")
 
+    if check_destinations and not commit:
+        return plan.get('_review_keeps_library_tags', [])
     return receipt
 
 # Import a reviewed album, verify archives, and retire its review
 @_serialized
-def finalize_reviewed_album(issue, issues, *, allow_source_cleanup=False):
+def finalize_reviewed_album(issue, issues, *, allow_source_cleanup=False, backup_only=False, report_cleanup=None):
+    _prepare_artist_archives()
     finish_prior_cleanup_before_ingest(allow_source_cleanup=allow_source_cleanup)
     import_first = _import_first_enabled()
     # A restart after a failed archive must not re-identify or import the album.
     already_imported = import_first and is_library_import_verified(issue)
+    if (backup_only and import_first and not already_imported and allow_source_cleanup
+            and not os.path.lexists(Path(tag.staging_folder) / issue['import_name'])
+            and sort._is_sha256(issue.get('source_fingerprint'))):
+        # A resumed cleanup can retire the stage before the review queue write.
+        # Require this review's exact archived occurrence before completing it.
+        import mixie_finalizer
+        already_imported = mixie_finalizer.is_album_finalized(
+            sys.modules[__name__], issue, expected_fingerprint=issue['source_fingerprint'])
+    if backup_only and not already_imported:
+        raise ValueError('Library files or staged tracks changed since import. Rescan this album before retrying its backup.')
     receipt = None if already_imported else test_review_decision(issue, commit=True)
     if not already_imported and receipt is None:
         print("Import cancelled. Album remains in review.")
@@ -3856,21 +4975,45 @@ def finalize_reviewed_album(issue, issues, *, allow_source_cleanup=False):
         if receipt is not None:
             record_library_only_import(issue, receipt)
         import mixie_finalizer
-        _archived, problems = mixie_finalizer.finish_verified_albums(
-            sys.modules[__name__], _queued_album_claims(issues),
-            allow_source_cleanup=allow_source_cleanup)
+        terminal.mixie_events.emit('backup_start', album=issue['album'], tracks=len(issue['tracks']), review=True)
+        terminal.mixie_events.emit('stage', label='Verifying library backup')
+        import mixie_progress
+        with mixie_progress.task(issue['album'],'Album backup'), mixie_finalizer.observed_archives() as proofs:
+            _archived, problems = mixie_finalizer.finish_verified_albums(
+                sys.modules[__name__], _queued_album_claims([issue]),
+                allow_source_cleanup=allow_source_cleanup, selected_only=True)
         for problem in problems:
             print(f'Archive/source retention: {problem}')
         if not mixie_finalizer.is_album_finalized(sys.modules[__name__], issue):
             _mark_archive_pending(issue, '; '.join(problems) or 'finalization proof incomplete')
             save_review_queue(issues)
-            print('Import is verified; review retained until both required archives verify.')
+            print('Import verified. The album remains queued until its library backup verifies.')
+            return False
+        blocking = [p for p in problems if not p.endswith((mixie_finalizer.SHARED_UNRESOLVED,
+                                                           mixie_finalizer.SHARED_UNCLAIMED))]
+        if allow_source_cleanup and blocking:
+            _mark_archive_pending(issue)
+            issue['details']['phase'] = 'source_cleanup'
+            issue['reason'] = 'Library and backups verified. Source cleanup pending. ' + str(blocking[0])
+            save_review_queue(issues)
+            print(issue['reason'])
             return False
         remaining = [entry for entry in issues if entry is not issue]
         save_review_queue(remaining)
         issues[:] = remaining
+        import mixie_release_ownership
+        mixie_release_ownership.consolidate_library(proofs['library_folders'])
         print(f"\nReview completed; import and album archives verified: {issue['album']}")
-        print('Shared/unapproved source cleanup remains safely retained.')
+        if allow_source_cleanup:
+            import mixie_staging
+            if sort.clean_album_layout():
+                mixie_staging.update_browser(existing_only=True)
+            cleanup_note = _review_cleanup_note(issue, problems)
+        else:
+            cleanup_note = 'Inbox and staging retained.'
+        print(cleanup_note)
+        if report_cleanup is not None:
+            report_cleanup(cleanup_note)
         print(f'Remaining pending reviews: {len(issues)}')
         return True
 
@@ -3899,7 +5042,8 @@ def finalize_reviewed_album(issue, issues, *, allow_source_cleanup=False):
     print(f"Remaining pending reviews: {len(issues)}")
     with terminal.compact_operation("Verifying safe cleanup", root=tag.script_folder):
         quarantined = auto_quarantine_archived_completed(
-            originals_zip, library_zip, allow_source_cleanup=allow_source_cleanup
+            originals_zip, library_zip, allow_source_cleanup=allow_source_cleanup,
+            import_name=issue["import_name"]
         )
         auto_purge_verified_quarantines(allow_source_cleanup=allow_source_cleanup)
     if quarantined:
@@ -3910,9 +5054,24 @@ def finalize_reviewed_album(issue, issues, *, allow_source_cleanup=False):
     else:
         print("Unfinished imports remain safely staged.")
 
+    if report_cleanup is not None:
+        errors = getattr(quarantined, 'errors', ())
+        report_cleanup('Source cleanup needs attention. ' + str(errors[0]) if errors else _review_cleanup_note(issue, ()))
     return True
 
-def _choose_album_interpretation(issue, issues):
+
+def _review_cleanup_note(issue, problems):
+    staged = os.path.lexists(Path(tag.staging_folder) / issue['import_name'])
+    if problems:
+        if staged:
+            return 'Shared source retained in Inbox or staging until its other tracks verify.'
+        return 'Album cleared from staging. Shared download retained for the remaining tracks.'
+    if staged:
+        return 'Source cleanup pending. The staged folder is still present.'
+    return 'Album cleared from staging and matching Inbox deliveries retired where present.'
+
+
+def _choose_album_interpretation(issue, issues, *, focus=None):
     """Expose full interpretation review without discarding the original conflict."""
     fingerprint = review_fingerprint(issue)
     working = deepcopy(issue)
@@ -3932,12 +5091,16 @@ def _choose_album_interpretation(issue, issues):
     def checkpoint(snapshot):
         if review_fingerprint(issue) != fingerprint:
             raise ValueError("Source changed while reviewing; fresh approval is required.")
-        fields = ("interpretation", "source_fingerprint", "review_status", "apply_problem")
+        fields = ("chosen_edition", "interpretation", "source_fingerprint", "review_status", "apply_problem")
         previous = {field: deepcopy(issue[field]) for field in fields if field in issue}
         try:
             for field in ("interpretation", "source_fingerprint"):
                 if field in snapshot:
                     issue[field] = deepcopy(snapshot[field])
+            if snapshot.get("chosen_edition"):
+                issue["chosen_edition"] = snapshot["chosen_edition"]
+            elif "release_id" in (snapshot.get("interpretation") or {}):
+                issue.pop("chosen_edition", None)
             interpretation = issue.get("interpretation") or {}
             approved = (interpretation.get("status") == "pending_application"
                         and interpretation.get("user_approved") is True)
@@ -3952,7 +5115,7 @@ def _choose_album_interpretation(issue, issues):
             issue.update(previous)
             raise
 
-    return review.choose_interpretation(working, fingerprint, save=checkpoint)
+    return review.choose_interpretation(working, fingerprint, save=checkpoint, **({"focus": focus} if focus else {}))
 
 
 def _retire_metadata_choices(issue):
@@ -4328,7 +5491,8 @@ def review_queue_menu(issues):
 
                 try:
                     completed = finalize_reviewed_album(
-                        issue, issues
+                        issue, issues, allow_source_cleanup=(issue.get('review_status') == 'reviewed'
+                            and (issue.get('interpretation') or {}).get('user_approved') is True)
                     )
 
                 except (review.AlbumReviewRequired, ProviderUnavailable) as error:
@@ -4452,7 +5616,7 @@ def reusable_review_decisions(key, album, pending_issues):
     return metadata, artwork, tag.validate_manual_metadata(manual)
 
 @_serialized
-def auto_quarantine_archived_completed(originals_zip, library_zip, *, allow_source_cleanup=False):
+def auto_quarantine_archived_completed(originals_zip, library_zip, *, allow_source_cleanup=False, import_name=None):
     """Safely quarantine fully completed imports only with explicit authorization."""
     if type(allow_source_cleanup) is not bool:
         raise ValueError('Source cleanup authorization must be an explicit boolean.')
@@ -4464,6 +5628,8 @@ def auto_quarantine_archived_completed(originals_zip, library_zip, *, allow_sour
         completed = {}
 
         for key, album in tag.group_staged_albums().items():
+            if import_name is not None and key[0] != import_name:
+                continue
             issue = {
                 "import_name": key[0],
                 "album": album["album"],
@@ -4694,7 +5860,7 @@ def verify_archived_purge_candidates():
                 )
 
             for destination, digest in receipt.items():
-                path = Path(destination)
+                path = live_library_path(destination)
 
                 if path.is_symlink() or not path.is_file():
                     raise RuntimeError(
@@ -5236,7 +6402,7 @@ def verify_inbox_purge_candidates():
                 )
 
             for destination, digest in receipt.items():
-                path = Path(destination)
+                path = live_library_path(destination)
                 if path.is_symlink() or not path.is_file():
                     raise RuntimeError(
                         f"Missing library file: {destination}"
@@ -5802,10 +6968,20 @@ def review_manager_menu(issues):
 
 
 def _main(selection=None, *, allow_source_cleanup=False):
+    import mixie_review_session as sessions
+    if selection == '1' and not sessions.fresh.get():
+        with sessions.session(tag.script_folder):
+            return _run_main(selection, allow_source_cleanup=allow_source_cleanup)
+    return _run_main(selection, allow_source_cleanup=allow_source_cleanup)
+
+
+def _run_main(selection=None, *, allow_source_cleanup=False):
     args = [argument for argument in sys.argv[1:] if argument != '--allow-source-cleanup']
-    args = [] if args == ['--auto-ingest'] else args
+    args = [] if args in (['--auto-ingest'], ['--review-pending']) else args
     already_verified = error_count = recorded_count = 0
+    inbox_problems = []
     recorded_keys = set()
+    previous_keys = set()
     cleaned, purged, latest_purged = [], [], []
     preflight_key = None
     target = None
@@ -5837,15 +7013,25 @@ def _main(selection=None, *, allow_source_cleanup=False):
                     # Merely choosing Auto-Ingest never starts cleanup in this case.
                     if not explicitly_authorized_cleanup:
                         raise ValueError("AcoustID client key is not configured; staging, identification and automatic cleanup were not started.")
-                resumed = finish_prior_cleanup_before_ingest(allow_source_cleanup=allow_source_cleanup) or []
+                import mixie_finalizer
+                initial_archive = _prepare_artist_archives()
+                with mixie_finalizer.observed_archives() as prior_proofs:
+                    resumed = finish_prior_cleanup_before_ingest(allow_source_cleanup=allow_source_cleanup) or []
+                cleaned.extend(prior_proofs['quarantined'])
+                purged.extend(prior_proofs['purged'])
                 purged.extend(resumed)
                 error_count += len(getattr(resumed, "errors", []))
                 if not preflight_key:
                     raise ValueError("AcoustID client key is not configured; staging and identification were not started.")
+                import mixie_review_session
+                mixie_review_session.current_choices(sys.modules[__name__])
                 with terminal.compact_operation("Checking and staging Inbox", root=tag.script_folder):
-                    sort.sort_inbox()
+                    staged = sort.stage_for_ingest(organize=_import_first_enabled())
+                    inbox_problems = list(getattr(staged, 'deferred', ()))
             except Exception as error:
                 print(f"Ingest stopped before staging: {error}")
+                terminal.mixie_events.emit('run_summary', newly_archived=0, previously_imported=0,
+                    library_only=0, needs_review=0, errors=error_count + 1, archive_or_staging_error=str(error))
                 _ingest_report(errors=error_count + 1, purged=purged)
                 return
         elif choice == "2":
@@ -5869,6 +7055,7 @@ def _main(selection=None, *, allow_source_cleanup=False):
         elif choice == "5" and _import_first_enabled():
             print('\nVerifying an optional Music Library ZIP backup...')
             try:
+                _prepare_artist_archives()
                 with terminal.compact_operation('Verifying optional library ZIP', root=tag.script_folder):
                     saved = archive.create_verified_zip(sort.music_library_folder, 'MusicLibrary')
                 print(f'Verified library ZIP: {saved}')
@@ -5876,13 +7063,19 @@ def _main(selection=None, *, allow_source_cleanup=False):
             except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
                 print(f'Optional library ZIP deferred: {error}')
             return
-        elif choice == ("6" if _import_first_enabled() else "5"):
+        elif choice == "0":
             print("\nGoodbye!")
             return
 
         else:
             print("\nInvalid option.")
             return
+
+    elif args[:1] == ['--check-pending'] and len(args) > 1:
+        if any(name.startswith('--') or not name.strip() for name in args[1:]):
+            raise ValueError("Supply exact pending album names after --check-pending.")
+        return retry_pending_albums(preview_only=True, allow_source_cleanup=allow_source_cleanup,
+                                    album_names=args[1:])
 
     elif args in (['--retry-pending'], ['--check-pending']):
         if args == ['--check-pending'] and allow_source_cleanup:
@@ -5895,7 +7088,7 @@ def _main(selection=None, *, allow_source_cleanup=False):
 
     # Preserve our existing command-line testing options
     elif "--stage-only" in args:
-        sort.sort_inbox()
+        sort.stage_for_ingest(organize=_import_first_enabled())
         return
     else:
         target = next(
@@ -5914,6 +7107,23 @@ def _main(selection=None, *, allow_source_cleanup=False):
         current = _retire_absent_review_issues(prior)
         if len(current) != len(prior):
             save_review_queue(current)
+        # A saved human decision owns its original set of tracks. Keep that
+        # group intact if a new split would divide it before explicit Apply.
+        protected = {(i.get('import_name'), frozenset(i.get('tracks', ())))
+                     for i in current if _pending_retry_has_user_choices(i)}
+        for key, core in list(albums.items()):
+            if not core.get('split_core'):
+                continue
+            extra_key = (key[0], ('extras', key[1]))
+            tracks = core['tracks'] + albums[extra_key]['tracks']
+            paths = frozenset(str(Path(row['path']).relative_to(tag.staging_folder)) for row in tracks)
+            if (key[0], paths) in protected:
+                albums[key] = {**core, 'tracks': tracks, 'split_core': False}
+                del albums[extra_key]
+    if auto_ingest and _import_first_enabled():
+        import mixie_release_ownership as ownership
+        if ownership.fold_staged(albums,current):
+            albums=tag.group_staged_albums()
     if auto_ingest:
         # Refresh only receipts for albums actually present. Old/changed source
         # and output claims are saved to immutable history, never silently
@@ -5922,7 +7132,6 @@ def _main(selection=None, *, allow_source_cleanup=False):
     # A stage-level duplicate index is built BEFORE any online identification.
     # Stream identity is mandatory; album names are only a cheap candidate filter.
     duplicate_index = None
-    duplicate_plans = {}
     if auto_ingest and _import_first_enabled() and len(albums) > 1:
         import mixie_batch_duplicates
         duplicate_index = mixie_batch_duplicates.BatchDuplicates(albums)
@@ -5933,7 +7142,13 @@ def _main(selection=None, *, allow_source_cleanup=False):
     # reused immediately rather than scanning unrelated albums first.
     ordered_albums = (mixie_batch_duplicates.ordered_deliveries(albums, duplicate_index)
                       if duplicate_index is not None else list(albums.items()))
+    if auto_ingest and _import_first_enabled():
+        from mixie_release_ownership import single
+        ordered_albums.sort(key=lambda pair: single(albums[duplicate_index.source(pair[0]) or pair[0]]
+                                                    if duplicate_index else pair[1]))
     unique_count = len(albums) - (len(duplicate_index.representative) if duplicate_index else 0)
+    if auto_ingest:
+        terminal.mixie_events.emit('run_workload', total=unique_count)
     if auto_ingest and duplicate_index is not None:
         print(terminal.color(f'  Workload: {unique_count} unique album scans; '
                              f'{len(duplicate_index.representative)} exact-audio duplicate deliveries.', 'gold'))
@@ -5953,7 +7168,14 @@ def _main(selection=None, *, allow_source_cleanup=False):
             print("Checking previously verified cleanup transactions...")
             resumed = auto_purge_verified_quarantines(allow_source_cleanup=allow_source_cleanup)
             purged.extend(resumed)
-            _ingest_report(errors=error_count + len(getattr(resumed, "errors", [])), purged=purged)
+            errors = error_count + len(getattr(resumed, "errors", []))
+            summary = {}
+            if initial_archive:
+                _print_archive_layout(initial_archive)
+                summary['artist_zips'] = initial_archive['visible_zips']
+            terminal.mixie_events.emit('run_summary', newly_archived=0, previously_imported=0,
+                library_only=0, needs_review=0, errors=errors, inbox_deferred=inbox_problems, **summary)
+            _ingest_report(errors=errors, purged=purged, inbox_problems=inbox_problems)
         return
 
     completed = {}
@@ -5965,6 +7187,12 @@ def _main(selection=None, *, allow_source_cleanup=False):
     completed_entries = (
         load_completed_reviews() if auto_ingest else {}
     )
+    if auto_ingest and any(album.get('organized') for album in albums.values()):
+        import mixie_fingerprint_copies
+        import mixie_staging
+        pinned_folders = mixie_staging._pinned_albums(mixie_staging.records(), pending_issues)
+    else:
+        pinned_folders = set()
 
 
     duplicate_owners = ({child[0]: owner[0] for child, owner in duplicate_index.representative.items()}
@@ -5992,7 +7220,7 @@ def _main(selection=None, *, allow_source_cleanup=False):
                 print(terminal.color(f"\nAlbum {unique_index}/{unique_count}", "header"))
             else:
                 print(terminal.color(f"\n  DUPLICATE DELIVERY  ·  {album['album']}", "gold"))
-                print("  Verified encoded-audio match; no second online scan or duplicate review.")
+                print("  Verified identical audio samples; no second online scan or duplicate review.")
         if target and album["album"].casefold() != target:
             continue
         if auto_ingest and not (Path(tag.staging_folder) / key[0]).is_dir():
@@ -6009,6 +7237,10 @@ def _main(selection=None, *, allow_source_cleanup=False):
             continue
 
         evidence_fingerprint = None
+        if auto_ingest:
+            if terminal.mixie_events.enabled():
+                album['_event_album_id'] = terminal.mixie_events.album_key(album)
+            terminal.publish_album_snapshot(album)
         try:
             if auto_ingest:
                 source_issue = {
@@ -6030,9 +7262,13 @@ def _main(selection=None, *, allow_source_cleanup=False):
                         f"Previously imported; identification skipped: "
                         f"{album['album']} (archive status checked at finalization)"
                     )
+                    terminal.publish_album_snapshot(album)
+                    terminal.publish_album_result(album, 'already_imported',
+                                                  reason='Archive status checked during finalization')
                     # A currently validated existing import is not unresolved
                     # metadata work, even if its older queue row says so.
                     rescanned.add((source_issue['import_name'], tuple(sorted(source_issue['tracks']))))
+                    previous_keys.add(key)
                     already_verified += 1
                     continue
 
@@ -6051,40 +7287,57 @@ def _main(selection=None, *, allow_source_cleanup=False):
                         # Older advanced approvals also belong in the Apply list.
                         saved_issue["review_status"] = "reviewed"
                         print(f"Saved review awaiting explicit Apply: {album['album']}")
+                        terminal.publish_album_result(album, "awaiting_apply", reason="Approval saved in Review")
                         review_queue.append(deepcopy(saved_issue))
                         continue
+            if auto_ingest and album.get('organized'):
+                prior_issue = _album_issue(album)
+                cache = mixie_fingerprint_copies.prepare(
+                    album, pinned_folders, [i for i in load_review_queue() if i.get('import_name') == key[0]])
+                if cache:
+                    album['_fingerprint_cache'] = cache
+                if len(album['tracks']) != len(prior_issue['tracks']):
+                    rescanned.add((key[0], tuple(sorted(prior_issue['tracks']))))
+                    terminal.publish_album_snapshot(album)
+                    if album.get('_grouped_review_edits'):
+                        retained, = [entry for entry in load_review_queue() if entry.get('import_name') == key[0]
+                                     and set(entry['tracks']) == set(_album_issue(album)['tracks'])]
+                        reason = 'Duplicate copies grouped. Your saved tag edits are ready to review and apply.'
+                        retained['reason'] = reason
+                        review_queue.append(retained)
+                        terminal.publish_album_result(album, 'needs_review', reason=reason)
+                        continue
+            if auto_ingest and _import_first_enabled() and not matched_pending:
+                import mixie_release_ownership as ownership
+                owned=ownership.owned_receipt(sys.modules[__name__],album)
+                if owned is not None:
+                    issue=_album_issue(album)
+                    record_library_only_import(issue,owned)
+                    completed[key]=owned
+                    recorded_keys.add(key)
+                    recorded_count += 1
+                    rescanned.add((key[0],tuple(sorted(issue['tracks']))))
+                    terminal.publish_album_result(album,'already_imported',reason='Recording verified in its album')
+                    print(f"Album copy verified. Archiving standalone delivery: {album['album']}")
+                    continue
             # Bind diagnostics to the payload present BEFORE provider work.
             # A later error cannot authorize evidence for changed source bytes.
             evidence_fingerprint = review_fingerprint(_album_issue(album))
             # Automatic rechecks never replay human choices. Reconciliation keeps
             # unapproved drafts on failure; approved work is applied only by Review.
-            reviewed = None
-            approved_artwork = None
-            approved_manual = None
-            interpretation = None
-            prior_key = duplicate_index.source(key) if duplicate_index else None
-            mapping = (duplicate_index.validated_mapping(key)
-                       if prior_key in duplicate_plans and not (reviewed or approved_artwork or approved_manual or interpretation)
-                       else None)
-            if mapping is not None:
-                import mixie_batch_duplicates
-                terminal.header(f"Scanning: {album['album']}", f"{len(album['tracks'])} tracks")
-                print("  Exact duplicate audio verified; reusing prior album identification.")
-                print("  Rechecking this delivery's metadata, artwork, backup and source manifest.")
-                plan = mixie_batch_duplicates.reuse_verified_plan(
-                    sys.modules[__name__], duplicate_plans[prior_key], album, mapping)
-            else:
-                plan = preview_album(
-                    album, api_key, reviewed_decision=reviewed, artwork_decision=approved_artwork,
-                    manual_fields=approved_manual, interpretation=interpretation,
-                    auto_mode=auto_ingest
-                )
+            plan = preview_album(album, api_key, reviewed_decision=None, artwork_decision=None,
+                                 manual_fields=None, interpretation=None, auto_mode=auto_ingest)
 
             if test_copies or commit or auto_ingest:
                 if auto_ingest:
                     with terminal.compact_operation(f"Verifying and importing {album['album']}", root=tag.script_folder):
+                        import mixie_archive_layout as layout
+                        options = {}
+                        if (_import_first_enabled() and layout.active(archive.backup_folder)
+                                and (plan.get('source_manifest') or {}).get('provenance')):
+                            options['preserve_staged_backup'] = False
                         receipt = test_album_plan(plan, album, commit=True, auto=True,
-                                                  same_batch_receipts=tuple(completed.values()))
+                                                  same_batch_receipts=tuple(completed.values()), **options)
                 else:
                     receipt = test_album_plan(plan, album, commit=commit, auto=False)
 
@@ -6098,30 +7351,33 @@ def _main(selection=None, *, allow_source_cleanup=False):
                         # Important ordering: prove the library first. ZIP creation
                         # never controls whether this import is successful.
                         record_library_only_import(_album_issue(album), receipt)
+                        if album.get('organized'):
+                            pinned_folders.add(key[0])
                         recorded_count += 1
                         recorded_keys.add(key)
                     terminal.show_confirmed_changes(plan.get("_verified_changes", []),
                                                     album=album['album'],
                                                     artist=(plan.get('_batch_common') or {}).get('album_artist'))
                     completed[key] = receipt
-                    # An unmodified, independently verified plan can authorize
-                    # same-run duplicate evidence reuse. The second delivery
-                    # still receives an independent backup and commit receipt.
-                    if (duplicate_index is not None and
-                            plan.get('provenance') in ('independently_verified', 'independently_verified_partial')
-                            and plan.get('interpretation') is None and plan.get('reviewed_decision') is None
-                            and plan.get('artwork_decision') is None and not plan.get('manual_fields')):
-                        duplicate_plans[key] = plan
+                    terminal.publish_album_result(album, 'library_verified',
+                                                  reason='Archive verification follows')
 
         except (Exception, KeyboardInterrupt) as error:
+            if auto_ingest and album.get('organized') and os.path.lexists(
+                    mixie_staging._location().with_name('album-replacement.json')):
+                print("Album regrouping was interrupted. Run Ingest Music again to resume it.")
+                return
             interrupted = isinstance(error, KeyboardInterrupt)
             print(f"\nNeeds review: {album['album']}")
             print("Reason: User interrupted; saving progress for a later retry."
                   if interrupted else f"Reason: {error}")
+            review.show_track_problems(getattr(error, "details", None))
+            terminal.publish_album_result(album, 'needs_review',
+                reason='User interrupted; retry later.' if interrupted else str(error))
 
             details = {"kind": "interrupted"} if interrupted else {}
 
-            if isinstance(error, (review.AlbumReviewRequired, ProviderUnavailable)):
+            if isinstance(error, (review.AlbumReviewRequired, review.LibraryFileConflict, ProviderUnavailable)):
                 details = error.details
             elif isinstance(error, tag.MetadataConflictError):
                 details = {
@@ -6214,17 +7470,26 @@ def _main(selection=None, *, allow_source_cleanup=False):
             sys.stderr.write('  ' + terminal._safe(message) + '\n')
             sys.stderr.flush()
 
-        with terminal.compact_operation('Archiving and finalizing verified albums', root=tag.script_folder):
+        terminal.mixie_events.emit('backup_start', album='', review=False)
+        import mixie_progress
+        with mixie_progress.task(scope='Archive & cleanup'), mixie_finalizer.observed_archives() as proofs, terminal.compact_operation(
+                'Archiving and finalizing verified albums', root=tag.script_folder):
             archived_count, finalization_errors = mixie_finalizer.finish_verified_albums(
                 sys.modules[__name__], albums, duplicate_index,
-                allow_source_cleanup=allow_source_cleanup, progress=_archive_progress)
-        retention_suffix = ('Shared source still has unresolved album(s); '
-                            'verified albums archived independently, full original and staging retained.')
+                allow_source_cleanup=allow_source_cleanup, progress=_archive_progress, selected_only=True)
+        retention_suffix = mixie_finalizer.SHARED_UNRESOLVED
+        cleaned.extend(proofs['quarantined'])
+        purged.extend(proofs['purged'])
+        retained_sources = {n.removesuffix(retention_suffix).removesuffix(': ') for n in finalization_errors
+                            if n.endswith(retention_suffix)}
+        awaiting_cleanup = len((set(cleaned)-set(purged)) | retained_sources)
         error_count += sum(not notice.endswith(retention_suffix) for notice in finalization_errors)
         for notice in finalization_errors:
             print(f'  Archive/cleanup deferred: {notice}')
         if archived_count:
             print(f'  Verified and archived {archived_count} album group(s).')
+        for snapshot in sorted(proofs.get('library_snapshots', ())):
+            print('  Verified Music Library backup: ' + terminal._safe(snapshot))
         if not allow_source_cleanup:
             print('  Source cleanup was not authorized; Inbox and staging remain intact.')
         # If interrupted, keep unprocessed older reviews; otherwise replace
@@ -6237,25 +7502,62 @@ def _main(selection=None, *, allow_source_cleanup=False):
         # historical recovery evidence, NOT fresh Manual Review tasks.
         review_queue = _retire_absent_review_issues(review_queue)
         review_path = save_review_queue(review_queue)
+        if not interrupted:
+            import mixie_release_ownership as ownership
+            ownership.consolidate_library(proofs['library_folders'])
         print(f"\nReview queue saved: {len(review_queue)} album(s)")
         print(f"Review file: {review_path}")
         archive_pending = sum(_archive_pending(entry) for entry in review_queue)
-        finalized_new = sum(mixie_finalizer.is_album_finalized(
-            sys.modules[__name__], _album_issue(albums[key])) for key in recorded_keys)
-        _ingest_report(finalized_new, already_verified,
-                       len(review_queue) - archive_pending,
-                       error_count, cleaned, purged,
-                       verified_library=recorded_count - finalized_new,
+        finalized_new = 0
+        for key in recorded_keys | previous_keys:
+            issued = _album_issue(albums[key])
+            archived = ((issued['import_name'], tuple(sorted(issued['tracks']))) in proofs['archived'] or
+                        mixie_finalizer.is_album_finalized(sys.modules[__name__], issued))
+            retained = next((n for n in finalization_errors if issued['import_name'] in getattr(n, 'album_names', ())
+                             or n.startswith((issued['import_name'] + ':', albums[key]['album'] + ':'))), '')
+            if archived:
+                finalized_new += int(key in recorded_keys)
+                final_state = 'cleanup_pending' if retained else ('completed' if key in recorded_keys else 'previously_archived')
+                reason = retained or 'Tagged library files verified against their backup.'
+            else:
+                final_state = 'archive_pending'
+                reason = retained or 'Verified library output awaits archive proof.'
+            terminal.publish_album_result(albums[key],final_state,reason=reason)
+        import mixie_archive_layout as layout
+        archive_summary = {}
+        try:
+            visible = layout.visible_tree(archive.backup_folder, recovering=True)
+            _print_archive_layout(visible)
+            layout._require_clean(Path(archive.backup_folder), visible)
+            archive_summary['artist_zips'] = visible['visible_zips']
+        except (ValueError, RuntimeError, OSError) as error:
+            error_count += 1
+            archive_summary['archive_or_staging_error'] = str(error)
+            print(f'Archive layout needs attention: {error}')
+        approved_count = sum(entry.get('review_status') == 'reviewed' and not _archive_pending(entry)
+                             for entry in review_queue)
+        pending_count = len(review_queue) - archive_pending - approved_count
+        terminal.mixie_events.emit('run_summary', newly_archived=archived_count,
+            previously_imported=len(previous_keys), library_only=recorded_count-finalized_new,
+            purged=len(set(purged)), quarantined=len(set(cleaned)), awaiting_cleanup=awaiting_cleanup,
+            library_snapshots=sorted(proofs.get('library_snapshots', ())), cleanup_problems=list(finalization_errors), needs_review=pending_count,
+            approved=approved_count, archive_pending=archive_pending, errors=error_count, inbox_deferred=inbox_problems,
+            **archive_summary)
+        _ingest_report(archived_count, already_verified,
+                       pending_count,
+                       error_count, set(cleaned), set(purged), awaiting_cleanup=awaiting_cleanup,
+                       verified_library=archive_pending,
+                       inbox_problems=inbox_problems,
                        provider_waiting=sum(entry.get('details', {}).get('kind') == 'provider_unavailable'
                                             for entry in review_queue))
-        print('Library import successes are independently verified.')
-        print('Completed albums require verified Originals/ and Library/ ZIPs before source cleanup.')
+        print(f'Needs your review: {pending_count} | Approved to apply: {approved_count} | Awaiting backup: {archive_pending}')
+        print('Completed albums have a verified library backup. Original downloads are archived when available.')
         if archive_pending:
             print(f'{archive_pending} import(s) await required album archive verification; no metadata reapproval needed.')
             print('Use Review Manager → Finish / Retry Required Archives, or --finalize-verified.')
         to_review = [entry for entry in review_queue
                      if entry.get('review_status') != 'reviewed' and not _archive_pending(entry)]
-        if to_review:
+        if to_review and os.environ.get("MIXIE_GUI_REVIEW") != "1":
             print(f"\nMIXIE: {len(to_review)} album(s) genuinely need your attention.")
             try:
                 choice = input('Would you like to review them now? (y/N): ').strip().casefold()
@@ -6382,15 +7684,17 @@ def _main(selection=None, *, allow_source_cleanup=False):
         if reviewed_pending_count and not needing_attention:
             print(f"\nMIXIE: {reviewed_pending_count} reviewed album(s) are saved, not applied.")
             print("Use Review Manager → Apply Reviewed Albums when you decide to import them.")
-        if needing_attention:
+        if needing_attention and os.environ.get("MIXIE_GUI_REVIEW") != "1":
             print(
                 f"\nMIXIE: {len(needing_attention)} album(s) "
                 "need your attention."
             )
 
             try:
-                choice = input(
-                    "Would you like to review them now? (y/N): "
+                choice = terminal.review_prompt_with_timeout(
+                    "Would you like to review them now? (y/N): ",
+                    seconds=__import__('mixie_config').load()['review_timeout_seconds'],
+                    reader=input,
                 ).strip().casefold()
             except (KeyboardInterrupt, EOFError):
                 choice = "n"
@@ -6400,19 +7704,93 @@ def _main(selection=None, *, allow_source_cleanup=False):
             else:
                 print("Review postponed. Files remain in staging.")
 
+def _active_review_count():
+    try:
+        issues = load_review_queue()
+        return sum(bool((Path(tag.staging_folder) / row.get('import_name', '')).is_dir())
+                   and row.get('review_status') != 'reviewed'
+                   and not _archive_pending(row) for row in issues)
+    except (OSError, ValueError, TypeError, KeyError):
+        return '?'
+
+
 def _main_choice():
-    terminal.header("Music Manager", "Offline-first music ingestion")
+    terminal.header('Music Manager', 'Offline-first music ingestion')
+    count = _active_review_count()
     if _import_first_enabled():
-        print('1. Ingest Music\n2. Repair Library\n3. Sync Device\n4. Review Pending Albums\n5. Backup Music Library (Optional ZIP)\n6. Exit')
-        return input('\nSelect an option (1-6): ').strip()
-    print("1. Ingest Music\n2. Repair Library\n3. Sync Device\n4. Review Pending Albums\n5. Exit")
-    return input("\nSelect an option (1-5): ").strip()
+        print(f'1. Ingest Music\n2. Repair Library\n3. Sync Device\n4. Review Pending Albums ({count})\n5. Backup Music Library (Optional ZIP)\n6. Settings & Personalization\n7. Diagnostics\n0. Exit')
+        return input('\nSelect an option (0-7): ').strip()
+    print(f'1. Ingest Music\n2. Repair Library\n3. Sync Device\n4. Review Pending Albums ({count})\n5. Settings & Personalization\n6. Diagnostics\n0. Exit')
+    return input('\nSelect an option (0-6): ').strip()
+
+
+def _run_diagnostics():
+    import subprocess
+    root = Path(tag.script_folder)
+    terminal.header('Diagnostics', 'Tests use disposable isolated workspaces')
+    print('1. Quick offline regression tests')
+    print('2. Full offline regression tests')
+    print('0. Return to Main Menu')
+    option = input('Select an option: ').strip()
+    if option not in ('1', '2'):
+        return
+    name = 'run_quick.py' if option == '1' else 'run_isolated.py'
+    runner = root / 'tests' / name
+    if runner.is_symlink() or not runner.is_file():
+        print(f'Diagnostic runner missing or unsafe: {runner}')
+        return
+    result = subprocess.run([sys.executable, '-I', '-B', str(runner)], check=False, cwd=root)
+    print(f'\nDiagnostics finished (exit code {result.returncode}).')
+    print(f'Full output and logs are under {root / ".mixie_logs"}.')
 
 
 def main():
+    if sys.argv[1:2] in (['--repair-archives'], ['--archive-status']):
+        import mixie_archive_layout as layout
+        args = sys.argv[2:]
+        if sys.argv[1] == '--archive-status' and not args:
+            print('Archive folder:', archive.backup_folder)
+            print('Artist ZIP layout active:', bool(layout.active(archive.backup_folder)))
+            _print_archive_layout(layout.visible_tree(archive.backup_folder))
+            return
+        if sys.argv[1] != '--repair-archives' or (args and (len(args) != 2 or args[0] != '--backup-copy')):
+            raise SystemExit('Use --archive-status or --repair-archives [--backup-copy PATH].')
+        try:
+            with ingest_session(archive_maintenance=True):
+                if not _import_first_enabled():
+                    raise ValueError('Archive repair requires the verified-library-first installation.')
+                report = _repair_artist_archives(Path(args[1]) if args else None)
+                _print_archive_layout(report)
+                print(f"Verified {report['zip_inventories_read']} ZIP inventories against archive receipts.")
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, EOFError, zipfile.BadZipFile) as error:
+            raise SystemExit('Archive repair incomplete: ' + str(error)) from None
+        return
+    if sys.argv[1:2] == ['--keep-library-purchase']:
+        if len(sys.argv) != 6:
+            raise ValueError('Use --keep-library-purchase ALBUM FILENAME PURCHASE_SHA256 LIBRARY_RELATIVE_PATH.')
+        with ingest_session():
+            return keep_pending_purchase(*sys.argv[2:])
+    if sys.argv[1:2] == ['--confirm-cue-track']:
+        if len(sys.argv) != 7:
+            raise ValueError('Use --confirm-cue-track ALBUM FILENAME SHA256 HEARD_TITLE FINGERPRINT_TITLE.')
+        with ingest_session():
+            return confirm_pending_cue(*sys.argv[2:])
+    if sys.argv[1:2] == ['--inspect-pending']:
+        return inspect_pending_sources(sys.argv[2:])
+    if sys.argv[1:] == ['--queue-status']:
+        for row in load_review_queue():
+            path = Path(tag.staging_folder) / row['import_name']
+            state = ('archive pending' if _archive_pending(row) else
+                     'approved, awaiting Apply' if row.get('review_status') == 'reviewed' else 'needs review')
+            print(f"{state} | {row.get('album','Unknown album')} | {len(row.get('tracks',()))} tracks | "
+                  + ('staged' if path.is_dir() and not path.is_symlink() else 'source absent'))
+        return
     arguments = [argument for argument in sys.argv[1:] if argument != '--allow-source-cleanup']
     allow_source_cleanup = '--allow-source-cleanup' in sys.argv[1:]
     auto = arguments == ['--auto-ingest']
+    if arguments == ['--review-pending']:
+        with ingest_session():
+            return _main('4', allow_source_cleanup=False)
     if arguments and not auto:
         with ingest_session():
             return _main(None, allow_source_cleanup=allow_source_cleanup)
@@ -6421,10 +7799,27 @@ def main():
     interactive = not auto and sys.stdin.isatty()
     while True:
         selection = '1' if auto else _main_choice()
-        exit_choice = '6' if _import_first_enabled() else '5'
+        import_first = _import_first_enabled()
+        exit_choice = '0'
+        settings_choice = '6' if import_first else '5'
+        diagnostics_choice = '7' if import_first else '6'
         if selection == exit_choice:
             return
-        locked_selections = (None, '1', '4', '5') if _import_first_enabled() else (None, '1', '4')
+        if selection == settings_choice:
+            import mixie_settings
+            with ingest_session():
+                must_restart = mixie_settings.settings_menu()
+            if must_restart or not interactive:
+                if must_restart:
+                    print('Configuration saved. Restart MIXIE to activate the new storage directories.')
+                return
+            continue
+        if selection == diagnostics_choice:
+            _run_diagnostics()
+            if not interactive:
+                return
+            continue
+        locked_selections = (None, '1', '4', '5') if import_first else (None, '1', '4')
         try:
             if selection in locked_selections:
                 with ingest_session():

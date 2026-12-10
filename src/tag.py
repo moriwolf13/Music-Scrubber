@@ -1,13 +1,11 @@
 from pathlib import Path
-from mutagen import File
+from mutagen import File, MutagenError
 import constants
-from mutagen.flac import FLAC
 from mutagen.oggvorbis import OggVorbis
 from mutagen.oggopus import OggOpus
 from mutagen.mp3 import MP3
 from mutagen.wave import WAVE
 from mutagen.aiff import AIFF
-from mutagen.id3 import ID3, TIT2, TPE1, TPE2, TALB, TCON, TDRC, TRCK, TPOS
 from mutagen.easymp4 import EasyMP4
 import os
 import re
@@ -23,8 +21,9 @@ from mutagen.id3 import ID3, TIT2, TPE1, TPE2, TALB, TCON, TDRC, TRCK, TPOS, API
 
 # Locate MIXIE's script directory & music library (one directory above)
 script_folder = Path(__file__).resolve().parent.parent
+import mixie_config
 staging_folder = script_folder / constants.staging_folder_name
-library_folder = script_folder.parent / constants.library_folder_name
+library_folder = mixie_config.storage_paths()["music_library"]
 
 # Start Function Block
 # --------------------
@@ -164,6 +163,8 @@ def _metadata_from_audio(track_path, audio):
         "artist": values("artist"),
         "album_artist": values("albumartist"),
         "album": values("album"),
+        **({"local_release_id": values("musicbrainz_albumid")} if values("musicbrainz_albumid") else {}),
+        **({"catalog_number": values("catalognumber")} if values("catalognumber") else {}),
         "title": values("title"),
         "track_number": values("tracknumber"),
         "track_total": tuple(
@@ -184,11 +185,22 @@ def _metadata_from_audio(track_path, audio):
     }
 
 
-def _scan_music_paths(scan_folder):
+def _scan_music_paths(scan_folder, *, _restaging=False):
     scan_folder = Path(scan_folder)
     if any(part.startswith(".mixie-pending-") for part in scan_folder.parts):
         return
     staging_root = Path(os.path.abspath(staging_folder))
+    import mixie_staging
+    organized = mixie_staging.records() if Path(scan_folder).absolute().is_relative_to(staging_root) else {}
+    if Path(scan_folder).absolute().is_relative_to(staging_root) and any(
+            os.path.lexists(mixie_staging._location().with_name(journal))
+            for journal in ('source-relocation.json','stage-intake.json')):
+        raise RuntimeError('Staging was interrupted. Run --stage-only to finish moving the verified source.')
+    if (not _restaging and Path(scan_folder).absolute().is_relative_to(staging_root)
+            and os.path.lexists(mixie_staging._location().with_name('album-replacement.json'))):
+        raise RuntimeError('Staging was interrupted. Run --stage-only to finish regrouping the album.')
+    replaced = {n for p in organized.values() if not p.get('direct') for n in p['transactions']}
+    direct_views = {n for n, p in organized.items() if p.get('direct')}
     checked_stages = {}
 
     def include_stage(path):
@@ -200,7 +212,9 @@ def _scan_music_paths(scan_folder):
             return True
         import sort
         name = relative.parts[0]
-        if ("--mixie-" not in name and not os.path.lexists(sort._provenance_path(name))
+        if name in replaced or name in direct_views:
+            return False
+        if (name not in organized and "--mixie-" not in name and not os.path.lexists(sort._provenance_path(name))
                 and not os.path.lexists(sort._legacy_adoption_path(name))):
             return True  # Unadopted legacy tracks remain visible for conservative review.
         stage = staging_root / name
@@ -215,23 +229,32 @@ def _scan_music_paths(scan_folder):
     for folder, directories, filenames in os.walk(scan_folder, followlinks=False):
         directories[:] = [
             name for name in directories
-            if not name.startswith(".mixie-pending-") and include_stage(Path(folder) / name)
+            if not name.startswith(".mixie-pending-") and not (Path(folder)/name).is_symlink()
+            and include_stage(Path(folder) / name)
         ]
         for name in filenames:
             path = Path(folder) / name
-            if path.suffix.lower() in constants.music_file_types and path.is_file():
+            if path.suffix.lower() in constants.music_file_types and not path.is_symlink() and path.is_file():
                 yield path
 
 
 # Scan a folder and group music files by album
-def scan_albums(scan_folder):
+def scan_albums(scan_folder, *, _restaging=False):
     albums = {}
-    for track_path in _scan_music_paths(scan_folder):
+    for track_path in (_scan_music_paths(scan_folder, _restaging=True) if _restaging else _scan_music_paths(scan_folder)):
         # Read the existing metadata
-        track_data = read_track_metadata(track_path)
+        try:
+            track_data = read_track_metadata(track_path)
+        except (MutagenError, OSError, ValueError) as error:
+            track_data = None
+            print(f"Could not read tags for {track_path.name}: {error}")
         if track_data is None:
-            print(f"Could not read tags: {track_path.name}")
-            continue
+            # Keep a distinct review claim so a damaged sibling cannot
+            # disappear from the source inventory or stop unrelated albums.
+            track_data = {field: () for field in ("artist", "album_artist", "album", "title", "track_number",
+                          "track_total", "disc_number", "disc_total", "genre", "date")}
+            track_data.update(path=track_path, has_tags=False, unreadable=True,
+                              track_total_sources={}, disc_total_sources={})
 
         # Group tracks by their album folder
         album_folder = track_path.parent
@@ -241,15 +264,24 @@ def scan_albums(scan_folder):
     return albums
 
 # Group staged tracks by import and album, across disc folders
-def group_staged_albums():
-    folders = scan_albums(staging_folder)
+def group_staged_albums(*, _restaging=False):
+    import mixie_staging
+    organized = mixie_staging.records()
+    folders = scan_albums(staging_folder, _restaging=True) if _restaging else scan_albums(staging_folder)
     albums = {}
     for folder, tracks in folders.items():
         relative = folder.relative_to(staging_folder)
         import_name = relative.parts[0] if relative.parts else "."
         for track in tracks:
             album_tags = track["album"]
-            if album_tags and album_tags[0].strip():
+            plan = organized.get(import_name)
+            if plan is not None:
+                album_name = plan["album"]
+                album_key = " ".join(album_name.casefold().split())
+                if plan.get("unfiled"):
+                    leaf = track["path"].relative_to(staging_folder/import_name).as_posix()
+                    album_key = ("unfiled", plan["unfiled"][leaf])
+            elif album_tags and album_tags[0].strip():
                 album_name = album_tags[0].strip()
                 album_key = " ".join(album_name.casefold().split())
             else:
@@ -260,10 +292,72 @@ def group_staged_albums():
                 albums[key] = {
                     "album": album_name,
                     "folder": folder,
+                    **({"organized": True, "provisional_album": plan["provisional"]} if plan else {}),
+                    **({"tag_grouped": True} if plan and plan.get("tag_grouped") else {}),
                     "tracks": [],
                 }
             albums[key]["tracks"].append(track)
-    return albums
+    if organized and not _restaging:
+        from mixie_release_ownership import separate_delivery_tracks
+        for key, album in list(albums.items()):
+            plan = organized.get(key[0])
+            if not plan or len(plan['transactions']) < 2 or plan.get('unfiled'):
+                continue
+            groups = separate_delivery_tracks(album, plan)
+            if not groups:
+                continue
+            import mixie
+            pins = [set(q['tracks']) for q in mixie.load_review_queue()
+                    if q.get('import_name') == key[0] and (mixie._pending_retry_has_user_choices(q)
+                         or q.get('interpretation') or q.get('chosen_edition'))]
+            pins.extend(set(entry['tracks']) for entry in mixie._verified_imports().values()
+                        if entry.get('source_manifest', {}).get('provenance') == plan)
+            paths = [{r['path'].relative_to(staging_folder).as_posix() for r in group} for group in groups]
+            if any(not any(pin <= owned for owned in paths) for pin in pins):
+                continue
+            del albums[key]
+            for group, owned in zip(groups, paths):
+                albums[key[0], ('delivery', min(owned))] = {**album, 'tracks': group}
+    if organized:
+        albums = dict(sorted(albums.items(), key=lambda p: (p[1]["album"].casefold(), p[0][0])))
+    return _split_delivered_extras(albums)
+
+
+def _split_delivered_extras(albums):
+    """Partition a complete numbered core and separately labelled bonus material.
+
+    Keep the original tracks, import_name and physical delivery. Ambiguous
+    extras form their own review claim. Only a disjoint, complete 1..N core
+    with consistent N is eligible; same-number collisions never choose a winner.
+    """
+    result = {}
+    for key, album in albums.items():
+        if album.get("tag_grouped"):
+            # Construct the representative tracklist for the entire tagged album
+            # before any edition or bonus-track interpretation.
+            result[key] = album
+            continue
+        rows = album["tracks"]
+        extra = []
+        for row in rows:
+            parents = Path(row["path"]).relative_to(staging_folder / key[0]).parts[:-1]
+            title = " ".join(row.get("title") or ())
+            if (any(re.fullmatch(r"extras?|bonus(?: tracks?)?|singles?", part, re.I) for part in parents)
+                    or any(re.search(r"\s(?:\(single\)|[-–—]\s*single)$", label, re.I)
+                           for label in (title, Path(row["path"]).stem))):
+                extra.append(row)
+        core = [r for r in rows if r not in extra]
+        totals = [get_track_totals(r) for r in core]
+        if (not extra or len(core) < 2 or not validate_track_sequence(core)
+                or any(t != {len(core)} for t in totals)
+                or any(parse_disc_number(r["disc_number"])[0] not in (None, 1) for r in core)):
+            result[key] = album
+            continue
+        result[key] = {**album, "tracks": core, "folder": Path(core[0]["path"]).parent, "split_core": True}
+        extra_key = (key[0], ("extras", key[1]))
+        result[extra_key] = {**album, "tracks": extra, "folder": Path(extra[0]["path"]).parent,
+                             "source_extra": True}
+    return result
 
 # Discover albums already present in the Music Library
 def group_library_albums():
@@ -640,15 +734,15 @@ def remove_uncertain_genre_on_copy(path, working_root):
     """
     path = _require_working_copy(path, working_root)
     audio = File(path)
-    if not isinstance(audio, (MP3, FLAC)):
+    if not isinstance(audio, (MP3, WAVE, AIFF, FLAC)):
         raise ValueError("Unsupported audio format for uncertain genre cleanup.")
-    if isinstance(audio, MP3) and audio.tags is not None and not isinstance(audio.tags, ID3):
+    if isinstance(audio, (MP3, WAVE, AIFF)) and audio.tags is not None and not isinstance(audio.tags, ID3):
         raise ValueError("Invalid ID3 tags.")
 
     def genre_state(container):
         if container.tags is None:
             return (), False, False
-        if isinstance(container, MP3):
+        if isinstance(container, (MP3, WAVE, AIFF)):
             frames = container.tags.getall("TCON")
             # Decoded genres resolve numeric IDs but hide blank raw entries.
             values = tuple(value for frame in frames for value in frame.genres)
@@ -660,7 +754,7 @@ def remove_uncertain_genre_on_copy(path, working_root):
     retained = tuple(value for value in current if not is_uncertain_genre(value))
     changed = present and (retained != current or not retained or raw_placeholders)
     if changed and audio.tags is not None:
-        if isinstance(audio, MP3):
+        if isinstance(audio, (MP3, WAVE, AIFF)):
             if retained:
                 frame = audio.tags.getall("TCON")[0]
                 frame.genres = list(retained)
@@ -675,7 +769,7 @@ def remove_uncertain_genre_on_copy(path, working_root):
 
     saved = File(path)
     if (not isinstance(saved, type(audio))
-            or (isinstance(saved, MP3) and saved.tags is not None and not isinstance(saved.tags, ID3))):
+            or (isinstance(saved, (MP3, WAVE, AIFF)) and saved.tags is not None and not isinstance(saved.tags, ID3))):
         raise RuntimeError("Working-copy uncertain genre cleanup failed verification.")
     saved_values, saved_present, saved_placeholders = genre_state(saved)
     if saved_values != retained or saved_present != bool(retained) or saved_placeholders:
@@ -684,6 +778,38 @@ def remove_uncertain_genre_on_copy(path, working_root):
 
 
 # Replace a reviewed text field on a temporary working copy only
+
+def set_unknown_genre_on_copy(path, working_folder):
+    """Tag an otherwise unclassified, verified working copy as Unknown.
+
+    This is a user-preferred display fallback, NOT MusicBrainz evidence. It
+    may never operate on staged originals, and never replaces a real genre.
+    """
+    path = _require_working_copy(path, working_folder)
+    original = read_track_metadata(path)
+    if original is None:
+        raise ValueError("Cannot read working-copy metadata for genre fallback.")
+    if any(not is_uncertain_genre(value) for value in original["genre"]):
+        return 0
+    if original["genre"] == ("Unknown",):
+        return 0
+    family = get_tag_family(path)
+    if family not in {"vorbis", "id3", "mp4"}:
+        raise ValueError("Unsupported genre fallback format.")
+    audio = File(path, easy=True)
+    if audio is None or audio.tags is None:
+        raise ValueError("Missing editable working-copy metadata.")
+    if isinstance(audio.tags, ID3):
+        audio.tags.setall("TCON", [TCON(encoding=3, text=["Unknown"])])
+    else:
+        audio["genre"] = ["Unknown"]
+    audio.save()
+    saved = read_track_metadata(path)
+    if saved is None or saved["genre"] != ("Unknown",):
+        raise RuntimeError("Unknown genre fallback failed verification.")
+    return 1
+
+
 def replace_reviewed_text_on_copy(track_path, working_folder, field, value):
     track_path = _require_working_copy(track_path, working_folder)
 
@@ -766,6 +892,45 @@ def replace_reviewed_text_on_copy(track_path, working_folder, field, value):
 
     return 1
 
+def preserve_or_fill_cover(source, target, working_folder, artwork):
+    """Check the staged picture inventory, and append one front only if missing."""
+    import mixie_artwork as art
+    target = _require_working_copy(target, working_folder)
+    original, working = File(source), File(target)
+    before = art.picture_inventory(original)
+    if art.picture_inventory(working) != before:
+        raise RuntimeError(f'Embedded pictures changed while updating tags on {target.name}.')
+    if art.cover_frames(art.pictures(original)):
+        return False
+    data, mime = art.normalized_image(artwork['data'])
+    if data != artwork['data'] or mime != artwork['mime']:
+        raise ValueError('The selected front cover differs from the verified image.')
+    if isinstance(working, FLAC):
+        front = Picture()
+        front.type, front.mime, front.data = 3, mime, data
+        working.add_picture(front)
+    elif isinstance(working, (MP3, WAVE, AIFF)) and isinstance(_editable_tags(working), ID3):
+        desc = 'MIXIE Front Cover'
+        used = {p.desc for p in art.pictures(working)}
+        while desc in used:
+            desc += ' (front)'
+        working.tags.add(APIC(encoding=3, mime=mime, type=3, desc=desc, data=data))
+    else:
+        raise ValueError(f'Unsupported cover format for {target.name}.')
+    working.save()
+    saved = File(target)
+    fronts = art.cover_frames(art.pictures(saved))
+    if len(fronts) != 1 or fronts[0].type != 3 or fronts[0].mime != mime or fronts[0].data != data:
+        raise RuntimeError(f'New front cover failed readback on {target.name}.')
+    # Compare every previous descriptor and its exact image bytes.
+    from collections import Counter
+    difference = Counter(art.picture_inventory(saved))
+    difference.subtract(before)
+    if any(n < 0 for n in difference.values()) or sum(difference.values()) != 1:
+        raise RuntimeError(f'Adding a front cover changed another image on {target.name}.')
+    return True
+
+
 # Replace front artwork only on a temporary working copy
 def replace_reviewed_front_art_on_copy(track_path, working_folder, artwork):
     track_path = _require_working_copy(track_path, working_folder)
@@ -801,7 +966,7 @@ def replace_reviewed_front_art_on_copy(track_path, working_folder, artwork):
         front.data = data
         audio.add_picture(front)
 
-    elif isinstance(audio, MP3):
+    elif isinstance(audio, (MP3, WAVE, AIFF)):
         if not isinstance(_editable_tags(audio), ID3):
             raise ValueError("Invalid ID3 tags.")
 
@@ -833,7 +998,7 @@ def replace_reviewed_front_art_on_copy(track_path, working_folder, artwork):
 
     if isinstance(saved, FLAC):
         pictures = saved.pictures
-    elif isinstance(saved, MP3) and isinstance(saved.tags, ID3):
+    elif isinstance(saved, (MP3, WAVE, AIFF)) and isinstance(saved.tags, ID3):
         pictures = saved.tags.getall("APIC")
     else:
         raise RuntimeError("Cannot reopen working-copy artwork for verification.")
@@ -853,7 +1018,7 @@ def replace_reviewed_front_art_on_copy(track_path, working_folder, artwork):
 def embed_front_art(track_path, artwork):
     track_path = _require_working_copy(track_path)
     audio = File(track_path)
-    if isinstance(audio, MP3):
+    if isinstance(audio, (MP3, WAVE, AIFF)):
         if not isinstance(_editable_tags(audio), ID3):
             raise ValueError("Invalid ID3 tags.")
         if audio.tags.getall("APIC"):
@@ -1251,6 +1416,8 @@ def apply_verified_identity_on_copy(track_path, working_folder, identity, *, aut
         current = metadata[field]
         expected = identity[field]
         if len(current) == 1 and _normalize_label(current[0]) == _normalize_label(expected):
+            if field == 'artist' and (authoritative_release or identity['user_approved']) and current[0] != expected:
+                changes.append((field,expected))
             continue
         if (field == "artist" and any(value.strip() for value in current)
                 and not identity["user_approved"] and not authoritative_release):
@@ -1330,7 +1497,8 @@ def _numbering_agrees(metadata, field, expected, allowed_totals):
 
 
 # Preview numbering corrections corroborated by the full release tracklist
-def propose_release_numbering(matched, release_tracks, reviewed_decision=None, *, allow_partial=False, independently_verified=False):
+def propose_release_numbering(matched, release_tracks, reviewed_decision=None, *, allow_partial=False,
+                              independently_verified=False, independently_verified_totals=False):
     """Fill missing numbering, or propose an exact user-reviewed replacement.
 
     The default requires complete coverage. Only pass allow_partial=True after
@@ -1352,6 +1520,8 @@ def propose_release_numbering(matched, release_tracks, reviewed_decision=None, *
         raise ValueError("allow_partial must be a literal boolean backed by explicit review.")
     if type(independently_verified) is not bool:
         raise ValueError("independently_verified must be a literal boolean.")
+    if type(independently_verified_totals) is not bool:
+        raise ValueError("independently_verified_totals must be a literal boolean.")
     if independently_verified and reviewed_decision is not None:
         raise ValueError("Independent numbering and saved user numbering decisions cannot be mixed.")
     positions = [(str(t["disc"]), str(t["number"])) for t in release_tracks]
@@ -1420,7 +1590,8 @@ def propose_release_numbering(matched, release_tracks, reviewed_decision=None, *
                     continue
                 key = (path.resolve(), field)
                 decision = indexed.get(key)
-                if decision is None and not independently_verified:
+                total_authority = field == "track_total" and independently_verified_totals
+                if decision is None and not (independently_verified or total_authority):
                     raise MetadataConflictError(field, path, existing, expected)
                 if decision is not None:
                     if (decision["existing_value"] != existing
@@ -1727,6 +1898,10 @@ def propose_common_metadata(
             })
     return proposals
 
+_NUMBERING_AUTHORITIES = ("user_approved", "verified_release_position", "source_single_rebase",
+                          "cue_position", "edition_position", "local_track_total")
+
+
 def _prepare_reviewed_numbering(metadata, corrections):
     updates = {}
     for correction in corrections:
@@ -1734,10 +1909,24 @@ def _prepare_reviewed_numbering(metadata, corrections):
         if field not in _NUMBERING_FIELDS or field in updates:
             raise ValueError("Invalid or duplicate numbering correction.")
         existing = _numbering_existing(metadata, field)
-        if (correction.get("user_approved") is True or
-                correction.get("verified_release_position") is True) and "previous" in correction:
-            if correction.get("user_approved") is True and correction.get("verified_release_position") is True:
+        authorities = [key for key in _NUMBERING_AUTHORITIES if correction.get(key) is True]
+        if authorities and "previous" in correction:
+            if len(authorities) != 1:
                 raise ValueError("Numbering replacement has ambiguous provenance.")
+            if correction.get('local_track_total') is True:
+                count = _positive_number(correction['value'])
+                if (correction.get('source') != 'complete_local_sequence' or field != 'track_total'
+                        or count < 3 or any(not v.isdecimal() or not 1 <= int(v) <= count for v in existing)):
+                    raise ValueError('Local totals require a continuous disc covering the earlier counts.')
+            if correction.get('edition_position') is True and correction.get('source') != 'complete_named_edition':
+                raise ValueError('Edition numbering needs a verified named-release tracklist.')
+            if correction.get('cue_position') is True and correction.get('source') != 'complete_source_cue':
+                raise ValueError('Cue numbering has no verified source sheet.')
+            if correction.get("source_single_rebase") is True and (
+                    correction.get("source") != "coherent_source_album" or
+                    field not in ("track_number", "track_total") or
+                    _positive_number(correction["value"]) != 1):
+                raise ValueError("Source single rebase is not a supported numbering correction.")
             snapshot = {name: _numbering_existing(metadata, name) for name in _NUMBERING_FIELDS}
             if (correction.get("numbering_snapshot") != snapshot
                     or not existing or correction["previous"] != existing):
@@ -1852,7 +2041,7 @@ def apply_corrections(proposals, approved=False):
     reviewed_tracks = set()
     for track_path, corrections in grouped.items():
         if any(field in _NUMBERING_FIELDS and
-               (correction.get("user_approved") is True or correction.get("verified_release_position") is True)
+               any(correction.get(key) is True for key in _NUMBERING_AUTHORITIES)
                and "previous" in correction for field, correction in corrections.items()):
             metadata = read_track_metadata(track_path)
             if metadata is None:

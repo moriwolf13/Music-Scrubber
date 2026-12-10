@@ -1,6 +1,6 @@
 """Ephemeral, same-run duplicate audio recognition for verified automatic imports.
 
-Identical *encoded audio* is the only authority for reuse; similar names,
+Identical decoded audio is the only authority for reuse; similar names,
 acoustic fingerprints, albums, or release metadata cannot establish it.
 No source, original receipt, archive, or library file is changed here. Each
 source gets an independent staged snapshot and ordinary commit/receipt path.
@@ -8,6 +8,9 @@ source gets an independent staged snapshot and ordinary commit/receipt path.
 from __future__ import annotations
 
 from collections import defaultdict, Counter
+from mutagen import File
+import re
+import subprocess
 from copy import deepcopy
 from pathlib import Path
 
@@ -20,26 +23,44 @@ def _album_key(album):
     """A cheap candidate filter, never an assertion of duplicate identity."""
     tracks = album.get('tracks') or []
     name = ' '.join(str(album.get('album') or '').casefold().split())
-    if not name or name in {'unknown album', 'unknown', 'untitled'} or len(tracks) < 2:
+    if not name or name in {'unknown album', 'unknown', 'untitled'} or not tracks:
         return None
-    extensions = tuple(sorted(Path(row['path']).suffix.casefold() for row in tracks))
-    return name, len(tracks), extensions
+    editions=tuple(sorted({r for t in tracks for r in t.get('local_release_id',())}))
+    catalogs=tuple(sorted({r for t in tracks for r in t.get('catalog_number',())}))
+    return name, len(tracks), editions, catalogs
 
 
-def _similar_credits(left, right):
-    """Refuse to reuse record-level evidence over materially different claims."""
-    for field in ('title', 'artist', 'album'):
-        l, r = left.get(field) or (), right.get(field) or ()
-        if l and r and tuple(tag._normalize_label(str(v)) for v in l) != tuple(
-                tag._normalize_label(str(v)) for v in r):
-            return False
-    return True
+def _decoded_signature(path):
+    """Exact native-rate decoded samples; compare channel layout and rate too.
+
+    A double represents every supported integer PCM sample and native float
+    sample exactly. Never resample or truncate samples to make copies agree.
+    """
+    args = ['-v', 'error', '-protocol_whitelist', 'file,pipe']
+    item = File(path)
+    if item is None:
+        raise ValueError('Unknown audio format.')
+    info = item.info
+    rate, channels = info.sample_rate, info.channels
+    layout = {1: 'mono', 2: 'stereo'}.get(channels)
+    if not layout or rate <= 0:
+        raise ValueError('Multichannel order is not established for duplicate comparison.')
+    output = subprocess.run(['ffmpeg', '-nostdin', *args, '-xerror', '-i', str(path), '-map', '0:a:0',
+                             '-c:a', 'pcm_f64le', '-f', 'hash', '-hash', 'sha256', '-'],
+                            capture_output=True, check=True, timeout=180)
+    digest = re.fullmatch(rb'SHA256=([a-fA-F0-9]{64})\s*', output.stdout)
+    if not digest:
+        raise ValueError('Invalid decoded audio checksum.')
+    lossless = type(item).__name__ in ('FLAC', 'AIFF') or getattr(info, 'audio_format', None) in (1, 3)
+    bits = getattr(info, 'bits_per_sample', 0)
+    quality = (int(lossless), bits, 0 if lossless else getattr(info, 'bitrate', 0))
+    return (rate, channels, layout, digest[1]), quality
 
 
 class BatchDuplicates:
     """Recognize staged repeat deliveries before any AcoustID/MusicBrainz scan.
 
-    Only buckets with same normalized album name, count and formats are
+    Only buckets with the same normalized album name and track count are
     examined. Exact stream digests are expensive enough to avoid for all
     other albums but vastly cheaper than per-recording online identification.
     """
@@ -51,7 +72,10 @@ class BatchDuplicates:
 
     def _index(self, albums):
         groups = defaultdict(list)
+        delivery_counts = Counter(key[0] for key in albums)
         for key, album in albums.items():
+            if album.get('organized') or delivery_counts[key[0]] != 1:
+                continue  # An album receipt may not stand in for another sibling.
             candidate = _album_key(album)
             if candidate is not None:
                 groups[candidate].append((key, album))
@@ -66,49 +90,39 @@ class BatchDuplicates:
             group.sort(key=lambda item: (-local_quality(item), str(item[0])))
             if len(group) < 2:
                 continue
-            signatures = {}
+            signatures = defaultdict(list)
             for key, album in group:
                 try:
-                    pairs = []
-                    hashes = {}
+                    pairs, hashes, fidelity = {}, {}, []
                     for row in album['tracks']:
                         path = Path(row['path']).absolute()
                         if path.is_symlink() or not path.is_file():
                             raise ValueError('Unsafe staged duplicate candidate.')
                         before = sort.file_checksum(path)
-                        # Content identity, not a metadata- or artwork-dependent file SHA.
-                        format_signature, content_hash = mixie_library_merge._stream_digest(path)
-                        if sort.file_checksum(path) != before:
-                            raise RuntimeError('Staged duplicate candidate changed during inspection.')
-                        stream = (format_signature, content_hash.hex())
-                        pairs.append((stream, path, row))
+                        signature, quality = _decoded_signature(path)
+                        if signature in pairs or sort.file_checksum(path) != before:
+                            raise ValueError('Audio stream changed or is not unique in this album.')
+                        pairs[signature] = path
                         hashes[path] = before
-                    # Ambiguous same-stream tracks cannot be reliably re-mapped.
-                    if len({item[0] for item in pairs}) != len(pairs):
-                        continue
-                    signature = tuple(sorted(item[0] for item in pairs))
-                    compatible = None
-                    for owner, earlier in signatures.get(signature, []):
-                        earlier_by_digest = {item[0]: item for item in earlier}
-                        mapping = {earlier_by_digest[item[0]][1]: item[1] for item in pairs}
-                        # A tag disagreement is not a different recording when
-                        # the encoded streams are byte-identical. Selected
-                        # metadata will come only from verified release evidence.
-                        compatible = (owner, earlier, mapping)
-                        break
-                    if compatible is None:
-                        signatures.setdefault(signature, []).append((key, pairs))
-                        self.snapshots[key] = hashes
-                    else:
-                        owner, earlier, mapping = compatible
-                        self.representative[key] = owner
-                        self.mappings[key] = mapping
-                        self.snapshots[key] = hashes
-                        self.snapshots.setdefault(owner, {item[1]: sort.file_checksum(item[1]) for item in earlier})
-                except (OSError, ValueError, RuntimeError, TypeError):
-                    # Optional optimization fails closed: ordinary ingest still
-                    # identifies and validates the album independently.
+                        fidelity.append(quality)
+                    signatures[tuple(sorted(pairs))].append((sorted(fidelity), local_quality((key, album)),
+                                                             key, pairs, hashes))
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError):
+                    continue  # An unproved equivalence goes through normal identification.
+            for candidates in signatures.values():
+                if len(candidates) < 2:
                     continue
+                # The initial stable order breaks quality ties reproducibly.
+                candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                _, _, owner, first, first_hashes = candidates[0]
+                self.snapshots[owner] = first_hashes
+                for _, _, key, pairs, hashes in candidates[1:]:
+                    if owner[0] == key[0]:
+                        # Separate claims in a single physical import need their own receipts.
+                        continue
+                    self.representative[key] = owner
+                    self.mappings[key] = {first[sig]: path for sig, path in pairs.items()}
+                    self.snapshots[key] = hashes
 
     def source(self, key):
         return self.representative.get(key)

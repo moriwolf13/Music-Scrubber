@@ -139,7 +139,7 @@ class AcceptanceTests(WorkspaceCase):
             self.assertEqual(kwargs, {"includes": ["artist-credits", "releases"]})
             return {"recording": deepcopy(self.recordings[identifier])}
         if name == "get_release_by_id" and identifier in self.releases:
-            if kwargs.get("includes") not in (["recordings"], ["artists", "release-groups"], ["release-groups"]):
+            if kwargs.get("includes") not in (["recordings", "artist-credits"], ["artists", "release-groups"], ["release-groups"]):
                 return self.forbidden("MusicBrainz unexpected release includes: " + repr(kwargs))
             return {"release": deepcopy(self.releases[identifier])}
         return self.forbidden(f"MusicBrainz {name}: {identifier}")
@@ -910,15 +910,14 @@ class AcceptanceTests(WorkspaceCase):
         import mixie_review_ui
         delivery, _ = self.partial_delivery("Restarted partial")
         self.run_main()
-        _, _, decision, _ = self.approve(delivery, online=True)
+        issue, queue, decision, _ = self.approve(delivery, online=True)
+        self.assertTrue(mixie_review_ui._finish(mixie, issue, queue))
         calls = len(self.calls)
         self.restart()
-        self.run_main()
         self.assertFalse(any(call[0] in ("fingerprint", "acoustid") for call in self.calls[calls:]))
         self.assertEqual({}, mixie.load_completed_reviews())
         self.assertEqual({}, sort.file_manifest(self.library))
         self.assert_sources_retained(delivery)
-        self.assertIn("Saved review awaiting explicit Apply", self.output)
         issues = mixie.load_review_queue()
         self.assertEqual(decision, issues[0]["interpretation"])
         self.assertEqual("reviewed", issues[0]["review_status"])
@@ -926,9 +925,8 @@ class AcceptanceTests(WorkspaceCase):
             mixie_review_ui._apply(mixie, issues)
         self.output = output.getvalue()
         self.assertFalse(any(call[0] in ("fingerprint", "acoustid") for call in self.calls[calls:]))
-        self.assert_completed_entry(delivery, decision=decision, partial=True)
-        # Metadata approval authorizes import, not destructive source cleanup.
-        self.assert_sources_retained(delivery)
+        entry = self.assert_completed_entry(delivery, decision=decision, partial=True)
+        self.assert_purged(delivery, entry)
         self.assertEqual([], issues)
         self.assertIn("Applied and verified: 1/1", self.output)
 
@@ -981,9 +979,9 @@ class AcceptanceTests(WorkspaceCase):
         self.assertEqual(str(library_zips[0]), row['library']['path'])
         self.assertEqual(_sha(library_zips[0].read_bytes()), row['library']['file_sha256'])
         self.assertEqual(sort.zip_manifest(library_zips[0]), row['library']['entries'])
-        shared = self.backup / 'Originals' / 'Shared'
+        shared = self.backup / 'Originals'
         shared_before = self.storage_identity(shared)
-        journal = shared / 'deliveries' / f'{records[delivery["import_name"]]["object_id"]}.json'
+        journal = self.script / '.mixie_state/archive-v2/deliveries' / f'{records[delivery["import_name"]]["object_id"]}.json'
         journal_bytes = journal.read_bytes()
         with zipfile.ZipFile(library_zips[0]) as library_zip:
             self.assertIsNone(library_zip.testzip())

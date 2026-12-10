@@ -6,6 +6,7 @@ MIXIE separates ingestion, identification, tagging, storage and interactive revi
 
 | Module | Responsibility |
 | --- | --- |
+| `mixie_config.py` and `mixie_settings.py` | Validated local settings, storage directories and theme controls |
 | `sort.py` | Inbox validation, source staging and provenance |
 | `audio.py` | Decode checks and acoustic fingerprint collection |
 | `lookup.py` | MusicBrainz/AcoustID lookup and release comparison |
@@ -40,6 +41,16 @@ Unresolved albums remain available for Manual Review. A shared physical delivery
 - Interrupted source retirement uses a durable journal, preflight checks and recoverable checkpoints.
 - The full original-delivery archive is preserved even when several albums are imported separately.
 
+## Planned DAP Sync
+
+For the HiFi Walker H2 running Rockbox, store every embedded picture in the device copy as JPEG. Convert embedded PNGs and other non-JPEG artwork during export, preserve each picture’s role, and write the corresponding JPEG format in the audio tag (`image/jpeg` where the tag uses MIME types). Reuse compatible JPEGs without re-encoding. The Music Library and its backups are read-only inputs to sync.
+
+To verify this on the H2, sync a track with embedded PNG cover art, read the embedded JPEG back from the device copy, and check that the player displays the cover. Compare the source file’s checksum before and after sync.
+
 ## Runtime files
 
 The hidden JSON ledgers, delivery manifests and recovery journals under `Scrubber` are excluded from Git. They must not be removed or relocated by source-tree maintenance. `docs/stress_test.txt` is a retained test fixture, not a command to run against live music.
+
+## Machine-local configuration
+
+`.mixie-settings.json` is untracked local state. It stores configurable Inbox and Music Library directories, terminal theme colors and the interactive post-ingest review timeout. Directories are resolved at process startup and changing either path requires restarting MIXIE. The configuration menu does not relocate existing music, backups, or recovery records. `.staging` and `.backups` intentionally remain inside the original Scrubber runtime root.

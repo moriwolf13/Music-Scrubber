@@ -346,23 +346,23 @@ class FinalMetadataOutputTests(_ProviderCase):
                 with self.subTest(format=suffix, tracks=size):
                     self.commit(*self.fixture(f'Small verified {size} {suffix}', suffix, sizes=(size,)))
 
-    def test_placeholder_genres_are_removed_from_final_mp3_and_flac_outputs(self):
+    def test_legacy_genre_placeholders_become_clean_unknown_fallback(self):
         for suffix in ('mp3', 'flac'):
             with self.subTest(format=suffix):
                 self.commit(*self.fixture('Placeholder genre ' + suffix, suffix,
-                    genres=['Unknown', ' unCLASSIFIED ', '']), genres=[()] * 3)
+                    genres=['Unknown', ' unCLASSIFIED ', '']), genres=[('Unknown',)] * 3)
 
-    def test_genuinely_missing_genre_reaches_final_outputs_without_unknown(self):
+    def test_genuinely_missing_genre_gets_explicit_unknown_fallback(self):
         for suffix in ('mp3', 'flac'):
             with self.subTest(format=suffix):
                 self.commit(*self.fixture('No genre evidence', suffix, genres=[None] * 3),
-                            genres=[()] * 3)
+                            genres=[('Unknown',)] * 3)
 
-    def test_uncertain_mixed_genre_does_not_force_an_invented_album_value(self):
+    def test_tied_genres_use_one_stable_genre_present_in_the_album(self):
         for suffix in ('mp3', 'flac'):
             with self.subTest(format=suffix):
                 self.commit(*self.fixture('Uncertain genre', suffix, genres=['Rock', 'Pop', None]),
-                            genres=[('Rock',), ('Pop',), ()])
+                            genres=[('Pop',)] * 3)
 
     def test_verified_date_is_not_replaced_by_unsupported_earlier_source_year(self):
         for suffix in ('mp3', 'flac'):
@@ -615,7 +615,7 @@ class UncertainGenreCleanupTests(WorkspaceCase):
     def test_unsupported_audio_is_rejected_without_writing(self):
         working = self.root / '.mixie-work-unsupported-genre'
         working.mkdir()
-        target = make_audio(working / 'source.wav')
+        target = make_audio(working / 'source.ogg')
         digest = sha(target)
         with self.assertRaisesRegex(ValueError, 'Unsupported audio format'):
             tag.remove_uncertain_genre_on_copy(target, working)

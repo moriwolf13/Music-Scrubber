@@ -22,7 +22,7 @@ import time
 from urllib.parse import urlsplit
 
 
-SOURCE_FILES = ("lookup.py", "tag.py", "constants.py", "mixie_terminal.py")
+SOURCE_FILES = ("lookup.py", "tag.py", "constants.py", "mixie_terminal.py", "mixie_events.py")
 MAX_HTTP_CALLS = 40
 MAX_SECONDS = 180
 # Public sample MBIDs obtained from recorded MusicBrainz search responses.
