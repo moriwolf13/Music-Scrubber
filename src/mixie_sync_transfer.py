@@ -1,0 +1,313 @@
+"""Apply a selected Sync preview, using the same exclusive session as ingestion."""
+from __future__ import annotations
+
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import ctypes
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+import uuid
+
+from mixie_sync import DANGER, INCOMING, WRITES, fingerprint, library_identity, policy
+from mixie_sync_devices import digest, identify, inventory, write_state
+from mixie_sync_files import (CHUNK, Entry, checksum, confirm_entry, empty, parent_fd,
+                              remove, roots, scan, stamp)
+from mixie_sync_music import front_cover, part, prepare_copy, read, transform
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Control:
+    def __init__(self):
+        self.running = threading.Event()
+        self.running.set()
+        self.cancel = False
+        self.after_album = False
+
+    def stop(self, after_album=False):
+        self.after_album = after_album
+        self.cancel = not after_album
+        self.running.set()
+
+    def check(self):
+        self.running.wait()
+        if self.cancel:
+            raise Cancelled()
+
+
+@dataclass
+class Report:
+    done: list = field(default_factory=list)
+    errors: list = field(default_factory=list)
+    discovered: dict = field(default_factory=dict)
+    cancelled: bool = False
+    written: int = 0
+    recovered: int = 0
+    free: int | None = None
+
+    def text(self):
+        return '\n'.join([
+            'Stopped' if self.cancelled else 'Finished',
+            f'{len(self.done)} operations completed, {len(self.errors)} failed',
+            f'{self.written:,} bytes written, {self.recovered:,} bytes removed',
+            f'{sum(len(a) for a in self.discovered.values())} tracks copied to Inbox',
+            f'{self.free:,} bytes free' if self.free is not None else 'Device unavailable',
+            *['Failed   ' + text for text in self.errors], *self.done])
+
+
+def require_space(root, minimum, required):
+    if shutil.disk_usage(root).free < minimum + required:
+        raise ValueError('Insufficient space for the transfer and free-space reserve.')
+
+
+def _publish(src, name, dst, target):
+    """Linux no-clobber rename, including FAT filesystems without hard links."""
+    fn = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
+    if fn is None:
+        raise OSError('This system does not support safe no-clobber rename.')
+    if fn(src, os.fsencode(name), dst, os.fsencode(target), 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), target)
+
+
+def _verified_old(a):
+    a.existing.verify()
+    if not a.old_hash or checksum(a.existing.path) != a.old_hash:
+        raise ValueError('The previous device file changed.')
+    a.existing.verify()
+
+
+def _move(device, a):
+    _verified_old(a)
+    with parent_fd(device, a.existing.path.relative_to(device.root)) as (old_fd, old_name):
+        with parent_fd(device, a.target, create=True) as (fd, name):
+            confirm_entry(old_fd, old_name, a.existing)
+            _publish(old_fd, old_name, fd, name)
+    if checksum(device.root / a.target) != a.old_hash:
+        raise ValueError('Moved copy failed verification.')
+    return a.old_hash
+
+
+@contextmanager
+def prepared(plan, action):
+    src = action.source
+    src.verify()
+    if action.kind in INCOMING or action.kind == 'Move':
+        yield src.path
+    elif action.cover or transform(plan.tracks[action.key], plan.options):
+        with tempfile.TemporaryDirectory(prefix='mixie-export-') as folder:
+            path = Path(folder) / Path(action.target).name
+            if action.cover:
+                path.write_bytes(front_cover(src, plan.options))
+            else:
+                shutil.copyfile(src.path, path)
+                prepare_copy(path, plan.tracks[action.key], plan.options)
+            src.verify()
+            yield path
+    else:
+        yield src.path
+
+
+def transfer(device, target, source, a, minimum, control, progress):
+    """Write a unique sibling, flush and reread it before publishing."""
+    size = source.stat().st_size
+    require_space(device.root, minimum, size)
+    with parent_fd(device, target, create=True) as (fd, name):
+        tmp = '.mixie-copy-' + uuid.uuid4().hex + '.tmp'
+        writer = os.open(tmp, os.O_EXCL | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        try:
+            h = hashlib.sha256()
+            count = 0
+            with os.fdopen(writer, 'wb') as out, source.open('rb') as src:
+                while data := src.read(CHUNK):
+                    control.check()
+                    if count % (32 * CHUNK) == 0:
+                        device.verify()
+                        require_space(device.root, minimum, size - count)
+                    h.update(data)
+                    out.write(data)
+                    count += len(data)
+                    progress('Copying', count, size, target)
+                out.flush()
+                os.fsync(out.fileno())
+                expected = os.fstat(out.fileno())
+            if count != size:
+                raise ValueError('Source length changed.')
+            actual = hashlib.sha256()
+            reader = os.open(tmp, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+            with os.fdopen(reader, 'rb') as check:
+                if os.fstat(reader).st_ino != expected.st_ino:
+                    raise ValueError('Temporary copy was replaced.')
+                while data := check.read(CHUNK):
+                    control.check()
+                    actual.update(data)
+                    progress('Verifying', check.tell(), size, target)
+            if h.digest() != actual.digest() or (a.kind in INCOMING and h.hexdigest() != a.old_hash):
+                raise ValueError('Read-back checksum failed.')
+            a.source.verify()
+            device.verify()
+            control.check()
+            require_space(device.root, minimum, 0)
+            if stamp(os.stat(tmp, dir_fd=fd, follow_symlinks=False)) != stamp(expected):
+                raise ValueError('Temporary file changed during verification.')
+            if a.existing:
+                _verified_old(a)
+                confirm_entry(fd, name, a.existing)
+                os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            else:
+                _publish(fd, tmp, fd, name)
+            return h.hexdigest(), size
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+
+
+def _record(plan, action, out_hash, source_hash):
+    path = plan.device.root / action.target
+    entry = Entry(path, stamp(path.lstat()))
+    entry.verify()
+    track = None if action.cover else plan.tracks[action.key]
+    return dict(target=action.target, group=action.group, owned=True, complete=False,
+                src_stamp=fingerprint(action.source, track), source_sha=source_hash,
+                out_stamp=fingerprint(entry, None if action.cover else read(entry)),
+                sha=out_hash, policy=policy(track, plan.options, action.cover))
+
+
+def _validate(plan, indices, confirmed):
+    if not indices <= {i for i, a in enumerate(plan.actions) if a.kind in WRITES}:
+        raise ValueError('Unknown or unavailable operation.')
+    if not confirmed and any(plan.actions[i].kind in DANGER for i in indices):
+        raise ValueError('Confirm replacements or permanent removals first.')
+    if roots(plan.device.root, plan.options) != (plan.library, plan.inbox, plan.device, plan.trash):
+        raise ValueError('Storage settings changed. Preview again.')
+    if inventory(plan.device) != plan.prior:
+        raise ValueError('Another sync ran. Preview again.')
+    if (library_identity(plan.library) != plan.library_id or scan(plan.library) != plan.files
+            or scan(plan.device.root) != plan.remote):
+        raise ValueError('Music changed since preview. Refresh before continuing.')
+    _, deficit, incoming = plan.space(indices)
+    if deficit:
+        raise ValueError('Reduce the selection to keep the free-space reserve.')
+    if incoming:
+        require_space(plan.inbox if plan.inbox.exists() else plan.inbox.parent, 0, incoming)
+
+
+def apply(plan, selection=None, *, confirmed=False, exclusions=None, control=None,
+          progress=lambda *_: None):
+    """Use only indices from the in-memory plan. Never replay persisted operations."""
+    import mixie
+    control = control or Control()
+    indices = set(plan.selection() if selection is None else selection)
+    with mixie.ingest_session():
+        _validate(plan, indices, confirmed)
+        return _apply(plan, indices, exclusions, control, progress)
+
+
+def _apply(plan, indices, exclusions, control, progress):
+    report = Report()
+    device = plan.device
+    opts = plan.options
+    state = dict(plan.prior['files'])
+    state.update(plan.known)
+    blocked = set(plan.excluded if exclusions is None else exclusions) | plan.missing
+    by_album = defaultdict(list)
+    for i in sorted(indices):
+        a = plan.actions[i]
+        if a.kind == 'Trash':
+            control.check()
+            empty(plan.trash, plan.trash_files, control.check)
+            report.done.append('Emptied   ' + a.target)
+            report.recovered += a.amount
+        else:
+            by_album[a.group].append(a)
+    peak, _, incoming = plan.space(indices)
+    if peak:
+        require_space(device.root, plan.minimum, peak)
+    if incoming:
+        plan.inbox.mkdir(exist_ok=True)
+        inbox = identify(plan.inbox)
+    total = sum(map(len, by_album.values()))
+    done = 0
+
+    def persist():
+        write_state(device.key + '.json', dict(files=state, excluded=sorted(blocked)))
+
+    expected = defaultdict(set)
+    for key, track in plan.tracks.items():
+        expected[track.edition].add(key)
+    verified = set(plan.known)
+    for group, actions in by_album.items():
+        batch = 'Sync-' + uuid.uuid4().hex
+        try:
+            # Recheck each album before the first write, including after a pause.
+            control.check()
+            device.verify()
+            estimate = sum(a.amount for a in actions if a.kind in ('Copy', 'Update', 'Replace'))
+            if estimate:
+                require_space(device.root, plan.minimum, estimate)
+            for a in actions:
+                control.check()
+                device.verify()
+                progress('Batch', done, total, a.target)
+                if a.kind == 'Mirror':
+                    if (opts.mode != 'Mirror' or not state[a.key]['owned']
+                            or library_identity(plan.library) != plan.library_id
+                            or scan(plan.library) != plan.files):
+                        raise ValueError('The library or mirror selection changed.')
+                    _verified_old(a)
+                    remove(device, a.existing)
+                    del state[a.key]
+                    report.recovered += a.amount
+                elif a.kind in INCOMING:
+                    name = digest(a.key)[:10] + ' - ' + part(Path(a.key).stem) + Path(a.key).suffix.lower()
+                    target = str(Path(batch) / name)
+                    sig, n = transfer(inbox, target, a.source.path, a, 0, control, progress)
+                    report.written += n
+                    report.discovered.setdefault(batch, {})[name] = sig
+                else:
+                    progress('Preparing', 0, 1, a.target)
+                    a.source.verify()
+                    if a.kind == 'Move':
+                        out_hash = _move(device, a)
+                        source_hash = plan.prior['files'].get(a.key, {}).get('source_sha', out_hash)
+                    else:
+                        with prepared(plan, a) as path:
+                            out_hash, n = transfer(device, a.target, path, a, plan.minimum, control, progress)
+                            report.written += n
+                            source_hash = out_hash if path == a.source.path else checksum(a.source.path)
+                    a.source.verify()
+                    state[a.key] = _record(plan, a, out_hash, source_hash)
+                    verified.add(a.key)
+                    blocked.discard('album:' + group)
+                done += 1
+                report.done.append(a.kind + '   ' + a.target)
+                progress('Batch', done, total, a.target)
+            if expected[group] <= verified:
+                for key in expected[group]:
+                    state[key] = dict(state[key], complete=True)
+        except Cancelled:
+            report.cancelled = True
+        except Exception as exc:
+            report.errors.append(f'{group} · {exc}')
+        persist()
+        if control.after_album and done < total:
+            report.cancelled = True
+        if report.cancelled or report.errors:
+            break
+    if not by_album:
+        persist()
+    try:
+        device.verify()
+        report.free = shutil.disk_usage(device.root).free
+    except (OSError, ValueError):
+        report.errors.append('Storage disconnected. Reconnect and preview to continue.')
+    return report
