@@ -224,3 +224,40 @@ class Sync(WorkspaceCase):
         self.assertEqual(profile.artwork, 'JPEG')
         self.assertEqual(profile.filename, 'artist_title')
         self.assertEqual(profile_options(data).artwork, 'Original')
+
+    def test_handoff_stages_only_the_accepted_downloads(self):
+        import sort
+        self.audio(self.music/'Single.flac', album='Single')
+        report = self.run_sync()
+        self.audio(self.inbox/'Keep.flac', album='Other')
+        staged = sort.stage_sync_batch(report.discovered)
+        self.assertEqual(len(staged.live_sources), 1)
+        self.assertEqual(set(staged.current_downloads), set(report.discovered))
+        self.assertTrue((self.inbox/'Keep.flac').exists())
+        copied, = self.inbox.glob('Sync-*/*.flac')
+        copied.write_bytes(b'changed')
+        with self.assertRaises(ValueError):
+            sort.stage_sync_batch(report.discovered)
+
+    def test_sync_keeps_all_pending_approvals_during_checkpoints(self):
+        import mixie
+        from unittest.mock import patch
+        before = [dict(album=n, tracks=[n+'.flac'], import_name='Old', review_status='reviewed')
+                  for n in ('Album', 'Single')]
+        mixie.save_review_queue(before)
+        def checkpoint(*args, **kwargs):
+            mixie.save_review_queue([])
+            self.assertEqual(mixie.load_review_queue(), before)
+        with patch.object(mixie, '_run_main', side_effect=checkpoint):
+            mixie.ingest_discoveries({'Sync-1': {}})
+        self.assertEqual(mixie.load_review_queue(), before)
+
+    def test_preview_and_execution_use_current_library_settings(self):
+        import mixie_config
+        plan = self.plan()
+        new = self.root/'Alternate'
+        new.mkdir()
+        mixie_config.save(dict(mixie_config.load(), music_library=str(new)))
+        with self.assertRaises(ValueError):
+            apply(plan)
+        self.assertFalse(self.target.exists())

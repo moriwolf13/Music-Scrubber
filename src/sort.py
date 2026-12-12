@@ -512,7 +512,24 @@ def sort_inbox():
         return staged
 
 
-def _sort_inbox_locked(*, organize=False):
+def stage_sync_batch(batch):
+    """Stage only the verified, new Inbox directories from one Sync."""
+    import re
+    if not isinstance(batch, dict) or not batch:
+        raise ValueError("No device deliveries selected.")
+    _safe_directory(inbox_folder)
+    _safe_directory(staging_folder, create=True)
+    with _staging_lock():
+        for name, files in batch.items():
+            if (not re.fullmatch(r"Sync-[0-9a-f]{32}", name) or not files
+                    or file_manifest(_safe_directory(Path(inbox_folder) / name)) != files
+                    or any(Path(leaf).name != leaf or Path(leaf).suffix.lower() not in constants.music_file_types
+                           for leaf in files)):
+                raise ValueError("Device delivery changed. Preview the device again.")
+        return _sort_inbox_locked(only=batch)
+
+
+def _sort_inbox_locked(*, organize=False, only=None):
     import mixie_staging
     if os.path.lexists(Path(script_folder) / ".mixie-retest-in-progress.json"):
         raise RuntimeError("Library retest recovery is unfinished; Inbox staging is blocked.")
@@ -553,6 +570,8 @@ def _sort_inbox_locked(*, organize=False):
         import mixie_retest_report
         retest_extras = mixie_retest_report.extra_inputs()
     for source in sorted(Path(inbox_folder).iterdir()):
+        if only is not None and source.name not in only:
+            continue
         if source.name in retest_extras:
             continue
         if source.is_symlink():

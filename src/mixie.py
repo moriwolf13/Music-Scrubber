@@ -4545,7 +4545,15 @@ def _retire_absent_review_issues(issues):
 
 
 # Save unresolved albums for review after ingestion
+_sync_reviews = ContextVar("sync_reviews", default=None)
+
+
 def save_review_queue(issues):
+    preserved = _sync_reviews.get()
+    if preserved:
+        # A device handoff owns only its newly staged downloads. Existing
+        # approvals survive even if an intermediate checkpoint is interrupted.
+        issues = [i for rows in preserved.values() for i in rows] + [i for i in issues if i['import_name'] not in preserved]
     destination = _state_path(".needs_review.json")
     import mixie_review_session
     _write_state(destination, {"version": 1, "issues": [mixie_review_session.pack(review._json_safe(row)) for row in issues]})
@@ -6975,9 +6983,21 @@ def _main(selection=None, *, allow_source_cleanup=False):
     return _run_main(selection, allow_source_cleanup=allow_source_cleanup)
 
 
-def _run_main(selection=None, *, allow_source_cleanup=False):
+def ingest_discoveries(batch):
+    with ingest_session():
+        saved = {}
+        for issue in load_review_queue():
+            saved.setdefault(issue['import_name'], []).append(issue)
+        token = _sync_reviews.set(saved)
+        try:
+            return _run_main('1', discoveries=batch)
+        finally:
+            _sync_reviews.reset(token)
+
+
+def _run_main(selection=None, *, allow_source_cleanup=False, discoveries=None):
     args = [argument for argument in sys.argv[1:] if argument != '--allow-source-cleanup']
-    args = [] if args in (['--auto-ingest'], ['--review-pending']) else args
+    args = [] if discoveries is not None or args in (['--auto-ingest'], ['--review-pending']) else args
     already_verified = error_count = recorded_count = 0
     inbox_problems = []
     recorded_keys = set()
@@ -7024,9 +7044,11 @@ def _run_main(selection=None, *, allow_source_cleanup=False):
                 if not preflight_key:
                     raise ValueError("AcoustID client key is not configured; staging and identification were not started.")
                 import mixie_review_session
-                mixie_review_session.current_choices(sys.modules[__name__])
+                if discoveries is None:
+                    mixie_review_session.current_choices(sys.modules[__name__])
                 with terminal.compact_operation("Checking and staging Inbox", root=tag.script_folder):
-                    staged = sort.stage_for_ingest(organize=_import_first_enabled())
+                    staged = (sort.stage_for_ingest(organize=_import_first_enabled())
+                              if discoveries is None else sort.stage_sync_batch(discoveries))
                     inbox_problems = list(getattr(staged, 'deferred', ()))
             except Exception as error:
                 print(f"Ingest stopped before staging: {error}")
@@ -7039,8 +7061,8 @@ def _run_main(selection=None, *, allow_source_cleanup=False):
             tag.main(tag.library_folder)
             return
         elif choice == "3":
-            print("\nDevice synchronization is not connected yet.")
-            print("No files have been changed.")
+            from mixie_sync_cli import menu
+            menu(sys.modules[__name__])
             return
         elif choice == "4":
             try:
@@ -7102,6 +7124,8 @@ def _run_main(selection=None, *, allow_source_cleanup=False):
         print("AcoustID client key is not configured.")
         return
     albums = tag.group_staged_albums()
+    if discoveries is not None:
+        albums = {k: v for k, v in albums.items() if k[0] in staged.live_sources}
     if auto_ingest:
         prior = load_review_queue()
         current = _retire_absent_review_issues(prior)
@@ -7120,7 +7144,7 @@ def _run_main(selection=None, *, allow_source_cleanup=False):
             if (key[0], paths) in protected:
                 albums[key] = {**core, 'tracks': tracks, 'split_core': False}
                 del albums[extra_key]
-    if auto_ingest and _import_first_enabled():
+    if auto_ingest and discoveries is None and _import_first_enabled():
         import mixie_release_ownership as ownership
         if ownership.fold_staged(albums,current):
             albums=tag.group_staged_albums()
@@ -7502,7 +7526,7 @@ def _run_main(selection=None, *, allow_source_cleanup=False):
         # historical recovery evidence, NOT fresh Manual Review tasks.
         review_queue = _retire_absent_review_issues(review_queue)
         review_path = save_review_queue(review_queue)
-        if not interrupted:
+        if not interrupted and discoveries is None:
             import mixie_release_ownership as ownership
             ownership.consolidate_library(proofs['library_folders'])
         print(f"\nReview queue saved: {len(review_queue)} album(s)")
@@ -7745,6 +7769,11 @@ def _run_diagnostics():
 
 
 def main():
+    if sys.argv[1:2] == ['--sync-preview']:
+        from mixie_sync_cli import dry_run
+        return dry_run(sys.modules[__name__], sys.argv[2:])
+    if sys.argv[1:] == ['--ingest-sync']:
+        return ingest_discoveries(json.load(sys.stdin))
     if sys.argv[1:2] in (['--repair-archives'], ['--archive-status']):
         import mixie_archive_layout as layout
         args = sys.argv[2:]

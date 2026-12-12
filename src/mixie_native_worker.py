@@ -42,7 +42,7 @@ class Output:
         return False
 
 
-def run_command(kind):
+def run_command(kind, discoveries=None):
     recorder = RunRecorder(desk.ROOT, kind)
     send('transcript',recorder.text_path.name)
     def event(data):
@@ -50,6 +50,11 @@ def run_command(kind):
         send('event', data)
     env = dict(os.environ, MIXIE_GUI_REVIEW='1', MIXIE_VERBOSE='1', PYTHONUNBUFFERED='1', NO_COLOR='1')
     argv, answer = desk.child_command(kind)
+    if discoveries is not None:
+        if kind != 'ingest' or not discoveries:
+            raise ValueError('Invalid device handoff.')
+        argv = [sys.executable, '-u', '-B', str(desk.ROOT / 'mixie.py'), '--ingest-sync']
+        answer = json.dumps(discoveries)
     # Use the regular CLI, including its locks and startup checks. Text and events have independent streams.
     from threading import Thread
     reader, writer = os.pipe()
@@ -130,7 +135,7 @@ def execute(request):
     op = request['op']
     if op in ('ingest','backup','quick','full','finalize','retest_preview','retest_prepare',
               'retest_preview_existing','retest_prepare_existing','retest_full_preview','retest_full_prepare','retest_full_restore','retest_results'):
-        return run_command(op)
+        return run_command(op, request.get("discoveries")) if "discoveries" in request else run_command(op)
     if op == 'queue':
         return queue()
     if op == 'history':

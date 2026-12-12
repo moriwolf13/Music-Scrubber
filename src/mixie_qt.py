@@ -35,6 +35,9 @@ class Window(QMainWindow):
             tab.setCheckable(True)
             self.tabs[title] = tab
             line.addWidget(tab)
+        from mixie_qt_sync import SyncController
+        self.sync = SyncController(self)
+        line.addWidget(button('Sync', self.sync.request))
         line.addStretch()
         line.addWidget(label('OMNIWOLF','muted'))
         self.tools = QToolButton()
@@ -44,7 +47,7 @@ class Window(QMainWindow):
         for title,slot in (('Settings',self.settings),('Copy full run',self.copy_run),
                 ('Backup Library',lambda:self.command('backup')),('Finish verified backups and cleanup',lambda:self.command('finalize')),
                 ('Retest Music Library…',self.retest),('Restore previous library & pending work…',self.restore_retest),('Library retest results',self.retest_results),('Quick diagnostics',lambda:self.command('quick')),('Full diagnostics',lambda:self.command('full')),
-                ('Repair Library · unavailable',None),('DAP Sync · unavailable',None)):
+                ('Repair Library · unavailable',None)):
             action = self.menu.addAction(title)
             if slot:
                 action.triggered.connect(lambda _=False,fn=slot:fn())
@@ -202,11 +205,11 @@ class Window(QMainWindow):
         proc.errorOccurred.connect(lambda e:finish(1) if e==QProcess.ProcessError.FailedToStart else None)
         proc.start()
 
-    def command(self,op):
+    def command(self,op, *, discoveries=None):
         if self.process:
             return
         if self.stack.currentWidget() is self.review and self.review.edits:
-            self.review.save_then(lambda:self.command(op))
+            self.review.save_then(lambda:self.command(op, discoveries=discoveries))
             return
         if op!='ingest':
             prompt = ('Verify backups and clear completed deliveries from Inbox and staging?'
@@ -230,7 +233,10 @@ class Window(QMainWindow):
         def failed(error):
             self.ingest.finish(error)
             self.error(error)
-        self.job({'op':op},done,failed)
+        request = {'op':op}
+        if discoveries:
+            request['discoveries'] = discoveries
+        self.job(request,done,failed)
 
     def run_text(self,fn):
         if self.process:
@@ -407,6 +413,10 @@ class Window(QMainWindow):
         dlg.exec()
 
     def closeEvent(self,event):
+        if self.sync.dialog and self.sync.dialog.task:
+            event.ignore()
+            self.sync.dialog.raise_()
+            return
         if self.process or self.review.batch_busy:
             self.exit_after = QMessageBox.question(self,'Operation in progress',
                 'Close MIXIE when the current operation finishes?')==QMessageBox.StandardButton.Yes

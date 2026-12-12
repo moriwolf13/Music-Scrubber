@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 SOURCE_FILES = (
     "mixie_sync.py", "mixie_sync_devices.py", "mixie_sync_files.py", "mixie_sync_music.py",
-    "mixie_sync_transfer.py",
+    "mixie_sync_transfer.py", "mixie_sync_cli.py", "mixie_qt_sync.py",
     "mixie_live_staging.py",
     "mixie_versions.py", "mixie_workstation.py", "mixie_native_worker.py", "mixie_qt.py",
     "mixie_qt_widgets.py", "mixie_progress.py", "mixie_qt_progress.py", "mixie_full_retest.py", "mixie_retest_report.py", "mixie_qt_ingest.py", "mixie_qt_review.py",
