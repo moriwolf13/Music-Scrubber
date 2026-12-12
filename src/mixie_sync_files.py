@@ -75,14 +75,14 @@ def roots(destination, options):
         if (not value.is_absolute() or '..' in value.parts or not TRASH.fullmatch(value.name)
                 or any(protected(p) for p in value.parent.parts)
                 or value.parent not in (path, path.parent, device.mount)
-                or value == device.mount or value.parent == Path('/')
+                or value == device.mount or value.parent in (Path('/'), Path.home())
                 or any(overlap(value, p) for p in (config.ROOT, library, inbox))
                 or value == path or value in path.parents):
             raise ValueError('Trash must be a dedicated trash folder on the selected storage.')
         if os.path.lexists(value):
             trash = identify(value)
             if (trash.mount != device.mount or trash.session[:2] != device.session[:2]
-                    or value == Path.home() / '.Trash'):
+                    or trash.volume != device.volume):
                 raise ValueError('Trash must belong to the same mounted storage.')
     return library, inbox, device, trash
 

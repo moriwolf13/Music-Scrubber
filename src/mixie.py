@@ -7035,12 +7035,15 @@ def _run_main(selection=None, *, allow_source_cleanup=False, discoveries=None):
                         raise ValueError("AcoustID client key is not configured; staging, identification and automatic cleanup were not started.")
                 import mixie_finalizer
                 initial_archive = _prepare_artist_archives()
-                with mixie_finalizer.observed_archives() as prior_proofs:
-                    resumed = finish_prior_cleanup_before_ingest(allow_source_cleanup=allow_source_cleanup) or []
-                cleaned.extend(prior_proofs['quarantined'])
-                purged.extend(prior_proofs['purged'])
-                purged.extend(resumed)
-                error_count += len(getattr(resumed, "errors", []))
+                if discoveries is None:
+                    with mixie_finalizer.observed_archives() as prior_proofs:
+                        resumed = finish_prior_cleanup_before_ingest(allow_source_cleanup=allow_source_cleanup) or []
+                    cleaned.extend(prior_proofs['quarantined'])
+                    purged.extend(prior_proofs['purged'])
+                    purged.extend(resumed)
+                    error_count += len(getattr(resumed, "errors", []))
+                elif _import_first_enabled() and mixie_finalizer._state()['active'] is not None:
+                    raise ValueError("Finish the previous verified cleanup before importing device music.")
                 if not preflight_key:
                     raise ValueError("AcoustID client key is not configured; staging and identification were not started.")
                 import mixie_review_session
@@ -7128,7 +7131,7 @@ def _run_main(selection=None, *, allow_source_cleanup=False, discoveries=None):
         albums = {k: v for k, v in albums.items() if k[0] in staged.live_sources}
     if auto_ingest:
         prior = load_review_queue()
-        current = _retire_absent_review_issues(prior)
+        current = _retire_absent_review_issues(prior) if discoveries is None else prior
         if len(current) != len(prior):
             save_review_queue(current)
         # A saved human decision owns its original set of tracks. Keep that
@@ -7188,6 +7191,9 @@ def _run_main(selection=None, *, allow_source_cleanup=False, discoveries=None):
 
     if not albums:
         print("No staged albums found.")
+        if discoveries is not None:
+            _ingest_report(errors=error_count, inbox_problems=inbox_problems)
+            return
         if auto_ingest:
             print("Checking previously verified cleanup transactions...")
             resumed = auto_purge_verified_quarantines(allow_source_cleanup=allow_source_cleanup)
@@ -7667,7 +7673,7 @@ def _run_main(selection=None, *, allow_source_cleanup=False, discoveries=None):
 
             # Clean completed imports using the verified ledger,
             # including albums finished during earlier sessions.
-            if originals_zip is not None and library_zip is not None:
+            if discoveries is None and originals_zip is not None and library_zip is not None:
                 with terminal.compact_operation("Verifying safe cleanup", root=tag.script_folder):
                     cleaned = auto_quarantine_archived_completed(
                         originals_zip, library_zip, allow_source_cleanup=allow_source_cleanup)

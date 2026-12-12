@@ -22,7 +22,7 @@ from mixie_sync_devices import (LEVELS, MODES, Options, eject, identify, prefere
                                 profile_options, remember, removable, write_state)
 from mixie_sync_files import roots
 from mixie_sync_transfer import Cancelled, Control, apply
-from mixie_qt_widgets import box, button, dialog_text, label, scroll
+from mixie_qt_widgets import box, button, label, scroll
 
 YES = QMessageBox.StandardButton.Yes
 CHECKED = Qt.CheckState.Checked
@@ -72,7 +72,7 @@ class Task(QThread):
 
     def progress(self, phase, index, total, text):
         now = time.monotonic()
-        if phase == 'Batch' or now - self.last > .055:
+        if phase == 'Batch' or index == total or now - self.last > .055:
             self.update.emit(phase, index, total, text)
             self.last = now
 
@@ -92,6 +92,7 @@ class Setup(QWidget):
         super().__init__(parent)
         self.data = data
         self.loaded = None
+        self.detected = None
         layout = QVBoxLayout(self)
         self.profile = choice(['Global defaults', *sorted(data['profiles'])])
         self.profile.activated.connect(self.load)
@@ -172,8 +173,10 @@ class Setup(QWidget):
             self.example.setText(str(exc))
 
     def browse(self, widget):
-        folder = QFileDialog.getExistingDirectory(self, 'Choose a mounted folder',
-                                                   widget.text() or self.path.text(),
+        initial = widget.text() or self.path.text()
+        if not initial and self.detected:
+            initial = str(self.detected.root)
+        folder = QFileDialog.getExistingDirectory(self, 'Choose a mounted folder', initial,
                                                    QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontResolveSymlinks)
         if folder:
             widget.setText(folder)
@@ -251,6 +254,8 @@ class Setup(QWidget):
     def settings(self):
         path = config.parse_dropped_path(self.path.text())
         dev = identify(path)
+        if self.detected and (path == str(self.detected.root) or self.detected.root in Path(path).parents):
+            self.detected.verify()
         if self.loaded:
             volume, card = self.loaded
             if (volume != dev.volume or card['folder'] != str(dev.root.relative_to(dev.mount))
@@ -316,7 +321,10 @@ class ReviewPlan(QWidget):
         self.tree.setColumnWidth(1, 405)
         self.tree.setAlternatingRowColors(False)
         self.proceed = button('Begin sync', lambda: None, 'primary')
-        self.tree.itemChanged.connect(self.updated)
+        self.refresh = QTimer(self)
+        self.refresh.setSingleShot(True)
+        self.refresh.timeout.connect(self.updated)
+        self.tree.itemChanged.connect(lambda *_: self.refresh.start(0))
         self.layout_box.addWidget(self.summary)
         self.layout_box.addWidget(self.capacity)
         self.layout_box.addWidget(self.tree)
@@ -329,9 +337,15 @@ class ReviewPlan(QWidget):
         self.plan = plan
         self.blocked = plan.excluded | plan.missing
         self.items = {}
+        self.rows = {}
         self.tree.blockSignals(True)
         self.tree.clear()
         sections = {}
+        palette = config.load()['theme']
+        editions = {}
+        for a in plan.actions:
+            editions.setdefault((a.display_artist, a.display_album), set()).add(a.group)
+
         def section(path):
             if path not in sections:
                 parent = section(path[:-1]) if len(path) > 1 else self.tree
@@ -340,19 +354,22 @@ class ReviewPlan(QWidget):
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsAutoTristate | Qt.ItemFlag.ItemIsUserCheckable)
                 if len(path) == 1:
                     tone = 'warning' if path[0] in DANGER or path[0] == 'Conflict' else 'accent'
-                    item.setForeground(0, QColor(config.load()['theme'][tone]))
+                    if path[0] == 'Unchanged':
+                        tone = 'success'
+                    item.setForeground(0, QColor(palette[tone]))
                 sections[path] = item
             return sections[path]
         counts = Counter(a.kind for a in plan.actions)
         for i, a in enumerate(plan.actions):
             group = (a.kind,)
-            if a.artist:
-                group += (a.artist, a.group.rstrip(' /'))
+            if a.display_artist:
+                album = a.display_album or 'Unknown album'
+                if len(editions[a.display_artist, a.display_album]) > 1:
+                    album += ' · ' + (a.group.rsplit(' / ', 1)[-1] or 'Unspecified edition')
+                group += (a.display_artist, album)
             node = section(group)
-            detail = a.reason
-            if a.kind == 'Move':
-                detail = 'From ' + str(a.existing.path.relative_to(plan.device.root))
-            item = QTreeWidgetItem(node, [a.target, detail, size(a.amount) if a.amount else ''])
+            item = QTreeWidgetItem(node, [a.target, a.reason, size(a.amount) if a.amount else ''])
+            self.rows[i] = item
             for col in (0, 1):
                 item.setToolTip(col, item.text(col))
             if a.kind in WRITES:
@@ -393,7 +410,7 @@ class ReviewPlan(QWidget):
     def exclude(self):
         current = self.tree.currentItem()
         targets = []
-        for i, item in self.items.items():
+        for i, item in self.rows.items():
             pointer = item
             while pointer and pointer is not current:
                 pointer = pointer.parent()
@@ -429,13 +446,15 @@ class ReviewPlan(QWidget):
         layout.addWidget(buttons)
         dlg.resize(570, 350)
         if dlg.exec():
+            removed = set()
             for i in range(view.count()):
                 if view.item(i).checkState() == CHECKED:
-                    self.blocked.discard(view.item(i).text())
+                    removed.add(view.item(i).text())
+            self.blocked.difference_update(removed)
             for j, item in self.items.items():
                 a = self.plan.actions[j]
-                if (a.kind == 'Copy' and 'album:'+a.group not in self.blocked and
-                        'artist:'+a.artist not in self.blocked and 'track:'+a.key not in self.blocked):
+                keys = {'album:'+a.group, 'artist:'+a.artist, 'track:'+a.key}
+                if a.kind == 'Copy' and keys & removed and not keys & self.blocked:
                     item.setCheckState(0, CHECKED)
 
 
@@ -461,11 +480,17 @@ class SyncDialog(QDialog):
         self.phase = label('', 'section', True)
         self.bar = QProgressBar()
         self.overall = QProgressBar()
-        self.counter = label()
+        self.bar.setTextVisible(False)
+        self.overall.setTextVisible(False)
+        self.overall.setObjectName('overallProgress')
+        self.counter = label('', 'muted')
+        self.timing = label('', 'muted')
+        self.clock = QTimer(self)
+        self.clock.timeout.connect(self.tick)
         self.pause = button('Pause', self.toggle)
         self.stop = button('Cancel', self.cancel)
         self.working = running
-        for widget in (self.filename, self.phase, self.bar, self.counter, self.overall):
+        for widget in (self.filename, self.phase, self.bar, self.counter, self.overall, self.timing):
             panel.addWidget(widget)
         panel.addWidget(row(None, self.pause, self.stop))
         panel.addStretch()
@@ -510,11 +535,17 @@ class SyncDialog(QDialog):
         self.phase.setText('Preparing…')
         self.filename.clear()
         self.counter.clear()
+        self.started = time.monotonic()
+        self.last_event = self.started
+        self.tick()
+        self.clock.start(1000)
         self.bar.setRange(0, 0)
+        self.overall.setVisible(title == 'Transferring')
         self.overall.setRange(0, 0)
         self.task = Task(self, work)
         self.task.update.connect(self.progress)
         def finished():
+            self.clock.stop()
             task = self.task
             self.task = None
             self.close_btn.show()
@@ -528,7 +559,19 @@ class SyncDialog(QDialog):
         self.task.finished.connect(finished)
         self.task.start()
 
+    def tick(self):
+        now = time.monotonic()
+        elapsed = int(now - self.started)
+        idle = int(now - self.last_event)
+        text = f'Elapsed   {elapsed // 60:02}:{elapsed % 60:02}'
+        if not self.control.running.is_set():
+            text += '    ·    Pause requested'
+        elif idle >= 4:
+            text += f'    ·    Last progress update {idle}s ago'
+        self.timing.setText(text)
+
     def progress(self, phase, index, total, path):
+        self.last_event = time.monotonic()
         if phase == 'Batch':
             self.overall.setRange(0, total)
             self.overall.setValue(index)
@@ -536,7 +579,8 @@ class SyncDialog(QDialog):
         else:
             self.bar.setRange(0, 1000 if total else 0)
             self.bar.setValue(round(1000 * index / max(total, 1)))
-            self.phase.setText(phase + (f'   {round(index*100/total)}%' if total else ''))
+            units = f'{size(index)} / {size(total)}' if phase in ('Copying', 'Verifying') else f'{index:,} / {total:,}'
+            self.phase.setText(phase + (f'   {round(index*100/total)}%    ·    {units}' if total else ''))
         self.filename.setText(path)
 
     def toggle(self):
@@ -593,11 +637,13 @@ class SyncDialog(QDialog):
         self.start(work, self.planned, 'Comparing music')
 
     def planned(self, plan):
+        self.preview_btn.setText('Preview sync')
         self.plan = plan
         self.heading.setText('Sync preview')
         self.status.setText(f'{plan.options.mode}   ·   {plan.device.root}   ' + ' '.join(plan.warnings[:3]))
         self.review.display(plan)
         self.stack.setCurrentIndex(1)
+        self.review.tree.expandToDepth(0)
 
     def execute(self):
         selected = self.review.selection()
@@ -623,8 +669,9 @@ class SyncDialog(QDialog):
         extra = [f'{a.kind}   {a.target}   {a.reason}' for a in self.plan.actions if a.kind not in WRITES]
         self.details.setPlainText(report.text() + '\n' + '\n'.join(extra))
         self.unmount.setEnabled(True)
-        self.accept_inbox.setVisible(bool(report.discovered))
-        if report.discovered:
+        complete = bool(report.discovered and not report.errors and not report.cancelled)
+        self.accept_inbox.setVisible(complete)
+        if complete:
             count = sum(map(len, report.discovered.values()))
             if ask(self, 'Device discovery', f'{count} tracks copied to Inbox and verified.\nIngest and scan these downloads now?'):
                 self.handoff()
@@ -700,10 +747,13 @@ class SyncController(QObject):
             dlg = SyncDialog(self.window, data)
             if device:
                 device.verify()
+                dlg.setup.detected = device
                 if profile:
                     dlg.setup.load(dlg.setup.profile.findText(profile), device)
                 else:
-                    dlg.setup.path.setText(str(device.root))
+                    music = device.root / 'Music'
+                    if music.is_dir() and not music.is_symlink():
+                        dlg.setup.path.setText(str(music))
                     if not once:
                         dlg.status.setText('Choose your Music folder and save a profile to recognize this device.')
             self.dialog = dlg

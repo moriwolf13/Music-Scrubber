@@ -12,7 +12,7 @@ import constants
 import mixie_config as config
 from mixie_sync_devices import Device, Options, digest, inventory
 from mixie_sync_files import Entry, checksum, folded, relative, roots, scan
-from mixie_sync_music import AUDIO, LOSSLESS, Track, destinations, norm, read, transform
+from mixie_sync_music import AUDIO, LOSSLESS, destinations, front_cover, norm, read, transform
 
 WRITES = {'Copy', 'Update', 'Replace', 'Move', 'Mirror', 'Trash', 'Inbox', 'Upgrade'}
 DANGER = {'Mirror', 'Trash', 'Replace', 'Update'}
@@ -32,6 +32,9 @@ class Action:
     selected: bool = False
     old_hash: str = ''
     cover: bool = False
+    cover_bytes: int = 0
+    display_artist: str = ''
+    display_album: str = ''
 
     @property
     def amount(self):
@@ -41,7 +44,7 @@ class Action:
             return self.existing.size
         if self.kind == 'Move' or not self.source:
             return 0
-        return self.source.size
+        return self.cover_bytes if self.cover else self.source.size
 
 
 @dataclass
@@ -65,12 +68,17 @@ class Plan:
     minimum: int = 0
     library_id: tuple = ()
 
+    @property
+    def library_key(self):
+        return digest([str(self.library), self.library_id])
+
     def selection(self):
         return {i for i, a in enumerate(self.actions) if a.selected}
 
     def space(self, selection):
         """Peak extra bytes, including temporary copies before replacement."""
         delta = peak = recovered = incoming = 0
+        batches = defaultdict(list)
         for i in sorted(selection):
             a = self.actions[i]
             if a.kind in INCOMING:
@@ -78,19 +86,41 @@ class Plan:
             elif a.kind == 'Trash':
                 recovered = a.amount
             elif a.kind in ('Copy', 'Replace', 'Update'):
-                peak = max(peak, delta + a.amount)
-                delta += a.amount
-                if a.existing:
-                    delta -= a.existing.size
-        return peak, max(0, peak + self.minimum - self.free - recovered), incoming
+                batches[a.group].append(a)
+        for batch in batches.values():
+            peak = max(peak, delta + batch_space(batch))
+            delta += sum(a.amount - (a.existing.size if a.existing else 0) for a in batch)
+        deficit = max(0, peak + self.minimum - self.free - recovered) if peak else 0
+        return peak, deficit, incoming
 
     def add(self, kind, key, target, reason, source=None, existing=None, *,
             track=None, active=False, old_hash='', cover=False):
         track = track or self.tracks.get(key)
         group = track.edition if track else ''
         artist = norm(track.credit) if track else ''
+        cover_bytes = 0
+        if cover and kind in ('Copy', 'Update', 'Replace'):
+            try:
+                cover_bytes = len(front_cover(source, self.options))
+            except (ValueError, OSError, MutagenError) as exc:
+                kind, active, reason = 'Conflict', False, f'Cannot export cover: {exc}'
+        if existing and kind in ('Move', 'Replace', 'Update'):
+            old = str(existing.path.relative_to(self.device.root))
+            if old != target:
+                reason += f' · From {old}'
         self.actions.append(Action(kind, key, target, reason, group, artist, source, existing,
-                                   active, old_hash, cover))
+                                   active, old_hash, cover, cover_bytes,
+                                   track.credit if track else '', track.album if track else ''))
+
+
+def batch_space(actions):
+    """Reserve space in transfer order, reclaiming replaced copies only after verification."""
+    delta = peak = 0
+    for a in actions:
+        if a.kind in ('Copy', 'Replace', 'Update'):
+            peak = max(peak, delta + a.amount)
+            delta += a.amount - (a.existing.size if a.existing else 0)
+    return peak
 
 
 def library_identity(root):
@@ -124,6 +154,15 @@ def collect(files, plan, progress, local=False):
     for t in tracks.values():
         discs[t.edition] = max(discs[t.edition], t.discs)
     return {k: replace(t, discs=discs[t.edition]) for k, t in tracks.items()}
+
+
+def _same_stream(source, candidate):
+    """Consult encoded packets only for ambiguous, tag-matched, existing device tracks."""
+    from mixie_library_merge import identical_encoded_audio
+    try:
+        return identical_encoded_audio(source.path, candidate.path)
+    except (RuntimeError, OSError, ValueError):
+        return False
 
 
 def _album_covers(plan, outputs):
@@ -178,7 +217,9 @@ def preview(destination, options=None, progress=lambda *_: None):
     plan.free, plan.minimum = usage.free, options.minimum(usage.total)
     plan.tracks = collect(files, plan, progress, local=True)
     if not plan.tracks:
-        raise ValueError('Music Library is empty. Sync cannot proceed.')
+        if options.mode == 'Mirror' or options.empty_trash:
+            raise ValueError('Music Library is empty. Mirror and trash cleanup are disabled.')
+        plan.warnings.append('Empty Music Library. Only device discoveries can be copied to Inbox.')
     other = collect(remote, plan, progress)
     if options.empty_trash and not waste:
         plan.warnings.append('No approved trash contents found. Skipping cleanup.')
@@ -196,6 +237,9 @@ def preview(destination, options=None, progress=lambda *_: None):
     for t in plan.tracks.values():
         local_slots[t.slot].append(t)
     previous = prior['files']
+    library_key = plan.library_key
+    if any(row.get('library') != library_key for row in previous.values()):
+        plan.warnings.append('The library location changed. Copies from the other library are protected.')
     managed = {}
     for key, row in previous.items():
         rel = str(relative(row['target']))
@@ -205,12 +249,24 @@ def preview(destination, options=None, progress=lambda *_: None):
     consumed = set()
     seen = set()
     hashes = {}
+    streams = {}
+
+    def same_stream(source, candidate):
+        pair = (source, candidate)
+        if pair not in streams:
+            streams[pair] = _same_stream(*pair)
+        return streams[pair]
 
     def sha(entry):
         if entry not in hashes:
             entry.verify()
             progress('Verifying', 0, entry.size, entry.path.name)
-            hashes[entry] = checksum(entry.path)
+            count = 0
+            def update(n):
+                nonlocal count
+                count += n
+                progress('Verifying', count, entry.size, entry.path.name)
+            hashes[entry] = checksum(entry.path, update)
             entry.verify()
         return hashes[entry]
 
@@ -220,7 +276,8 @@ def preview(destination, options=None, progress=lambda *_: None):
         albums[track.edition].append(key)
     for album, keys in albums.items():
         old = [previous[k] for k in keys if k in previous]
-        if (old and all(row.get('complete') and row.get('group') == album for row in old)
+        if (old and all(row.get('complete') and row.get('group') == album
+                        and row.get('library') == library_key for row in old)
                 and not any(by_name.get(folded(row['target'])) for row in old)
                 and not any(by_tag.get(plan.tracks[k].slot) for k in keys)):
             plan.missing.add('album:' + album)
@@ -249,11 +306,18 @@ def preview(destination, options=None, progress=lambda *_: None):
         # Find a previous layout without trusting filename or tag similarity alone.
         matches = [] if cover else [p for p in by_tag.get(track.slot, [])
                                     if p not in consumed and p not in managed and track.compatible(other[p])]
+        if (not here and source.path.suffix.lower() == '.mp3'
+                and any(remote[p].path.suffix.lower() in LOSSLESS for p in matches)):
+            plan.add('Retained', key, target, 'A possible higher quality copy already exists on the device.',
+                     track=track)
+            continue
         if not here and matches:
             exact = [p for p in matches if remote[p].size == source.size and sha(remote[p]) == sha(source)]
             if len(exact) == 1:
                 here = exact[0]
             elif len(matches) == 1 and row and sha(remote[matches[0]]) == row['sha']:
+                here = matches[0]
+            elif len(matches) == 1 and same_stream(source, remote[matches[0]]):
                 here = matches[0]
             else:
                 plan.add('Conflict', key, target, 'Another encode or version exists. Inspect before copying.',
@@ -282,6 +346,10 @@ def preview(destination, options=None, progress=lambda *_: None):
         known = row and row['target'] == here
         intact = known and ((not options.full and row['out_stamp'] == remote_sig)
                             or sha(existing) == row['sha'])
+        if known and (row.get('library') != library_key or row.get('group') != track.edition):
+            plan.add('Conflict', key, here, 'This path belonged to another library or edition. Preserved.',
+                     track=track)
+            continue
         if known and not intact:
             if not cover and here in other and other[here].compatible(track) and options.mode != 'Add only':
                 offer('Replace', 'Device copy changed. Select to restore the library version.',
@@ -291,6 +359,11 @@ def preview(destination, options=None, progress=lambda *_: None):
             continue
         if not intact:
             if source.size != existing.size or sha(existing) != sha(source) or cover:
+                if (not cover and here in other and other[here].compatible(track)
+                        and options.mode != 'Add only' and same_stream(source, existing)):
+                    offer('Replace', 'Same audio with different tags or art. Select to use library copy.',
+                          active=False, proof=sha(existing))
+                    continue
                 plan.add('Conflict', key, here, 'Existing file differs. Preserved.', track=track)
                 # A device-side track with different tags may still belong in Inbox.
                 if here in other and not other[here].compatible(track):
@@ -300,16 +373,17 @@ def preview(destination, options=None, progress=lambda *_: None):
         else:
             intact = (row['policy'] == expected and
                       ((not options.full and row['src_stamp'] == source_sig) or sha(source) == row['source_sha']))
+        if (known and options.mode != 'Add only' and (not intact or here != target)
+                and sha(existing) != row['sha']):
+            plan.add('Conflict', key, here, 'Device bytes changed. Preserved.', track=track)
+            continue
         if not intact and options.mode != 'Add only':
-            if here != target:
-                plan.add('Conflict', key, here, 'Change layout and copy options in separate passes.', track=track)
-            else:
-                offer('Update', 'Refresh library copy or compatibility settings', proof=sha(existing))
+            offer('Update', 'Refresh library copy or compatibility settings', proof=sha(existing))
         elif here != target and options.mode != 'Add only':
             offer('Move', 'Reorganize verified copy', proof=sha(existing))
         elif intact:
             # Adopt exact copies for change detection. Mirror never owns a pre-existing file.
-            plan.known[key] = dict(target=here, group=track.edition, policy=expected,
+            plan.known[key] = dict(target=here, group=track.edition, policy=expected, library=library_key,
                                    source_sha=row['source_sha'] if known else sha(source),
                                    sha=row['sha'] if known else sha(existing), src_stamp=source_sig,
                                    out_stamp=remote_sig, owned=bool(known and row.get('owned')),
@@ -325,7 +399,8 @@ def preview(destination, options=None, progress=lambda *_: None):
         consumed.add(rel)
         entry = remote[rel]
         # Never infer a deletion from a rename or an unselected folder layout.
-        if (row.get('owned') and not key.startswith('@cover/') and options.mode == 'Mirror'
+        if (row.get('owned') and row.get('library') == library_key
+                and not key.startswith('@cover/') and options.mode == 'Mirror'
                 and sha(entry) == row['sha']
                 and rel in other and not local_slots.get(other[rel].slot)
                 and row['source_sha'] not in {sha(f) for k, f in files.items()

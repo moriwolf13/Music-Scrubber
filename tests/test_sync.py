@@ -6,6 +6,7 @@ from mutagen import File
 from mutagen.flac import Picture
 
 import mixie_sync as sync
+import test_staged_completion as completion
 from mixie_sync_devices import Options, identify, profile_options, preferences, remember
 from mixie_sync_files import checksum
 from mixie_sync_transfer import Control, apply
@@ -143,12 +144,21 @@ class Sync(WorkspaceCase):
         self.assertFalse(self.run_sync().discovered)
         self.assertTrue(single.exists())
 
+    def test_empty_library_can_receive_music_without_authorizing_removals(self):
+        self.track.unlink()
+        single = self.audio(self.music/'Single.flac', album='Single')
+        self.assertEqual(len(self.run_sync().discovered), 1)
+        self.assertTrue(single.exists())
+        with self.assertRaises(ValueError):
+            self.plan(empty_trash=True)
+
     def test_better_encode_is_submitted_for_evaluation(self):
         self.track.unlink()
         self.audio(self.track.with_suffix('.mp3'))
         self.audio(self.music/'Better.flac')
         plan = self.plan()
         self.assertIn('Upgrade', [x.kind for x in plan.actions])
+        self.assertNotIn('Copy', [x.kind for x in plan.actions])
         self.assertEqual(len(self.run_sync().discovered), 1)
         self.assertFalse(self.track.exists())
 
@@ -261,3 +271,179 @@ class Sync(WorkspaceCase):
         with self.assertRaises(ValueError):
             apply(plan)
         self.assertFalse(self.target.exists())
+
+    def test_new_library_never_inherits_delete_authority(self):
+        import mixie_config
+        self.run_sync()
+        different = self.root/'Alternate'
+        self.audio(different/'Z.flac', album='Elsewhere')
+        mixie_config.save(dict(mixie_config.load(), music_library=str(different)))
+        for _ in range(2):
+            plan = self.plan(mode='Mirror')
+            self.assertNotIn('Mirror', [a.kind for a in plan.actions])
+            self.assertFalse(apply(plan, confirmed=True).errors)
+        self.assertEqual(checksum(self.target), checksum(self.track))
+
+    def test_library_reused_path_for_different_album(self):
+        self.run_sync()
+        song = File(self.track)
+        song['album'] = 'Album (Deluxe)'
+        song.save()
+        self.assertEqual(self.plan().actions[0].kind, 'Conflict')
+        self.assertFalse(self.run_sync().written)
+        self.assertEqual(File(self.target)['album'], ['Album'])
+
+    def test_one_time_selection_keeps_exclusion(self):
+        self.run_sync()
+        self.target.unlink()
+        p = self.plan()
+        self.assertTrue(p.missing)
+        apply(p, {0})
+        self.assertEqual(self.plan().excluded, p.missing)
+        self.audio(self.track.with_name('New.flac'), title='Second', tracknumber='2')
+        self.assertFalse(self.plan().selection())
+        apply(self.plan(), exclusions=set())
+        self.assertEqual(len(self.plan().selection()), 1)
+
+    def test_artwork_and_layout_can_change_together(self):
+        src = File(self.track)
+        picture = Picture()
+        picture.mime, picture.data, picture.type = 'image/png', make_cover()['data'], 3
+        src.add_picture(picture)
+        src.save()
+        self.run_sync()
+        change = dict(artwork='JPEG', folders=('Track artist', 'Album'), external_cover=True)
+        plan = self.plan(**change)
+        self.assertEqual([a.kind for a in plan.actions], ['Update', 'Copy'])
+        self.assertLess(plan.actions[1].amount, self.track.stat().st_size)
+        with self.assertRaises(ValueError):
+            apply(plan)
+        self.run_sync(**change)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(File(self.music/'Guest/Album/Song.flac').pictures[0].mime, 'image/jpeg')
+        self.assertFalse(self.plan(**change).selection())
+
+    def test_unmanaged_matching_audio_needs_opt_in_for_tag_refresh(self):
+        local = self.music/'Old name.flac'
+        shutil.copyfile(self.track, local)
+        changed = File(local)
+        changed['genre'] = 'Other'
+        changed.save()
+        p = self.plan()
+        self.assertEqual([a.kind for a in p.actions], ['Replace'])
+        self.assertFalse(p.selection())
+        self.assertTrue(local.exists())
+        self.assertFalse(apply(p, {0}, confirmed=True).errors)
+        self.assertEqual(checksum(self.track), checksum(self.target))
+        self.assertFalse(local.exists())
+
+    def test_add_only_leaves_existing_layout_and_tags(self):
+        self.run_sync()
+        self.run_sync(mode='Add only', folders=('Genre',))
+        self.assertTrue(self.target.exists())
+        self.assertFalse((self.music/'Soul').exists())
+
+    def test_full_check_catches_changed_audio_with_same_mtime_and_size(self):
+        import os
+        self.run_sync()
+        stamp = self.target.stat().st_mtime_ns
+        data = bytearray(self.target.read_bytes())
+        data[-8] ^= 1
+        self.target.write_bytes(data)
+        os.utime(self.target, ns=(stamp, stamp))
+        plan = self.plan(full=True)
+        self.assertFalse(plan.selection())
+        self.assertEqual([a.kind for a in plan.actions], ['Replace'])
+
+    def test_stale_device_bytes_cannot_be_overwritten_when_layout_changes(self):
+        import os
+        self.run_sync()
+        stamp = self.target.stat().st_mtime_ns
+        data = bytearray(self.target.read_bytes())
+        data[-5] ^= 1
+        self.target.write_bytes(data)
+        os.utime(self.target, ns=(stamp, stamp))
+        plan = self.plan(folders=('Genre',))
+        self.assertFalse(plan.selection())
+        self.assertEqual([a.kind for a in plan.actions], ['Conflict'])
+
+    def test_device_replaced_after_preview(self):
+        p = self.plan()
+        self.music.rename(self.card/'Unplugged')
+        self.music.mkdir()
+        with self.assertRaises(ValueError):
+            apply(p)
+        self.assertFalse(list(self.music.iterdir()))
+
+    def test_broken_readback_never_replaces_working_copy(self):
+        from unittest.mock import patch
+        self.run_sync()
+        start = checksum(self.target)
+        changed = File(self.track)
+        changed['genre'] = 'New genre'
+        changed.save()
+        def corrupt(phase, *args):
+            if phase == 'Copying':
+                self.corrupt = next(self.music.rglob('.mixie-copy-*.tmp'))
+        import os
+        fsync = os.fsync
+        def flush(fd):
+            fsync(fd)
+            if getattr(self, 'corrupt', None) and self.corrupt.exists():
+                self.corrupt.write_bytes(b'failed')
+        with patch('mixie_sync_transfer.os.fsync', side_effect=flush):
+            report = apply(self.plan(), confirmed=True, progress=corrupt)
+        self.assertIn('checksum failed', report.errors[0])
+        self.assertEqual(checksum(self.target), start)
+        self.assertFalse(self.corrupt.exists())
+
+    def test_second_file_interrupted_is_offered_next_time(self):
+        self.audio(self.track.with_name('Two.flac'), title='Second', tracknumber='2')
+        control = Control()
+        def progress(phase, index, total, filename):
+            if phase == 'Copying' and filename.endswith('Second.flac'):
+                control.stop()
+        report = apply(self.plan(), control=control, progress=progress)
+        self.assertTrue(report.cancelled)
+        self.assertTrue(self.target.exists())
+        next_plan = self.plan()
+        self.assertEqual(len(next_plan.selection()), 1)
+        self.assertFalse(next_plan.missing)
+        self.assertFalse(apply(next_plan).errors)
+        self.assertFalse(self.plan().selection())
+
+
+class InboxHandoff(completion.StagedFixture):
+    def test_device_delivery_verified_with_other_work_pending(self):
+        import mixie
+        from unittest.mock import patch
+        self.stage_inputs('Earlier')
+        staged = {x: checksum(x) for x in self.stage.rglob('*.flac')}
+        keep = self.song('Keep', 'keep.flac', 'Other', 'Someone', 'Waiting', 'waiting')
+        before = [dict(album='Earlier', tracks=[str(x) for x in staged],
+                       import_name='Band - Earlier', review_status='reviewed')]
+        mixie.save_review_queue(before)
+        delivery = 'Sync-' + '2'*32
+        self.release('new', 'Discovered', 'Artist', ['A', 'B'])
+        files = {}
+        for i, name in enumerate(('A', 'B'), 1):
+            p = self.song(delivery, name+'.flac', 'Discovered', 'Artist', name,
+                          'new-'+str(i), str(i)+'/2', cover=False)
+            song = File(p)
+            image = Picture()
+            image.type, image.mime, image.data = 3, 'image/png', self.cover['data']
+            song.add_picture(image)
+            song.save()
+            files[p.name] = checksum(p)
+        with patch.object(mixie, 'preview_album', wraps=mixie.preview_album) as previews, \
+                patch.object(mixie, 'finish_prior_cleanup_before_ingest',
+                             wraps=mixie.finish_prior_cleanup_before_ingest) as cleanup:
+            mixie.ingest_discoveries({delivery: files})
+            # The commit preflight still checks for pending recovery with cleanup disabled.
+            self.assertFalse(any(call.kwargs.get('allow_source_cleanup') for call in cleanup.call_args_list))
+        self.assertEqual(previews.call_count, 1, self.log.getvalue())
+        self.assertEqual(len(list(self.library.rglob('*.flac'))), 2, self.log.getvalue())
+        self.assertTrue(keep.exists())
+        self.assertFalse((self.inbox/delivery).exists(), self.log.getvalue())
+        self.assertEqual({x: checksum(x) for x in self.stage.rglob('*.flac')}, staged)
+        self.assertEqual(mixie.load_review_queue(), before)

@@ -1,5 +1,6 @@
 """Text-only access to Sync. --sync-preview cannot apply a transfer."""
 from dataclasses import replace
+from pathlib import Path
 import sys
 
 import mixie_config
@@ -29,7 +30,10 @@ def prepare(service, path, profile='', overrides=None):
         if (not card or card['folder'] != str(device.root.relative_to(device.mount))
                 or card['player'] != device.player):
             raise ValueError('Select this card and folder in the desktop profile first.')
-        opts = replace(opts, trash=card['trash'], empty_trash=card['empty_trash'])
+        trash = card['trash']
+        if trash:
+            trash = str(device.mount / Path(trash).relative_to(card['mount']))
+        opts = replace(opts, trash=trash, empty_trash=card['empty_trash'])
     with service.ingest_session():
         return preview(device.root, replace(opts, **(overrides or {})))
 
@@ -76,5 +80,5 @@ def menu(service):
             return
     report = apply(plan, selected, confirmed=True)
     print(_safe(report.text()))
-    if report.discovered and input('Scan verified Inbox discoveries now? [y/N] ').casefold() == 'y':
+    if report.discovered and not report.errors and not report.cancelled and input('Scan verified Inbox discoveries now? [y/N] ').casefold() == 'y':
         service.ingest_discoveries(report.discovered)

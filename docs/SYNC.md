@@ -1,26 +1,60 @@
-# Sync
+# Sync a player
 
-The Music Library is the source of truth. Sync exports a selection to a folder, usually the Music folder on a player. A separate, optional step copies discoveries into Inbox. Only Auto-Ingest can admit those tracks to the library.
+Sync copies music from the Music Library to a mounted folder on Linux. A player, SD card, phone or USB drive can have its own layout. The library supplies the tags and artwork. Sync uses local files throughout. Only the optional Auto-Ingest step can contact identification services or add music to the library.
 
-## Working agreement
+## First transfer
 
-1. Choose a mounted folder or a saved device. Remember the player and the storage separately when identifiers are available. A card reader can present the same card. Ask before associating it with another player. A connection can offer setup, one use or ignore. It never starts a transfer.
-2. Start with global defaults, apply the profile, then allow changes just for this run. Default to Update, album artist / album, title only, original audio and standard verification. Choose a positive reserve in bytes or as a percentage, initially 2 GiB.
-3. Read local tags and compare the current trees with the last verified inventory for this storage and folder. Sync uses no online lookup, decoded audio matching or fingerprinting. Preserve edition, disc, recording version, album and single distinctions. A better-looking encode goes to Inbox for evaluation. File extensions alone cannot establish quality.
-4. Preview without changing music, Inbox, inventory or trash. Show paths, reasons, conflicts and space. Allow skipping individual operations and excluding artists, albums or tracks. Keep removed albums off that device. A future playlist can explicitly include just one track. Playlist selection and player development are separate work.
-5. Apply only the selected operations, after checking the device, paths and inputs again. Ask separately about destructive work. Recompute space after trash cleanup. Preserve the reserve even while creating temporary copies. If space runs short, let the user narrow the selection.
-6. Verify the destination against the prepared copy. Record successful transfers locally. Keep one current inventory per destination, even when its mount point moves. Full verification also checks existing copies. Report changes, errors, bytes and discoveries. Offer a fresh preview for retries and safe ejection where supported.
+1. Choose **Sync** at the top of the desktop app. Select the player's music folder. MIXIE scans only that folder for tracks. When a new volume appears you can also save a device, use it once, dismiss the prompt or ignore the device.
+2. Under **Folders & files**, choose how to arrange the copies. The default is **Album artist → Album → Title**. A guest artist can appear in the filename while the whole album stays in one folder. The example updates as you change settings. Multi-disc albums get separate disc folders by default. Duplicate titles get a disc, track or identifying suffix when needed.
+3. Under **Compatibility**, choose the artwork for this player. For a Rockbox H2, choose **JPEG** for embedded pictures. Optionally include **cover.jpg**. The default keeps the original artwork. Single-disc number and total tags are omitted from device copies by default. Music stays in its original encoding.
+4. Under **Storage & discovery**, choose how much space to keep free. The default is 2 GiB. You can use MiB or a percentage instead. Start with trash cleanup off.
+5. Select **Save profile** to reuse these settings. **Save defaults** sets the baseline for all profiles. Unsaved changes apply to this run only. The trash path stays with a specific storage device and folder.
+6. Choose **Preview sync**. Expand an action, artist or album and check its paths. You can uncheck any proposed operation. Start with one album on a spare folder. Check the result on the player and preview a second time. Unchanged tracks should need no transfer.
 
-## Boundaries
+The terminal has an interactive Sync command in menu option 3. For a comparison that cannot start a transfer, use the following command. You can append a saved profile name in quotes.
 
-- Add Only leaves existing files alone. Update also reorganizes verified copies and refreshes managed files. Mirror can additionally propose removing unchanged, previously synchronized files missing from the library. Skipping something in the preview never authorizes deletion.
-- Scan only inside the selected destination. An optional, explicitly approved trash directory is a separate boundary. Empty its contents only after verifying the storage and confirming the plan. Preserve the directory. Never traverse links, system folders or nested mounts. Failed, incomplete or empty library scans cannot authorize removals.
-- Keep audio in its original encoding. Apply artwork settings to copies only. Use JPEG for the H2. Distinguish filename collisions with disc or track suffixes.
-- Pause at safe points. Cancel now or finish the current album. Keep verified files. An incomplete transfer is distinct from a user removal.
-- Serialize transfers with import, review writes and library maintenance. Busy requests may queue a fresh preview, with a remembered preference. A queued request cannot authorize writes.
+```sh
+.venv/bin/python mixie.py --sync-preview "/path/to/Music"
+```
 
-## Acceptance checks
+## What each mode can do
 
-Run the isolated suite against generated tracks, disposable storage and an empty network. Verify repeat sync, renames, edition boundaries, interrupted copies, stale previews, read-back failures, space limits, trash containment and review preservation. Compare audio packets before and after artwork changes.
+| Mode | Behavior |
+| --- | --- |
+| Add only | Copy missing music. Leave existing files and their names alone. |
+| Update | Also reorganize verified copies and refresh changed library files or compatibility settings. This is the default. |
+| Mirror | Also propose permanent removal of unchanged tracks that MIXIE copied from this library and whose sources are now absent. |
 
-Before merging to main, try a spare folder on the Legion, then a backed-up card. Test the H2 JPEG display, switching readers, unplugging during a transfer, reconnecting, a second sync, free space and ejection. Check phone storage independently. A Dolphin MTP location needs a filesystem mount that supports the required operations. Never substitute a local directory for a disconnected device.
+Mirror checks the file contents again and requires confirmation. A missing, unreadable or empty library cannot authorize removals. Switching the library folder protects copies from the previous library. Selecting fewer albums never instructs Mirror to delete the others.
+
+A changed device file stays in place unless you select and confirm a proposed replacement. A conflict stays untouched. For ambiguous copies with matching tags, MIXIE can compare their encoded audio packets. It also checks the packets when it changes artwork or disc tags. It does no audio fingerprinting or transcoding.
+
+## Keep music off a device
+
+Uncheck a row to skip it once. Use **Always exclude** to remember an artist, album or track. A complete album you remove from the device stays off future automatic selections. Check a track to include it once, or use **Edit exclusions** to restore automatic selection. **Save inventory** saves these choices when no transfer is needed. An interrupted new album remains eligible for retry.
+
+## New music on the device
+
+**Copy to Inbox** selects new device tracks for copying. **Ask** leaves them unchecked for you to select. **Ignore** skips discovery. MIXIE checks for identical copies waiting in Inbox and staging. A single, bonus track and different edition can remain separate even when the title matches. A possible lossless upgrade to an MP3 goes to Inbox for evaluation. A file extension alone cannot establish quality.
+
+After a successful transfer, MIXIE offers to ingest just the verified discoveries. Decline to leave them in Inbox. The device originals stay in place. This handoff preserves previous review decisions. Starting a regular Auto-Ingest later still rebuilds the review queue from Inbox and staging.
+
+## Storage, verification and recovery
+
+- **Preview** changes no music, Inbox files, inventory or trash. It estimates space before transfer. Converted artwork and filesystem allocation can change the final size. MIXIE checks available space again while writing. Reduce the selection if the reserve would be breached.
+- **Standard verification** checks current tags, artwork, sizes and modification times against the last inventory. **Full** also reads back the contents of existing managed tracks. New copies are flushed and reread before they replace anything.
+- **Trash folder** is optional. Pick a dedicated folder such as `.trash` on the same storage. Enabling cleanup adds its entire contents to the preview, including non-music files. Permanent removal requires confirmation. MIXIE leaves the trash directory itself in place. Links, protected system folders and nested mounts block unsafe operations.
+- **Pause** stops at a safe point. **Cancel** offers stopping now or after the current album. After a disconnect, reconnect and use a fresh preview. Recheck any conflict before replacing a file. Successfully verified transfers can be reused. **Eject** unmounts just the selected partition where supported.
+- MIXIE keeps profiles and one current inventory per destination under `.mixie-sync/` in the installation. A filesystem UUID helps identify the same card in another reader. Without a stable identifier, reconnecting can require selecting the folder again. **Workstation** controls device detection and whether busy requests queue a fresh preview. Connections and queued requests never authorize transfers.
+
+## Compatibility and testing
+
+The current music formats are FLAC, MP3, WAV and AIFF. A phone must expose a mounted directory supporting space queries, safe renames and read-back. A Dolphin `mtp:/` address alone is insufficient. Playlist selection is planned separately.
+
+Run the isolated Sync tests with generated music and disposable folders.
+
+```sh
+.venv/bin/python -I -B tests/run_isolated.py test_sync test_sync_desktop
+```
+
+Before merging, test the actual player with a backed-up card. Check JPEG display, switching readers, disconnecting during a test copy, reconnecting, free space and ejection. Test phone storage independently.

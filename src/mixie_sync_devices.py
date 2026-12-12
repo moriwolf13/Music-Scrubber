@@ -112,7 +112,9 @@ class Device:
 
     @property
     def key(self):
-        return digest([self.volume, self.root.relative_to(self.mount)])
+        # A replacement ordinary folder must not inherit earlier delete authority.
+        local_id = self.session[2] if self.mount == Path('/') else None
+        return digest([self.volume, self.root.relative_to(self.mount), local_id])
 
     def verify(self):
         if identify(self.root) != self:
@@ -138,7 +140,8 @@ def identify(path, table=None):
     if not volume:
         # An ordinary folder is tied to its location and directory identity.
         # Never identify a different removable card by its mount name alone.
-        volume = digest([mount, info.st_dev, player, mid if mount != Path('/') else ''])
+        mtp = next((part for part in path.relative_to(mount).parts if part.startswith('mtp:')), '')
+        volume = digest([mount, info.st_dev, player, mid if mount != Path('/') else '', mtp])
     return Device(path, mount, (mid, info.st_dev, info.st_ino), volume, player, block)
 
 

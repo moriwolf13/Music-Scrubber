@@ -69,3 +69,34 @@ class DesktopSync(WorkspaceCase):
         self.assertEqual((self.music/'Singer/An Album/Test.flac').read_bytes(),
                          (self.library/'a.flac').read_bytes())
         dlg.reject()
+
+    def test_connection_defaults_to_music_instead_of_scanning_entire_device(self):
+        import mixie_qt_sync as ui
+        subfolder = self.music/'Music'
+        subfolder.mkdir()
+        make_audio(self.music/'Voice.flac', title='Personal')
+        self.window.sync.request(ui.identify(self.music), once=True)
+        dlg = self.window.sync.dialog
+        self.assertEqual(dlg.setup.path.text(), str(subfolder))
+        dlg.preview()
+        self.wait(dlg)
+        self.assertFalse(dlg.plan.remote)
+        self.assertEqual(dlg.review.tree.topLevelItem(0).child(0).text(0), 'Singer')
+        dlg.reject()
+
+    def test_profile_remembers_compatibility_changes_only_when_saved(self):
+        import mixie_qt_sync as ui
+        self.window.sync.request()
+        dlg = self.window.sync.dialog
+        dlg.setup.path.setText(str(self.music))
+        dlg.setup.form['artwork'].setCurrentText('JPEG')
+        with patch.object(ui.QInputDialog, 'getText', return_value=('H2', True)):
+            dlg.setup.save_profile()
+        dlg.setup.form['artwork'].setCurrentText('Remove')
+        dlg.reject()
+        self.window.sync.request()
+        dlg = self.window.sync.dialog
+        dlg.setup.load(dlg.setup.profile.findText('H2'))
+        self.assertEqual(dlg.setup.options().artwork, 'JPEG')
+        self.assertEqual(dlg.setup.path.text(), str(self.music))
+        dlg.reject()

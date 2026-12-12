@@ -13,7 +13,7 @@ import tempfile
 import threading
 import uuid
 
-from mixie_sync import DANGER, INCOMING, WRITES, fingerprint, library_identity, policy
+from mixie_sync import DANGER, INCOMING, WRITES, batch_space, fingerprint, library_identity, policy
 from mixie_sync_devices import digest, identify, inventory, write_state
 from mixie_sync_files import (CHUNK, Entry, checksum, confirm_entry, empty, parent_fd,
                               remove, roots, scan, stamp)
@@ -159,10 +159,18 @@ def transfer(device, target, source, a, minimum, control, progress):
                 raise ValueError('Temporary file changed during verification.')
             if a.existing:
                 _verified_old(a)
+            if a.existing and a.existing.path == device.root / target:
                 confirm_entry(fd, name, a.existing)
                 os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
             else:
                 _publish(fd, tmp, fd, name)
+                if a.existing:
+                    # A single settings change may affect both layout and artwork.
+                    device.verify()
+                    if checksum(device.root / target) != h.hexdigest():
+                        raise ValueError('New destination failed verification. Old file retained.')
+                    _verified_old(a)
+                    remove(device, a.existing)
             return h.hexdigest(), size
         finally:
             try:
@@ -176,7 +184,11 @@ def _record(plan, action, out_hash, source_hash):
     entry = Entry(path, stamp(path.lstat()))
     entry.verify()
     track = None if action.cover else plan.tracks[action.key]
-    return dict(target=action.target, group=action.group, owned=True, complete=False,
+    old = plan.prior['files'].get(action.key, {})
+    # Adopting or moving a user's own file never gives Mirror delete authority.
+    owned = action.kind == 'Copy' or bool(old.get('owned'))
+    return dict(target=action.target, group=action.group, owned=owned, complete=False,
+                library=plan.library_key,
                 src_stamp=fingerprint(action.source, track), source_sha=source_hash,
                 out_stamp=fingerprint(entry, None if action.cover else read(entry)),
                 sha=out_hash, policy=policy(track, plan.options, action.cover))
@@ -218,7 +230,7 @@ def _apply(plan, indices, exclusions, control, progress):
     opts = plan.options
     state = dict(plan.prior['files'])
     state.update(plan.known)
-    blocked = set(plan.excluded if exclusions is None else exclusions) | plan.missing
+    blocked = plan.excluded | plan.missing if exclusions is None else set(exclusions)
     by_album = defaultdict(list)
     for i in sorted(indices):
         a = plan.actions[i]
@@ -251,7 +263,7 @@ def _apply(plan, indices, exclusions, control, progress):
             # Recheck each album before the first write, including after a pause.
             control.check()
             device.verify()
-            estimate = sum(a.amount for a in actions if a.kind in ('Copy', 'Update', 'Replace'))
+            estimate = batch_space(actions)
             if estimate:
                 require_space(device.root, plan.minimum, estimate)
             for a in actions:
@@ -260,6 +272,7 @@ def _apply(plan, indices, exclusions, control, progress):
                 progress('Batch', done, total, a.target)
                 if a.kind == 'Mirror':
                     if (opts.mode != 'Mirror' or not state[a.key]['owned']
+                            or state[a.key].get('library') != plan.library_key
                             or library_identity(plan.library) != plan.library_id
                             or scan(plan.library) != plan.files):
                         raise ValueError('The library or mirror selection changed.')
@@ -287,7 +300,6 @@ def _apply(plan, indices, exclusions, control, progress):
                     a.source.verify()
                     state[a.key] = _record(plan, a, out_hash, source_hash)
                     verified.add(a.key)
-                    blocked.discard('album:' + group)
                 done += 1
                 report.done.append(a.kind + '   ' + a.target)
                 progress('Batch', done, total, a.target)

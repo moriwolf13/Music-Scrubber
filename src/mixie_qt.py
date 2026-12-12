@@ -220,7 +220,8 @@ class Window(QMainWindow):
         if self.process:
             return
         self.ingest.reset()
-        self.ingest.album.setText('Checking inbox & staging' if op=='ingest' else op.capitalize())
+        activity = 'Checking device discoveries' if discoveries else 'Checking inbox & staging'
+        self.ingest.album.setText(activity if op=='ingest' else op.capitalize())
         self.ingest.step('Starting')
         self.run_lines.clear()
         self.transcript = None
