@@ -3,7 +3,7 @@ from time import monotonic
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QProgressBar, QVBoxLayout, QWidget
-from mixie_qt_widgets import label
+from gui.widgets import label
 
 
 def tint(widget,tone):

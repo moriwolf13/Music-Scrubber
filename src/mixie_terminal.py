@@ -395,7 +395,7 @@ def compact_operation(label, *, root):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if folder.is_symlink():
         raise ValueError("Unsafe operation log directory.")
-    from mixie_review_session import logfile
+    from reviewing.session import logfile
     if logfile.get() is not None:
         stream = getattr(sys.stdout, 'stream', None)
         if stream is None:

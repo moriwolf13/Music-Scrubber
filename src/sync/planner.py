@@ -10,9 +10,9 @@ from mutagen import MutagenError
 
 import constants
 import mixie_config as config
-from mixie_sync_devices import Device, Options, digest, inventory
-from mixie_sync_files import Entry, checksum, folded, relative, roots, scan
-from mixie_sync_music import AUDIO, LOSSLESS, Track, destinations, front_cover, norm, read, transform
+from sync.devices import Device, Options, digest, inventory
+from sync.files import Entry, checksum, folded, relative, roots, scan
+from sync.music import AUDIO, LOSSLESS, Track, destinations, front_cover, norm, read, transform
 
 WRITES = {'Copy', 'Update', 'Replace', 'Move', 'Mirror', 'Trash', 'Inbox', 'Upgrade'}
 DANGER = {'Mirror', 'Trash', 'Replace', 'Update'}

@@ -7,9 +7,9 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QGridLayout, QHB
                                QMessageBox, QProgressBar, QVBoxLayout, QWidget)
 
 from PySide6.QtGui import QColor
-from mixie_qt_progress import BackupProgress, tint
-from mixie_review_display import ALBUM, TRACK
-from mixie_qt_widgets import Cover, box, button, dialog_text, label, scroll
+from gui.progress import BackupProgress, tint
+from reviewing.display import ALBUM, TRACK
+from gui.widgets import Cover, box, button, dialog_text, label, scroll
 
 
 class Review(QWidget):

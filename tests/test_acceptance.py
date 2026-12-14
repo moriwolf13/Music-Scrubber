@@ -902,7 +902,7 @@ class AcceptanceTests(archive_history.BulkWorkflowHistory):
         self.assert_purged(delivery, entry)
 
     def test_saved_online_partial_interpretation_survives_restart_until_explicit_apply(self):
-        import mixie_review_ui
+        import reviewing.decisions as mixie_review_ui
         delivery, _ = self.partial_delivery("Restarted partial")
         self.run_main()
         issue, queue, decision, _ = self.approve(delivery, online=True)

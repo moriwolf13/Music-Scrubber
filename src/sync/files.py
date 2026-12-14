@@ -9,7 +9,7 @@ import os
 import stat
 import unicodedata
 
-from mixie_sync_devices import PROTECTED, TRASH, checked, identify, mounts, overlap
+from sync.devices import PROTECTED, TRASH, checked, identify, mounts, overlap
 import mixie_config as config
 
 CHUNK = 1024 * 1024

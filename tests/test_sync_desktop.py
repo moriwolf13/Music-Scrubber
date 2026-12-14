@@ -12,7 +12,7 @@ class DesktopSync(WorkspaceCase):
         self.stack.enter_context(patch.dict(os.environ, QT_QPA_PLATFORM='offscreen'))
         try:
             from PySide6.QtWidgets import QApplication
-            from mixie_qt import Window
+            from gui.window import Window
         except ImportError:
             self.skipTest('Native desktop dependencies unavailable')
         self.app = QApplication.instance() or QApplication([])
@@ -32,7 +32,7 @@ class DesktopSync(WorkspaceCase):
         self.app.processEvents()
 
     def test_queued_preview_checks_storage_and_never_transfers_automatically(self):
-        import mixie_qt_sync as ui
+        import gui.sync as ui
         with patch.object(ui, 'preferences', return_value=dict(ui.preferences(), busy='Queue')):
             self.window.review.batch_busy = True
             self.window.sync.request()
@@ -48,7 +48,7 @@ class DesktopSync(WorkspaceCase):
             dlg.reject()
 
     def test_interactive_selection_and_verified_transfer(self):
-        import mixie_qt_sync as ui
+        import gui.sync as ui
         self.window.sync.request()
         dlg = self.window.sync.dialog
         self.assertIs(self.window.stack.currentWidget(), dlg)
@@ -73,7 +73,7 @@ class DesktopSync(WorkspaceCase):
         dlg.reject()
 
     def test_connection_defaults_to_music_instead_of_scanning_entire_device(self):
-        import mixie_qt_sync as ui
+        import gui.sync as ui
         subfolder = self.music/'Music'
         subfolder.mkdir()
         make_audio(self.music/'Voice.flac', title='Personal')
@@ -87,7 +87,7 @@ class DesktopSync(WorkspaceCase):
         dlg.reject()
 
     def test_profile_remembers_compatibility_changes_only_when_saved(self):
-        import mixie_qt_sync as ui
+        import gui.sync as ui
         self.window.sync.request()
         dlg = self.window.sync.dialog
         dlg.setup.path.setText(str(self.music))

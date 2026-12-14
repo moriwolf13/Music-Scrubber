@@ -120,6 +120,6 @@ class RunRecorder(ReviewTranscript):
                     stream.close()
                 except OSError as exc:
                     self.text_error = str(exc)
-        from mixie_review_session import prune
+        from reviewing.session import prune
         prune(self.text_path.parent,r'(MIXIE_\w+_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{8})\.(?:txt|events\.jsonl)',pairs=True)
 

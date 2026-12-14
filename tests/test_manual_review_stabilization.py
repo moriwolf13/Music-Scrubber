@@ -10,7 +10,7 @@ from unittest.mock import patch
 import audio
 import lookup
 import mixie
-import mixie_review_ui as ui
+import reviewing.decisions as ui
 import review
 import sort
 import tag

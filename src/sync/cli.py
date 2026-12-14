@@ -4,9 +4,9 @@ from pathlib import Path
 import sys
 
 import mixie_config
-from mixie_sync import preview, DANGER, WRITES
-from mixie_sync_devices import identify, preferences, profile_options
-from mixie_sync_transfer import apply
+from sync.planner import preview, DANGER, WRITES
+from sync.devices import identify, preferences, profile_options
+from sync.transfer import apply
 from mixie_terminal import _safe
 
 
@@ -39,7 +39,7 @@ def prepare(service, path, profile='', overrides=None):
 
 
 def dry_run(service, args):
-    from mixie_sync_devices import VERIFICATION
+    from sync.devices import VERIFICATION
     overrides = {}
     if len(args) >= 2 and args[-2] == '--verification':
         overrides['verification'] = args[-1].capitalize()

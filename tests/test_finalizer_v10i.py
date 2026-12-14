@@ -13,7 +13,7 @@ import shutil
 import subprocess
 from mutagen import File
 import tag
-import mixie_batch_duplicates
+import ingest.duplicates as mixie_batch_duplicates
 import mixie
 import mixie_finalizer as final
 import sort

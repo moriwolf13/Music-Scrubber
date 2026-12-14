@@ -12,7 +12,7 @@ import json
 import audio
 import lookup
 import mixie
-import mixie_review_ui as ui
+import reviewing.decisions as ui
 import tag
 from support import WorkspaceCase, make_audio, metadata_record
 

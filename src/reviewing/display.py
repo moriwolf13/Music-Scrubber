@@ -10,9 +10,9 @@ from media.streams import open_audio as File
 from rich.text import Text
 
 import mixie_artwork as art
-import mixie_manual_edition as editions
+import reviewing.edition as editions
 import mixie_recording_tags as labels
-import mixie_review_ui as ui
+import reviewing.decisions as ui
 import review
 import tag
 

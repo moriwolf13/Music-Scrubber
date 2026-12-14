@@ -94,7 +94,7 @@ def trim_import_details(entry):
         return True
     # Older receipts predate the edition field. Only recover it when the
     # saved mapping agrees with the verified recording for every single file.
-    from mixie_release_ownership import edition_info
+    from ingest.ownership import edition_info
     files = entry.get('input_map') or {}
     possibilities = {}
     decision = evidence.get('interpretation') or {}

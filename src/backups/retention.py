@@ -16,7 +16,7 @@ import constants
 import mixie_archive_layout as layout
 import mixie_events
 import mixie_finalizer as final
-import mixie_library_backup as backup
+import backups.library as backup
 import sort
 
 
@@ -155,7 +155,7 @@ def reconcile(hashes, policy, *, decision=None, token=None):
 
 
 def resolve(token, decision):
-    from mixie_backup_retirement import _readback
+    from backups.retirement import _readback
     root = final._root()
     library = sort._safe_directory(sort.music_library_folder)
     reconcile(_readback(root, library), 'Ask', decision=decision, token=token)

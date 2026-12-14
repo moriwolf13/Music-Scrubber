@@ -120,7 +120,7 @@ class AlbumReviewUpdate(_ProviderCase):
 
     def test_a_deliberately_repeated_recording_keeps_both_official_positions(self):
         import lookup
-        import mixie_fingerprint_copies as copies
+        import ingest.fingerprints as copies
         self.release('twice','Live Album','Act',['Refrain','Interlude','Refrain'])
         for leaf,pos in [('03 - Refrain.flac','3/3'),('Refrain.flac','1/3')]:
             self.song('Purchase',leaf,'Live Album','Act','Refrain','twice-3',pos)
@@ -132,7 +132,7 @@ class AlbumReviewUpdate(_ProviderCase):
         self.assertEqual(2,len(list(self.stage.rglob('*.flac'))))
 
     def test_multidisc_review_saves_separate_totals_and_rechecks_every_track(self):
-        import mixie_review_ui as ui
+        import reviewing.decisions as ui
         for n in (1,2,3):
             p=self.song('Purchase',f'{n}.flac','Double','Band',f'Song {n}',str(n),
                         str(n if n<3 else 1))
@@ -207,8 +207,8 @@ class AlbumReviewUpdate(_ProviderCase):
         self.assertEqual(original, sort.file_checksum(library))
 
     def test_mighty_guest_credit_representative_once_and_distinct_performance_retained(self):
-        import mixie_fingerprint_copies as copies
-        import mixie_release_ownership as ownership
+        import ingest.fingerprints as copies
+        import ingest.ownership as ownership
         album_name, band = '<I°_°I>', 'Caravan Palace'
         second = self.song('Download', '03 - Mighty.flac', album_name, band, 'Mighty', 'mighty','3/11')
         song = File(second, easy=True)
@@ -268,7 +268,7 @@ class AlbumReviewUpdate(_ProviderCase):
         self.assertEqual(2, len(list(self.library.rglob('*.flac'))))
 
     def test_regrouped_album_commits_current_track_titles_on_fresh_ingest(self):
-        import mixie_review_ui as ui
+        import reviewing.decisions as ui
         self.release('r','Night','Band',['One','Two'])
         self.song('Download','01 - One.flac','Night','Band','One','r-1','1/2')
         self.song('Download','another.flac','Night','Band','One','r-1','1/2')
@@ -304,7 +304,7 @@ class AlbumReviewUpdate(_ProviderCase):
     @unittest.skipUnless(gui,'Textual optional')
     def test_advanced_review_two_presses_finalize_the_same_album_once(self):
         from textual.widgets import Button, Input
-        import mixie_review_ui as ui
+        import reviewing.decisions as ui
         for n in (1, 2):
             track = self.song('Purchase', f'{n}.flac', 'Night', 'Band', f'Track {n}', str(n), f'{n}/2')
             meta = File(track, easy=True)
@@ -479,7 +479,7 @@ class AlbumReviewUpdate(_ProviderCase):
 
     @unittest.skipUnless(gui,'Textual optional')
     def test_review_groups_mighty_carries_guest_and_listening_choices_then_verifies_eleven_with_empty_inbox(self):
-        import mixie_review_ui as ui
+        import reviewing.decisions as ui
         from mixie_staging import records
         issue, extra = self.robot_review_fixture()
         guest = next(p for p in issue['tracks'] if p.endswith(extra))
@@ -529,7 +529,7 @@ class AlbumReviewUpdate(_ProviderCase):
 
     @unittest.skipUnless(gui,'Textual optional')
     def test_conflicting_duplicate_edits_keep_every_staged_file_and_its_review(self):
-        import mixie_review_ui as ui
+        import reviewing.decisions as ui
         issue, extra=self.robot_review_fixture()
         a,b=[p for p in issue['tracks'] if 'Mighty' in p]
         ui.save_choices(mixie, issue, [issue],[(a,'title','My first title'),(b,'title','My second title')])

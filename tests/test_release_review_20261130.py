@@ -6,10 +6,10 @@ from unittest.mock import patch
 from backups.singles import verified_members
 import mixie
 import mixie_finalizer as final
-import mixie_manual_edition as editions
-import mixie_release_ownership as owners
-import mixie_review_session as sessions
-import mixie_review_ui as ui
+import reviewing.edition as editions
+import ingest.ownership as owners
+import reviewing.session as sessions
+import reviewing.decisions as ui
 import mixie_staging as staging
 import sort
 import tag

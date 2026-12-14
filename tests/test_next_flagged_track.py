@@ -13,7 +13,7 @@ class NextFlaggedTrack(WorkspaceCase):
         super().setUp()
         try:
             from PySide6.QtWidgets import QApplication, QPushButton
-            import mixie_qt
+            import gui.window as mixie_qt
         except ImportError:
             self.skipTest('Native Qt dependencies are unavailable.')
         self.stack.enter_context(patch.dict(os.environ, QT_QPA_PLATFORM='offscreen'))

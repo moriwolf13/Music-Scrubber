@@ -1437,7 +1437,7 @@ def _finish(service, issue, issues):
 
 
 def _decision_first(service, issue):
-    import mixie_review_questions as questions
+    import reviewing.questions as questions
     q = questions.question(service, issue)
     if not q:
         return
@@ -1536,7 +1536,7 @@ def _album_editor(service, issue, issues):
             elif action == "0":
                 return "list"
             elif action == "e":
-                import mixie_manual_edition
+                import reviewing.edition as mixie_manual_edition
                 mixie_manual_edition.terminal(service, issue, issues)
             elif action == "r":
                 print("Opening advanced recording / album interpretation; no import is started.")

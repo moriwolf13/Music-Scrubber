@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import lookup
 import mixie
-import mixie_review_ui as ui
+import reviewing.decisions as ui
 import tag
 from test_verified_numbering_review_v10i import VerifiedNumberingReviewTests
 

@@ -14,7 +14,7 @@ import audio
 import lookup
 import mixie
 import mixie_archive_layout as layout
-import mixie_batch_duplicates
+import ingest.duplicates as mixie_batch_duplicates
 import mixie_source_librarian
 import sort
 import tag

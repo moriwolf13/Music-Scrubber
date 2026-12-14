@@ -171,7 +171,7 @@ def _copy_bytes(jobs, scratch):
 
 def visible_tree(backup, *, recovering=False):
     """Count artist ZIPs and identify every misplaced entry without opening music."""
-    from mixie_library_backup import RETAINED
+    from backups.library import RETAINED
     backup = directory(Path(backup))
     counts = {'Library': 0, 'Originals': 0}
     retained = 0
@@ -264,7 +264,7 @@ def _archive_audit(backup, *, deep):
             checked += 1
             name = str(p.relative_to(backup))
             if name not in pins:
-                import mixie_library_backup
+                import backups.library as mixie_library_backup
                 if p.is_relative_to(backup / mixie_library_backup.RETAINED):
                     mixie_library_backup.inspect_zip(p, retained=True)
                     continue

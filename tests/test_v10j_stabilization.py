@@ -12,7 +12,7 @@ from test_finalizer_v10i import assert_shared_originals
 import lookup
 import mixie
 import mixie_finalizer as final
-import mixie_review_ui as ui
+import reviewing.decisions as ui
 import sort
 import tag
 import shutil

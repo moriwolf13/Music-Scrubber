@@ -3,9 +3,9 @@ import base64
 from time import monotonic
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QColor
-from mixie_qt_progress import BackupProgress, clock, tint
+from gui.progress import BackupProgress, clock, tint
 from PySide6.QtWidgets import QHeaderView, QProgressBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
-from mixie_qt_widgets import Cover, box, button, label
+from gui.widgets import Cover, box, button, label
 
 
 class Ingest(QWidget):

@@ -214,7 +214,7 @@ def respond(service, issue, token, action, index=0):
                 _record(q['fingerprint'],'hold',write={'file':record['path'], 'heard':record['rejected']})
                 return 'Listening result saved. This delivery is held for a corrected file or a reviewed interpretation.'
         elif q['kind'] == 'field':
-            import mixie_review_ui
+            import reviewing.decisions as mixie_review_ui
             issues = service.load_review_queue()
             rows = [r for r in issues if r.get('import_name') == issue['import_name'] and r.get('tracks') == issue['tracks']]
             if len(rows) != 1 or rows[0] != issue:

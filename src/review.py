@@ -1238,7 +1238,7 @@ def _review_track(issue, row, state, save):
 
 
 def _review_release(issue, details, state, save):
-    import mixie_manual_edition as editions
+    import reviewing.edition as editions
     options = editions.candidates({**issue, "details": details, "album": issue.get("album", "")})
     print("\nChoose the album release/edition, not just a similar album title.")
     page = 0

@@ -7,7 +7,7 @@ from unittest.mock import patch
 import json
 
 import mixie
-import mixie_review_ui as ui
+import reviewing.decisions as ui
 import review
 import sort
 import tag
@@ -313,7 +313,7 @@ class ImportReceiptBoundaryTests(WorkspaceCase):
     def test_optional_zip_failure_cannot_invalidate_success_or_retire_sources(self):
         before = (self.script / '.verified_imports.json').read_bytes()
         with patch.object(mixie.sys, 'argv', ['mixie.py']), \
-             patch('mixie_library_backup.publish', side_effect=RuntimeError('Synthetic ZIP failure')), \
+             patch('backups.library.publish', side_effect=RuntimeError('Synthetic ZIP failure')), \
              patch.object(mixie, 'auto_purge_verified_quarantines',
                           side_effect=AssertionError('Optional ZIP cannot authorize purge')), \
              redirect_stdout(StringIO()) as output:

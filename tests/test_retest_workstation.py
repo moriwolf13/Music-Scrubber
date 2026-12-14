@@ -143,7 +143,7 @@ class NativeProgress(unittest.TestCase):
     def test_repeated_album_snapshot_preserves_track_and_archive_has_its_own_meter(self):
         try:
             from PySide6.QtWidgets import QApplication
-            import mixie_qt
+            import gui.window as mixie_qt
         except ImportError:
             self.skipTest('Native Qt dependencies are unavailable.')
         with patch.dict(os.environ, {'QT_QPA_PLATFORM':'offscreen'}):

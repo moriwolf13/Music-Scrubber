@@ -6,11 +6,11 @@ import shutil
 from mutagen import File
 from mutagen.flac import Picture
 
-import mixie_sync as sync
+import sync.planner as sync
 import test_staged_completion as completion
-from mixie_sync_devices import Options, identify, profile_options, preferences, remember
-from mixie_sync_files import checksum
-from mixie_sync_transfer import Control, apply
+from sync.devices import Options, identify, profile_options, preferences, remember
+from sync.files import checksum
+from sync.transfer import Control, apply
 from support import WorkspaceCase, make_audio, make_cover
 
 
@@ -78,7 +78,7 @@ class Sync(WorkspaceCase):
             self.assertEqual(read.call_count, 2)
 
     def test_convert_one_shared_cover_once_per_album(self):
-        import mixie_sync_music as music
+        import sync.music as music
         import io
         from PIL import Image
         buf = io.BytesIO()
@@ -147,7 +147,7 @@ class Sync(WorkspaceCase):
         from unittest.mock import patch
         from PIL import Image
         import mixie_artwork as art
-        from mixie_sync_music import convert_image
+        from sync.music import convert_image
         out = BytesIO()
         Image.new('RGB', (4100, 4010), 'purple').save(out, 'JPEG')
         data = out.getvalue()
@@ -492,7 +492,7 @@ class Sync(WorkspaceCase):
             fsync(fd)
             if getattr(self, 'corrupt', None) and self.corrupt.exists():
                 self.corrupt.write_bytes(b'failed')
-        with patch('mixie_sync_transfer.os.fsync', side_effect=flush):
+        with patch('sync.transfer.os.fsync', side_effect=flush):
             report = apply(self.plan(), confirmed=True, progress=corrupt)
         self.assertIn('checksum failed', report.errors[0])
         self.assertEqual(checksum(self.target), start)

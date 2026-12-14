@@ -34,10 +34,10 @@ class ShellBridgeTests(unittest.TestCase):
         self.helpers['ROOT'] = self.root
 
     def test_gui_lives_in_one_separate_module(self):
-        source = (SOURCE / 'src/mixie_qt.py').read_text(encoding='utf-8')
+        source = (SOURCE / 'src/gui/window.py').read_text(encoding='utf-8')
         launcher = (SOURCE / 'mixie.py').read_text(encoding='utf-8')
         self.assertIn('class Window(QMainWindow):', source)
-        self.assertIn('from mixie_qt import launch', launcher)
+        self.assertIn('from gui.window import launch', launcher)
         self.assertIn('runpy.run_path', launcher)  # Existing CLI stays intact.
         self.assertNotIn('import mixie_gui', (SOURCE / 'src/mixie.py').read_text(encoding='utf-8'))
 
@@ -64,6 +64,7 @@ class ShellBridgeTests(unittest.TestCase):
         source = (SOURCE / 'src/mixie.py').read_text(encoding='utf-8')
         self.assertIn("if arguments == ['--review-pending']:", source)
         self.assertIn("return _main('4', allow_source_cleanup=False)", source)
+        source = (SOURCE / "src/ingest/workflow.py").read_text(encoding="utf-8")
         self.assertIn("args in (['--auto-ingest'], ['--review-pending'])", source)
 
     def test_diagnostics_only_known_isolated_runners(self):

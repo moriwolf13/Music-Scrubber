@@ -3,8 +3,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lookup
-import mixie_fingerprint_copies as copies
-import mixie_manual_edition as editions
+import ingest.fingerprints as copies
+import reviewing.edition as editions
 import mixie_source_librarian as librarian
 import mixie_versions as versions
 import review
@@ -81,8 +81,8 @@ class NativeWorkstation(WorkspaceCase):
 
     def test_pending_review_previews_and_applies_official_credit_with_source_bound_evidence(self):
         import mixie
-        import mixie_review_display as display
-        import mixie_review_ui as ui
+        import reviewing.display as display
+        import reviewing.decisions as ui
         import tag
         from support import make_audio
         relative = 'Drop/01 - Signal.flac'

@@ -19,7 +19,7 @@ import unicodedata
 from mutagen import MutagenError
 
 import constants
-import mixie_staging_match as pairing
+import ingest.pairing as pairing
 import sort
 import tag
 
@@ -241,13 +241,13 @@ def _paired_groups(rows, allowed, *, announce=False):
             groups[owner].append(key)
         for labels in groups.values():
             labels.sort()
-            from mixie_release_ownership import cohorts
+            from ingest.ownership import cohorts
             for edition in cohorts([r for key in labels for r in exact[key]]):
                 yield labels, edition
 
 
 def _audio_signature(path):
-    import mixie_batch_duplicates
+    import ingest.duplicates as mixie_batch_duplicates
     return mixie_batch_duplicates._decoded_signature(path)
 
 
@@ -613,7 +613,7 @@ def _album_key(plan):
 def _pinned_albums(albums, issues):
     import mixie
     import mixie_finalizer as final
-    import mixie_review_questions as questions
+    import reviewing.questions as questions
     pinned = {issue.get('import_name') for issue in issues
               if mixie._pending_retry_has_user_choices(issue) or issue.get('interpretation')
               or issue.get('decision_history')}
@@ -924,7 +924,7 @@ def _regroup_reviews(previous, old, added, *, carry_duplicate_fields=False, merg
     unaffected = [i for i in current if i not in previous and i not in new]
     if any(i.get('import_name') in old.keys() | added.keys() for i in unaffected):
         raise RuntimeError('A saved review changed during regrouping. The previous working copies were retained.')
-    import mixie_review_session
+    import reviewing.session as mixie_review_session
     if mixie_review_session.fresh.get():
         mixie.save_review_queue(unaffected + new)
         return
@@ -1031,7 +1031,7 @@ def organize(staged, *, adopt_unmanaged=False):
     """Called under the staging lock; the durable plan precedes any publication."""
     root = Path(sort.staging_folder)
     _finish_replan()
-    import mixie_live_staging
+    import ingest.discovery as mixie_live_staging
     albums, available, checked = mixie_live_staging.active(staged, adopt_unmanaged=adopt_unmanaged)
     sources = {}
     private = sort.original_store()

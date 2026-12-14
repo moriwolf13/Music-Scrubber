@@ -25,7 +25,9 @@ def read_assignment(filename: str, target: str):
 class IsolatedRunnerGUIContractTests(unittest.TestCase):
     def test_gui_dependencies_are_copied_to_disposable_workspace(self):
         selected = set(read_assignment('run_isolated.py', 'SOURCE_FILES'))
-        for name in ('mixie_gui.py', 'mixie_gui_presentation.py', 'mixie_retest.py',
+        selected.update(read_assignment('run_isolated.py', 'LEGACY_INTERFACES'))
+        for name in ('gui/window.py', 'gui/sync.py', 'gui/ingest.py', 'gui/review.py',
+                     'mixie_gui.py', 'mixie_gui_presentation.py', 'mixie_retest.py',
                      'mixie_events.py', 'mixie_runlog.py', 'mixie_config.py',
                      'mixie_settings.py'):
             with self.subTest(module=name):

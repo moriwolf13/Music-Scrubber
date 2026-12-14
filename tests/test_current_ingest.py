@@ -117,7 +117,7 @@ class NativeControls(WorkspaceCase):
 
     def test_filename_preview_and_review_backup_retry_controls(self):
         try:
-            import mixie_qt
+            import gui.window as mixie_qt
             from PySide6.QtCore import QTimer
             from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QLabel, QPushButton
         except ImportError:

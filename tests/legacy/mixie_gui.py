@@ -341,7 +341,7 @@ class AdvancedReviews(Screen):
         return self.rows[n] if isinstance(n, int) and 0 <= n < len(self.rows) else None
 
     async def on_select_changed(self, event):
-        import mixie_review_ui as ui
+        import reviewing.decisions as ui
         if self.armed:
             self.reset_confirmation()
         if event.select.id == 'review-album':
@@ -414,7 +414,7 @@ class AdvancedReviews(Screen):
             self.reset_confirmation()
 
     def fields(self, scope):
-        import mixie_review_ui as ui
+        import reviewing.decisions as ui
         options = ui.TRACK_FIELDS if isinstance(scope, str) and scope else (*ui.ALBUM_FIELDS,('cover','Cover file'))
         field = self.query_one('#review-field', Select)
         field.set_options([(label,name) for name,label in options])
@@ -1389,7 +1389,7 @@ class MixieGUI(App):
             thumb = event.get('cover_preview')
             if isinstance(thumb, str) and len(thumb) < 65536:
                 import base64
-                from mixie_review_display import picture
+                from reviewing.display import picture
                 try:
                     record['cover'] = picture(base64.b64decode(thumb, validate=True), 20)
                 except (OSError, ValueError):
@@ -1612,5 +1612,5 @@ class MixieGUI(App):
 
 
 def launch() -> None:
-    from mixie_qt import launch as launch_workstation
+    from gui.window import launch as launch_workstation
     launch_workstation()

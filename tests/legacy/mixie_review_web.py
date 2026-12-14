@@ -70,7 +70,7 @@ class Desk:
         return {'message':'Front cover saved.'}
 
     def handle(self, data):
-        from mixie_review_display import ALBUM, TRACK
+        from reviewing.display import ALBUM, TRACK
         if not self.available():
             raise ValueError('MIXIE is busy. Finish the current operation and reopen Review.')
         op = data.get('op')

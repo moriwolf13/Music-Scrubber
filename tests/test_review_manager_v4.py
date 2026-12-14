@@ -9,7 +9,7 @@ import hashlib
 from PIL import Image
 
 import mixie
-import mixie_review_ui as ui
+import reviewing.decisions as ui
 import tag
 from support import WorkspaceCase, make_audio, make_cover
 

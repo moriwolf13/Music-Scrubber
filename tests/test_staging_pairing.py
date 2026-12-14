@@ -8,7 +8,7 @@ import audio
 import mixie
 import mixie_finalizer as final
 import mixie_staging as staging
-import mixie_staging_match as pairing
+import ingest.pairing as pairing
 import sort
 import tag
 import test_offline_staging as previous

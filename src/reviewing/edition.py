@@ -177,7 +177,7 @@ def edition_draft(issue, mapping, fp, selected, tracks, row, metadata):
 
 
 def choose(service, issue, issues, selected, *, relative=None, position=None):
-    import mixie_review_ui as ui
+    import reviewing.decisions as ui
     fp = service.review_fingerprint(issue)
     details = issue.get('details') or {}
     if any(pin not in (None,fp) for pin in (issue.get('source_fingerprint'),details.get('source_fingerprint'))):

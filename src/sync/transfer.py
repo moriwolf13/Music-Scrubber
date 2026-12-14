@@ -13,11 +13,11 @@ import tempfile
 import threading
 import uuid
 
-from mixie_sync import DANGER, INCOMING, WRITES, batch_space, fingerprint, library_identity, policy, track_summary
-from mixie_sync_devices import digest, identify, inventory, write_state
-from mixie_sync_files import (CHUNK, Entry, checksum, confirm_entry, empty, parent_fd,
+from sync.planner import DANGER, INCOMING, WRITES, batch_space, fingerprint, library_identity, policy, track_summary
+from sync.devices import digest, identify, inventory, write_state
+from sync.files import (CHUNK, Entry, checksum, confirm_entry, empty, parent_fd,
                               remove, roots, scan, stamp)
-from mixie_sync_music import ArtworkError, album_art_cache, front_cover, part, prepare_copy, read, transform
+from sync.music import ArtworkError, album_art_cache, front_cover, part, prepare_copy, read, transform
 
 
 class Cancelled(Exception):

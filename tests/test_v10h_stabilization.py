@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from support import WorkspaceCase, make_audio
-import mixie_batch_duplicates as duplicates
+import ingest.duplicates as duplicates
 import mixie_terminal as terminal
 import pretty_runner
 import tag

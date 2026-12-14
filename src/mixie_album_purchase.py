@@ -16,7 +16,7 @@ import constants
 import lookup
 import mixie_recording_tags as labels
 import mixie_artwork
-import mixie_batch_duplicates
+import ingest.duplicates as mixie_batch_duplicates
 import mixie_library_merge as merge
 import sort
 import tag

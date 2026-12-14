@@ -9,11 +9,11 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QF
     QColorDialog, QLineEdit, QMainWindow, QMenu, QMessageBox, QSpinBox, QStackedWidget, QToolButton, QVBoxLayout)
 
 import mixie_config as config
-from mixie_qt_ingest import Ingest
-from mixie_qt_review import Review
-from mixie_qt_widgets import STYLE, box, button, dialog_text, label
+from gui.ingest import Ingest
+from gui.review import Review
+from gui.widgets import STYLE, box, button, dialog_text, label
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class Window(QMainWindow):
@@ -35,7 +35,7 @@ class Window(QMainWindow):
             tab.setCheckable(True)
             self.tabs[title] = tab
             line.addWidget(tab)
-        from mixie_qt_sync import SyncController
+        from gui.sync import SyncController
         self.sync = SyncController(self)
         line.addWidget(button('Sync', self.sync.request))
         line.addStretch()
@@ -134,7 +134,7 @@ class Window(QMainWindow):
             self.review.status.setText(feedback[op])
         if op in ('confirm','preview','batch_apply','retry_backup','recheck','check'):
             self.review.backup.reset()
-            from mixie_qt_progress import tint
+            from gui.progress import tint
             tint(self.review.progress,'accent')
             tint(self.review.meter,'accent')
             self.review.meter.setRange(0,0)

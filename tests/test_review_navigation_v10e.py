@@ -4,7 +4,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 import mixie
-import mixie_review_ui as ui
+import reviewing.decisions as ui
 
 class ReviewNavigationV10ETests(unittest.TestCase):
     def test_skip_visits_each_album_once_in_display_order(self):

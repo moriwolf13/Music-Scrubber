@@ -10,7 +10,7 @@ import unittest
 from mutagen import File
 from support import WorkspaceCase, make_cover
 import mixie
-import mixie_batch_duplicates as batch
+import ingest.duplicates as batch
 import sort
 import tag
 

@@ -501,7 +501,7 @@ def sort_inbox():
     _safe_directory(inbox_folder, create=True)
     _safe_directory(staging_folder, create=True)
     with _staging_lock():
-        import mixie_live_staging
+        import ingest.discovery as mixie_live_staging
         mixie_live_staging.resume()
         staged = _sort_inbox_locked(organize=organize)
         import mixie_staging

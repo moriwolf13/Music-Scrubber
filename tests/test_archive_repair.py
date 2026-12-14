@@ -100,7 +100,7 @@ class ArchiveRepairTests(archive_history.SharedDeliveryHistory):
         self.assertTrue(all(restored.get(path)==digest for path,digest in old.items()))
 
     def test_retire_closed_deliveries_preserves_active_receipts_and_current_zips(self):
-        import mixie_backup_retirement as retirement
+        import backups.retirement as retirement
         import re
         self.legacy(name='Finished', loose=True)
         self.legacy(name='Unfinished', cleanup=False)

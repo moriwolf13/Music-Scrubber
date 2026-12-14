@@ -17,7 +17,7 @@ from backups.coverage import Coverage
 import constants
 import mixie_archive_layout as layout
 import mixie_finalizer as final
-import mixie_library_backup as backup
+import backups.library as backup
 import mixie_shared_originals as shared
 import sort
 

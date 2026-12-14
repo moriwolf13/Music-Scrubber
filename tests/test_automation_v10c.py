@@ -7,7 +7,9 @@ import hashlib, shutil
 from PIL import Image
 from mutagen import File
 from mutagen.id3 import APIC
-import mixie, tag, mixie_review_ui
+import mixie
+import tag
+import reviewing.decisions as mixie_review_ui
 from support import WorkspaceCase, make_audio, make_cover
 
 class StabilizationV10CTests(WorkspaceCase):

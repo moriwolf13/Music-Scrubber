@@ -122,7 +122,7 @@ def _safe_filename(name):
 
 
 def _proof_path(path):
-    from mixie_release_ownership import historical
+    from ingest.ownership import historical
     return historical(live_path(path))
 
 
@@ -219,7 +219,7 @@ def _zip_inventory(destination):
 
 
 def _write_zip(root, artist, album, files, descriptor, *, existing_only=False):
-    import mixie_library_backup
+    import backups.library as mixie_library_backup
     if root != 'Library' or descriptor != {'type': 'corrected_library'}:
         raise ValueError('Only finished Music Library albums can be archived.')
     return mixie_library_backup.publish(_root(), artist, album, files, existing_only=existing_only)
@@ -263,7 +263,7 @@ def _validate_shared_originals(row, batch=None):
             raise RuntimeError('Invalid shared-originals delivery reference.')
     provenance = row['import_receipt']['source_manifest'].get('provenance') or {}
     if provenance.get('kind') == 'organized_album':
-        import mixie_staging_finalize
+        import ingest.finalize_staging as mixie_staging_finalize
         mixie_staging_finalize.validate_owner(row, by_name)
         return
     owner = by_name[row['import_name']]
@@ -535,7 +535,7 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
                 # pinned member and verify the entire replacement independently.
                 if key != 'library' or not row.get('library_hashes'):
                     raise RuntimeError(f'Finalization {key} archive no longer verifies.')
-                import mixie_library_backup
+                import backups.library as mixie_library_backup
                 inventory, compressed, _ = mixie_library_backup.inspect_zip(path)
                 accepted = _verified_revisions(row)
                 effective = {**row['library_hashes'], **accepted}
@@ -1133,7 +1133,7 @@ def is_album_finalized(service, issue, *, expected_fingerprint=None):
                 current = provenance(issue['import_name'], verify_payload=False)
                 if current is not None and current != manifest['provenance']:
                     continue
-                import mixie_staging_finalize
+                import ingest.finalize_staging as mixie_staging_finalize
                 mixie_staging_finalize.validate_owner(row, {s['name']:s for s in row['sources']})
             else:
                 if (row['receipt'] != entry['receipt'] or not row['sources']
@@ -1329,7 +1329,7 @@ def finish_verified_albums(service, albums, index=None, *, allow_source_cleanup=
     plans = mixie_staging.records()
     organized = {name: p for name, p in plans.items() if not p.get("direct")}
     if organized:
-        import mixie_staging_finalize
+        import ingest.finalize_staging as mixie_staging_finalize
         successes, errors = mixie_staging_finalize.finish(service, albums, records, organized,
                                                            batch, allow_source_cleanup, progress,
                                                            selected_only=selected_only)
@@ -1388,7 +1388,7 @@ def finish_verified_albums(service, albums, index=None, *, allow_source_cleanup=
             if _state()['active'] is not None:
                 break
     if plans and allow_source_cleanup:
-        import mixie_staging_finalize
+        import ingest.finalize_staging as mixie_staging_finalize
         direct = {k:p for k,p in plans.items() if not selected_only or k in by_import or p.get('direct') in by_import}
         mixie_staging_finalize.retire_direct(direct)
     if allow_source_cleanup and sort.clean_album_layout() and _state()['active'] is None:

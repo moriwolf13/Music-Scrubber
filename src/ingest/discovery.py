@@ -96,7 +96,7 @@ def capture(path, files):
 def active(staged, *, adopt_unmanaged):
     """Take inputs from live folders; original copies only substantiate these inputs."""
     import mixie_staging as stage
-    import mixie_review_session as reviews
+    import reviewing.session as reviews
     root = sort._safe_directory(sort.staging_folder)
     albums = stage.records()
     admitted = staged.live_sources

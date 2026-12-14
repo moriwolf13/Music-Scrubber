@@ -7,7 +7,7 @@ import hashlib
 import sys
 
 import mixie
-import mixie_review_ui as ui
+import reviewing.decisions as ui
 import mixie_terminal as terminal
 import tag
 from support import WorkspaceCase, make_audio

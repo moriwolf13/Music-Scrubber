@@ -232,7 +232,7 @@ def prepare(album, pinned, related_issues, *, requested=False):
                 Path(row['path']).relative_to(folder).as_posix() for row in album['tracks']}:
             return _blocked(album, 'A different review owns files in this folder.', requested)
         import mixie
-        import mixie_review_questions as questions
+        import reviewing.questions as questions
         pin = mixie.review_fingerprint(prior)
         draft = prior.get('interpretation') or {}
         if (prior.get('source_fingerprint') != pin or prior.get('review_status') == 'reviewed'
@@ -262,7 +262,7 @@ def prepare(album, pinned, related_issues, *, requested=False):
     sources = {}
     removed = set()
     grouped = []
-    import mixie_release_ownership as ownership
+    import ingest.ownership as ownership
     standalone = ownership.single(album)
     rows = {Path(row['path']).relative_to(folder).as_posix(): row for row in album['tracks']}
     recordings_by_slot = defaultdict(set)

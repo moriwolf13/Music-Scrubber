@@ -17,7 +17,7 @@ import audio
 import lookup
 import mixie
 import mixie_artwork as gallery
-import mixie_review_questions as questions
+import reviewing.questions as questions
 import mixie_album_purchase as purchase
 import mixie_archive_layout as layout
 import mixie_delivery_context as context

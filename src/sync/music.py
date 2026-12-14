@@ -18,8 +18,8 @@ import constants
 import mixie_artwork as art
 import mixie_config as config
 from mixie_versions import preferred_credit
-from mixie_sync_devices import digest
-from mixie_sync_files import Entry, folded, relative
+from sync.devices import digest
+from sync.files import Entry, folded, relative
 from sort import safe_path_part
 from tag import _metadata_from_audio
 

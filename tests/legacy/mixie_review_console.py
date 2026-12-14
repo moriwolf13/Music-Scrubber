@@ -8,7 +8,7 @@ from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Button, Collapsible, Footer, Header, Input, Select, Static
 
-import mixie_review_display as display
+import reviewing.display as display
 
 
 class Reviews(Screen):

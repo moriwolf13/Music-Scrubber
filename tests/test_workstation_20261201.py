@@ -9,7 +9,7 @@ import audio
 import lookup
 import mixie
 import mixie_config as config
-import mixie_manual_edition as editions
+import reviewing.edition as editions
 import mixie_recording_tags as labels
 import mixie_source_librarian as librarian
 import mixie_tag_sequence as sequence
@@ -137,7 +137,7 @@ class WorkstationTests(WorkspaceCase):
             librarian._recording_evidence(snapshot(items), 'SOS', 'ABBA', 'The Singles', True)
 
     def test_terminal_cover_opens_original_image_at_full_resolution(self):
-        import mixie_review_display as display
+        import reviewing.display as display
         data = BytesIO()
         Image.new('RGB', (450, 430), (26, 114, 163)).save(data, format='PNG')
         text = display.picture(data.getvalue(), columns=36)

@@ -10,8 +10,8 @@ from mutagen.flac import FLAC, Picture
 import mixie
 import mixie_finalizer as final
 import mixie_native_worker as worker
-import mixie_review_session as session
-import mixie_review_ui as ui
+import reviewing.session as session
+import reviewing.decisions as ui
 import mixie_workstation as desk
 import sort
 import tag
@@ -279,7 +279,7 @@ class ReviewBatch(staged.StagedFixture):
     def test_native_next_undo_restart_and_batch_with_changed_middle_album(self):
         try:
             from PySide6.QtWidgets import QApplication
-            import mixie_qt
+            import gui.window as mixie_qt
         except ImportError:
             self.skipTest('Native Qt dependencies are unavailable.')
         self.stack.enter_context(patch.dict(os.environ, QT_QPA_PLATFORM='offscreen'))

@@ -16,13 +16,13 @@ from PySide6.QtWidgets import (
 )
 
 import mixie_config as config
-import mixie_sync as engine
-from mixie_sync import DANGER, WRITES
-from mixie_sync_devices import (LEVELS, MODES, VERIFICATION, Options, eject, identify, preferences,
+import sync.planner as engine
+from sync.planner import DANGER, WRITES
+from sync.devices import (LEVELS, MODES, VERIFICATION, Options, eject, identify, preferences,
                                 profile_options, remember, removable, write_state)
-from mixie_sync_files import roots
-from mixie_sync_transfer import Cancelled, Control, apply
-from mixie_qt_widgets import box, button, label, scroll
+from sync.files import roots
+from sync.transfer import Cancelled, Control, apply
+from gui.widgets import box, button, label, scroll
 
 YES = QMessageBox.StandardButton.Yes
 CHECKED = Qt.CheckState.Checked
@@ -166,8 +166,8 @@ class Setup(QWidget):
         self.load()
 
     def sample(self):
-        from mixie_sync_music import Track, layout
-        from mixie_sync_files import Entry
+        from sync.music import Track, layout
+        from sync.files import Entry
         sample = Track(Entry(Path('Dramophone.flac'), ()), 'Caravan Palace', 'Caravan Palace',
                        'Panic', 'Dramophone', 'Electro swing', '2012', '', 1, 1, 9, 14, 0, '', 0, False)
         try:

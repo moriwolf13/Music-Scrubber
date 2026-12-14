@@ -14,9 +14,9 @@ from support import WorkspaceCase, make_audio, metadata_record
 import audio
 import mixie
 import mixie_archive_layout as layout
-import mixie_backup_retirement as retire
+import backups.retirement as retire
 import mixie_finalizer as final
-import mixie_library_backup as backup
+import backups.library as backup
 import mixie_shared_originals as shared
 import mixie_source_librarian as librarian
 import sort
@@ -408,7 +408,7 @@ class LibraryBackups(WorkspaceCase):
         from io import BytesIO
         from media.streams import open_audio, flac_digest
         from mutagen.flac import FLAC
-        from mixie_batch_duplicates import _decoded_signature
+        from ingest.duplicates import _decoded_signature
         path = make_audio(self.stage / 'id3.flac', title='Song')
         original = _decoded_signature(path)
         encoded = path.read_bytes()

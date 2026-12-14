@@ -1,7 +1,7 @@
 """Retest a copy of the live library after verifying its album ZIPs."""
 from contextlib import ExitStack
 import tempfile
-import mixie_library_backup as backups
+import backups.library as backups
 import os
 from pathlib import Path
 import re

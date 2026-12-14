@@ -571,7 +571,7 @@ class FingerprintPassTests(StagingIngest):
         self.assertEqual(before,sort.file_manifest(self.inbox))
 
     def test_fingerprints_select_the_lossless_copy_for_a_matching_wav_and_mp3(self):
-        import mixie_fingerprint_copies as copies
+        import ingest.fingerprints as copies
         from types import SimpleNamespace
         from unittest.mock import Mock
         from mutagen.id3 import TIT2, TALB, TPE1, TRCK

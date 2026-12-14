@@ -109,7 +109,7 @@ class UserReleaseDefaultsTests(WorkspaceCase):
         self.assertEqual({},lookup._verified_title_album_cohort(audits,remote))
 
     def test_review_screen_only_reuses_fingerprint_until_next_action(self):
-        import mixie_review_ui as ui
+        import reviewing.decisions as ui
         issue = {'album': 'Synthetic', 'import_name': 'Synthetic', 'tracks': ['Synthetic/x.flac']}
         with patch.object(mixie, 'review_fingerprint', return_value='a' * 64) as hashed:
             with ui._review_render_scope():

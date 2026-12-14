@@ -32,7 +32,7 @@ def apply_queue_state(issue):
 
 
 def recording_choices(issue):
-    from mixie_review_display import resolved_recordings
+    from reviewing.display import resolved_recordings
     flagged = {r['path'] for r in (issue.get('details') or {}).get('tracks') or ()
                if r.get('review_reason') and r.get('path')}
     missing = flagged - resolved_recordings(issue)
@@ -49,7 +49,7 @@ def has_review_question(issue):
 
 def _check_question(service, issue):
     if has_review_question(issue):
-        import mixie_review_questions as questions
+        import reviewing.questions as questions
         if questions.question(service, issue):
             raise ValueError('Resolve the album question before adding it to Apply All.')
 
@@ -180,7 +180,7 @@ def check_destinations(service, issue, decision, before):
 
 def review_action(selected, action, field, scope, value, confirmation, preview_token, *, revision=None):
     import mixie as service
-    import mixie_review_ui as ui
+    import reviewing.decisions as ui
     key = (selected.get('import_name'),sorted(selected.get('tracks') or ()))
     with service.ingest_session():
         issues = service.load_review_queue()
@@ -192,7 +192,7 @@ def review_action(selected, action, field, scope, value, confirmation, preview_t
             current_revision = review_revision(issue)
             if revision is not None and current_revision != revision:
                 raise ValueError('This album was edited in another window. Reload it before saving.')
-        import mixie_manual_edition as editions
+        import reviewing.edition as editions
         if action == 'retry-backup':
             return _apply_verified(service, issue, issues, backup_only=True)
         if action == 'edition-list':
@@ -252,7 +252,7 @@ def review_action(selected, action, field, scope, value, confirmation, preview_t
                            and set(r['tracks']) == set(issue['tracks'])), issue)
             return str(latest.get('reason') or 'File verification is still pending.'), None
         if action == 'group-copies':
-            import mixie_fingerprint_copies as copies
+            import ingest.fingerprints as copies
             import mixie_staging as staging
             plan = staging.records().get(issue['import_name'])
             if not plan:
@@ -276,7 +276,7 @@ def review_action(selected, action, field, scope, value, confirmation, preview_t
                                  'and choose their correct numbers or release slots.')
             return f'Grouped {count} verified duplicate(s). {len(album["tracks"])} tracks remain.', None
         if action in ('console-view','desk-view'):
-            import mixie_review_display as display
+            import reviewing.display as display
             model = display.model(service, issue)
             model['reset_draft'] = bool(issue.get('interpretation') or issue.get('chosen_edition'))
             if action == 'desk-view':
@@ -287,7 +287,7 @@ def review_action(selected, action, field, scope, value, confirmation, preview_t
             ui.save_choices(service,issue,issues,value)
             return 'Album edits saved.',None
         if action in ('play-selected','native-tags'):
-            import mixie_review_display as display
+            import reviewing.display as display
             if scope not in issue.get('tracks',()):
                 raise ValueError('Select a staged track.')
             _, path = service.review._source_path(scope)
@@ -301,7 +301,7 @@ def review_action(selected, action, field, scope, value, confirmation, preview_t
             return editions.choose(service,issue,issues,value), None
         if action == 'edition-map':
             return editions.choose(service,issue,issues,value[0],relative=scope,position=value[1]), None
-        import mixie_review_questions as questions
+        import reviewing.questions as questions
         if action == 'get-question':
             return questions.question(service,issue), None
         question_actions = {'answer-question':'choose', 'question-play':'play', 'question-library':'play',
@@ -329,7 +329,7 @@ def _approval(service, ui, issue, issues, action, fingerprint, revision, confirm
         if recording_choices(issue):
             raise ValueError('A recording choice is still pending for this album.')
     elif revision is not None:
-        import mixie_review_display as display
+        import reviewing.display as display
         view = display.model(service, issue)
         pending = [path for path,info in view['tracks'].items() if info['reason'] and not info['resolved']]
         if pending:
