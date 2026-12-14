@@ -37,6 +37,7 @@ class Options:
     unit: str = 'GiB'
     full: bool = False  # Compatibility with the original profile format.
     verification: str = 'Standard'
+    replaygain: bool = False
     discovery: str = 'Copy to Inbox'
     trash: str = ''
     empty_trash: bool = False
@@ -57,7 +58,7 @@ class Options:
                 or not 0 < self.reserve < (100 if self.unit == '%' else 1000000)
                 or not isinstance(self.trash, str)
                 or any(type(getattr(self, key)) is not bool for key in
-                       ('external_cover', 'omit_single_disc', 'full', 'empty_trash'))):
+                       ('replaygain', 'external_cover', 'omit_single_disc', 'full', 'empty_trash'))):
             raise ValueError('Invalid sync options or free-space reserve.')
 
     def minimum(self, total):

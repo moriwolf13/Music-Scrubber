@@ -124,7 +124,7 @@ def mount_id(fd):
 
 
 @contextmanager
-def parent_fd(device, rel, *, create=False, trash=False):
+def parent_fd(device, rel, *, create=False, trash=False, created=None):
     """Anchor mutations to the approved directory, even if its pathname is reused."""
     rel = relative(rel, trash=trash)
     device.verify()
@@ -134,10 +134,12 @@ def parent_fd(device, rel, *, create=False, trash=False):
         s = os.fstat(fd)
         if (mount_id(fd), s.st_dev, s.st_ino) != device.session:
             raise ValueError('Storage changed.')
-        for name in rel.parts[:-1]:
+        for index, name in enumerate(rel.parts[:-1], 1):
+            made = False
             if create:
                 try:
                     os.mkdir(name, dir_fd=fd)
+                    made = True
                 except FileExistsError:
                     pass
             child = os.open(name, flags, dir_fd=fd)
@@ -145,6 +147,8 @@ def parent_fd(device, rel, *, create=False, trash=False):
             fd = child
             if mount_id(fd) != device.session[0]:
                 raise ValueError('Refusing to cross a mount point.')
+            if made and created is not None:
+                created[str(Path(*rel.parts[:index]))] = os.fstat(fd).st_ino
         yield fd, rel.name
     finally:
         os.close(fd)

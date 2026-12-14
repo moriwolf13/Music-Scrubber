@@ -5,6 +5,9 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 import shutil
+import hashlib
+
+from mixie_versions import preferred_credit
 
 from mutagen import MutagenError
 
@@ -131,7 +134,20 @@ def library_identity(root):
 def policy(track, options, cover=False):
     if cover:
         return digest(['cover', options.resolution])
-    return digest([options.artwork, options.resolution, options.omit_single_disc, track.discs])
+    fields = [options.artwork, options.resolution, options.omit_single_disc, track.discs]
+    if options.replaygain:
+        from sync.loudness import VERSION
+        fields.append(VERSION)
+    return digest(fields)
+
+
+def same_edition(previous, track):
+    if previous == track.edition:
+        return True
+    # Only the artist alias can change. The album and release must still match.
+    credit, sep, rest = (previous or '').partition(' / ')
+    return bool(sep and norm(preferred_credit(credit)) == norm(track.credit)
+                and rest == ' / '.join((norm(track.album), norm(track.release))))
 
 
 def fingerprint(entry, track=None):
@@ -154,7 +170,8 @@ def cached_track(entry, summary):
     if not isinstance(values, dict) or summary.get('check') != digest([entry.revision, values]):
         return None
     try:
-        return Track(file=entry, **values)
+        t = Track(file=entry, **values)
+        return replace(t, credit=preferred_credit(t.credit), artist=preferred_credit(t.artist))
     except TypeError:
         return None
 
@@ -318,7 +335,7 @@ def preview(destination, options=None, progress=lambda *_: None):
         albums[track.edition].append(key)
     for album, keys in albums.items():
         old = [previous[k] for k in keys if k in previous]
-        if (old and all(row.get('complete') and row.get('group') == album
+        if (old and all(row.get('complete') and same_edition(row.get('group'), plan.tracks[keys[0]])
                         and row.get('library') == library_key for row in old)
                 and not any(by_name.get(folded(row['target'])) for row in old)
                 and not any(by_tag.get(plan.tracks[k].slot) for k in keys)):
@@ -388,9 +405,30 @@ def preview(destination, options=None, progress=lambda *_: None):
         known = row and row['target'] == here
         intact = known and ((unchanged(row, 'out', existing, remote_sig))
                             or sha(existing) == row['sha'])
-        if known and (row.get('library') != library_key or row.get('group') != track.edition):
+        alias = known and row.get('group') != track.edition
+        if known and (row.get('library') != library_key or (alias and not (
+                same_edition(row.get('group'), track) and sha(source) == row['source_sha']
+                and sha(existing) == row['sha']))):
             plan.add('Conflict', key, here, 'This path belonged to another library or edition. Preserved.',
                      track=track)
+            continue
+        # Compare the actual exported JPEG. Never assume that an existing
+        # picture belongs to us, even when adopting an exact match.
+        if cover and (not intact or not row.get('owned')):
+            try:
+                rendered = front_cover(source, options)
+            except (ValueError, OSError, MutagenError) as exc:
+                plan.add('Conflict', key, here, f'Cannot export cover: {exc}', track=track)
+                continue
+            if hashlib.sha256(rendered).hexdigest() != sha(existing):
+                plan.add('Conflict', key, here, 'Different device cover. Preserved.', track=track)
+                continue
+            plan.known[key] = dict(target=here, group=track.edition, policy=expected,
+                                   library=library_key, source_sha=sha(source), sha=sha(existing),
+                                   src_stamp=source_sig, src_revision=list(source.revision),
+                                   out_stamp=remote_sig, out_revision=list(existing.revision),
+                                   owned=False, complete=False)
+            plan.add('Unchanged', key, here, 'Matching cover', track=track)
             continue
         if known and not intact:
             if (not cover and here == target and here in other and other[here].compatible(track)

@@ -135,7 +135,10 @@ class Setup(QWidget):
         field(art, 'Maximum pixels', 'resolution', choice(['Original', 1200, 800, 600, 300]))
         field(art, 'Folder artwork', 'external_cover', QCheckBox('Include cover.jpg'))
         field(art, 'Single discs', 'omit_single_disc', QCheckBox('Omit disc tags on the device copy'))
-        art.addRow(label('For the H2, select JPEG. Audio always keeps its original encoding.', 'muted', True))
+        field(art, 'Track ReplayGain', 'replaygain', QCheckBox('Normalize playback volume on this device'))
+        art.addRow(row(button('Use H2 settings', self.h2), None))
+        art.addRow(label('Sets JPEG covers, single-disc omission and track gain. On Rockbox, select Track Gain '
+                         'with Prevent Clipping and 0 dB preamp. The library stays unchanged.', 'muted', True))
         storage = form('Storage && discovery')
         spin = QDoubleSpinBox()
         spin.setRange(.01, 999999)
@@ -164,6 +167,11 @@ class Setup(QWidget):
                         button('Save workstation preferences', self.save_workstation), None))
         work.addRow(label('Queue prepares a new preview only. Transfers always wait for your approval.', 'muted', True))
         self.load()
+
+    def h2(self):
+        self.form['artwork'].setCurrentText('JPEG')
+        for key in ('replaygain', 'omit_single_disc', 'external_cover'):
+            self.form[key].setChecked(True)
 
     def sample(self):
         from sync.music import Track, layout
@@ -668,7 +676,7 @@ class SyncDialog(QWidget):
                                           control=self.control, progress=progress), self.completed, 'Transferring')
 
     def completed(self, report):
-        self.heading.setText('Sync report')
+        self.heading.setText('Sync report · ' + report.text().splitlines()[0])
         self.report = report
         self.stack.setCurrentIndex(3)
         self.status.setText(str(self.plan.device.root))

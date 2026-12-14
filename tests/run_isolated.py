@@ -87,6 +87,7 @@ SOURCE_FILES = (
     "sync/cli.py",
     "sync/devices.py",
     "sync/files.py",
+    "sync/loudness.py",
     "sync/music.py",
     "sync/planner.py",
     "sync/transfer.py",

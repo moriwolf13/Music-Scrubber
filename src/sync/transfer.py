@@ -13,6 +13,7 @@ import tempfile
 import threading
 import uuid
 
+from sync.loudness import Measurements
 from sync.planner import DANGER, INCOMING, WRITES, batch_space, fingerprint, library_identity, policy, track_summary
 from sync.devices import digest, identify, inventory, write_state
 from sync.files import (CHUNK, Entry, checksum, confirm_entry, empty, parent_fd,
@@ -51,14 +52,19 @@ class Report:
     written: int = 0
     recovered: int = 0
     free: int | None = None
+    conflicts: int = 0
+    warnings: list = field(default_factory=list)
 
     def text(self):
         return '\n'.join([
-            'Stopped' if self.cancelled else 'Finished',
+            'Stopped' if self.cancelled else ('Finished with errors' if self.errors else
+            'Completed with warnings' if self.conflicts or self.warnings else 'Finished'),
             f'{len(self.done)} operations completed, {len(self.errors)} failed',
             f'{self.written:,} bytes written, {self.recovered:,} bytes removed',
             f'{sum(len(a) for a in self.discovered.values())} tracks copied to Inbox',
             f'{self.free:,} bytes free' if self.free is not None else 'Device unavailable',
+            f'{self.conflicts} conflicts preserved',
+            *['Warning   ' + text for text in self.warnings],
             *['Failed   ' + text for text in self.errors], *self.done])
 
 
@@ -84,10 +90,25 @@ def _verified_old(a):
     a.existing.verify()
 
 
-def _move(device, a):
+def _prune(device, source, created):
+    # Only an empty directory that MIXIE itself created may be removed.
+    for folder in source.path.relative_to(device.root).parents:
+        if str(folder) not in created:
+            continue
+        try:
+            with parent_fd(device, folder) as (fd, name):
+                if os.stat(name, dir_fd=fd, follow_symlinks=False).st_ino != created[str(folder)]:
+                    break
+                os.rmdir(name, dir_fd=fd)
+                del created[str(folder)]
+        except OSError:
+            break
+
+
+def _move(device, a, created):
     _verified_old(a)
     with parent_fd(device, a.existing.path.relative_to(device.root)) as (old_fd, old_name):
-        with parent_fd(device, a.target, create=True) as (fd, name):
+        with parent_fd(device, a.target, create=True, created=created) as (fd, name):
             confirm_entry(old_fd, old_name, a.existing)
             _publish(old_fd, old_name, fd, name)
     if checksum(device.root / a.target) != a.old_hash:
@@ -96,7 +117,7 @@ def _move(device, a):
 
 
 @contextmanager
-def prepared(plan, action):
+def prepared(plan, action, gains, control, progress):
     src = action.source
     src.verify()
     if action.kind in INCOMING or action.kind == 'Move':
@@ -108,18 +129,21 @@ def prepared(plan, action):
                 path.write_bytes(front_cover(src, plan.options))
             else:
                 shutil.copyfile(src.path, path)
-                prepare_copy(path, plan.tracks[action.key], plan.options)
+                gain = None
+                if plan.options.replaygain:
+                    gain = gains.tags(path, checksum(path), control, progress)
+                prepare_copy(path, plan.tracks[action.key], plan.options, gain)
             src.verify()
             yield path
     else:
         yield src.path
 
 
-def transfer(device, target, source, a, minimum, control, progress):
+def transfer(device, target, source, a, minimum, control, progress, created=None):
     """Write a unique sibling, flush and reread it before publishing."""
     size = source.stat().st_size
     require_space(device.root, minimum, size)
-    with parent_fd(device, target, create=True) as (fd, name):
+    with parent_fd(device, target, create=True, created=created) as (fd, name):
         tmp = '.mixie-copy-' + uuid.uuid4().hex + '.tmp'
         writer = os.open(tmp, os.O_EXCL | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
         try:
@@ -233,7 +257,10 @@ def apply(plan, selection=None, *, confirmed=False, exclusions=None, control=Non
 
 
 def _apply(plan, indices, exclusions, control, progress):
-    report = Report()
+    report = Report(conflicts=sum(a.kind == 'Conflict' for a in plan.actions),
+                    warnings=list(plan.warnings))
+    created = dict(plan.prior.get('created', {}))
+    gains = Measurements()
     device = plan.device
     opts = plan.options
     state = dict(plan.prior['files'])
@@ -260,7 +287,7 @@ def _apply(plan, indices, exclusions, control, progress):
 
     def persist():
         if (by_album or state != plan.prior['files'] or sorted(blocked) != plan.prior['excluded']):
-            write_state(device.key + '.json', dict(files=state, excluded=sorted(blocked)))
+            write_state(device.key + '.json', dict(files=state, excluded=sorted(blocked), created=created))
 
     expected = defaultdict(set)
     for key, track in plan.tracks.items():
@@ -302,16 +329,18 @@ def _apply(plan, indices, exclusions, control, progress):
                         progress('Preparing', 0, 1, a.target)
                         a.source.verify()
                         if a.kind == 'Move':
-                            out_hash = _move(device, a)
+                            out_hash = _move(device, a, created)
                             source_hash = plan.prior['files'].get(a.key, {}).get('source_sha', out_hash)
                         else:
-                            with prepared(plan, a) as path:
-                                out_hash, n = transfer(device, a.target, path, a, plan.minimum, control, progress)
+                            with prepared(plan, a, gains, control, progress) as path:
+                                out_hash, n = transfer(device, a.target, path, a, plan.minimum, control, progress, created)
                                 report.written += n
                                 source_hash = out_hash if path == a.source.path else checksum(a.source.path)
                         a.source.verify()
                         state[a.key] = _record(plan, a, out_hash, source_hash)
                         verified.add(a.key)
+                        if a.existing and a.existing.path != device.root / a.target:
+                            _prune(device, a.existing, created)
                     done += 1
                     report.done.append(a.kind + '   ' + a.target)
                     progress('Batch', done, total, a.target)
@@ -334,6 +363,7 @@ def _apply(plan, indices, exclusions, control, progress):
             break
     if not by_album:
         persist()
+    gains.save()
     try:
         device.verify()
         report.free = shutil.disk_usage(device.root).free

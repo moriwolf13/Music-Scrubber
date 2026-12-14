@@ -217,6 +217,8 @@ def _convert_image(data, fmt, limit):
 
 
 def transform(track, options):
+    if options.replaygain:
+        return True
     if options.omit_single_disc and track.discs == 1 and track.disc_tags:
         return True
     if not track.image_size:
@@ -239,7 +241,7 @@ def _unchanged_stream(source, copy, compare):
     return compare(source.path, copy)
 
 
-def prepare_copy(path, track, options):
+def prepare_copy(path, track, options, gain=None):
     """Modify only the disposable host copy. Check the encoded audio before publishing."""
     import mixie_library_merge
     audio = File(path)
@@ -265,10 +267,15 @@ def prepare_copy(path, track, options):
             for key in ('discnumber', 'disctotal', 'totaldiscs'):
                 if key in audio.tags:
                     del audio.tags[key]
+    if gain:
+        from sync import loudness
+        loudness.write(audio, gain)
     audio.save()
     if not _unchanged_stream(track.file, path, mixie_library_merge.identical_encoded_audio):
         raise ValueError('Audio packets differ after applying compatibility settings.')
     out = File(path)
+    if gain:
+        loudness.verify(out, gain)
     pictures = art.pictures(out)
     if options.artwork == 'Remove' and pictures:
         raise ValueError('Artwork removal failed.')
