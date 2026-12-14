@@ -83,3 +83,54 @@ def flac_digest(stream):
                 digest.update(data)
             return digest.digest()
     return None
+
+
+def mp3_digest(stream):
+    """Hash every complete Layer III frame. Only ignore bounded ID3 tags.
+
+    Keep the Xing/LAME frame, including gapless information. An unexpected
+    boundary, free-format header or unknown trailer leaves the copy protected.
+    """
+    lead = stream.read(4)
+    if lead[:3] == b'ID3':
+        tail = stream.read(6)
+        if lead[3] not in (2, 3, 4) or len(tail) != 6 or any(x > 127 for x in tail[2:]):
+            return None
+        size = sum(x << n for x, n in zip(tail[2:], (21, 14, 7, 0)))
+        if size > 32 * 1024**2:
+            return None
+        stream.seek(10 + size)
+        lead = stream.read(4)
+    sha = hashlib.sha256()
+    count = 0
+    while lead:
+        if lead[:3] == b'TAG' and len(lead) == 4 and len(stream.read(125)) == 124:
+            break
+        if len(lead) != 4 or lead[0] != 255 or lead[1] & 0xe6 != 0xe2:
+            return None
+        version = (lead[1] >> 3) & 3
+        bitrate, rate = lead[2] >> 4, (lead[2] >> 2) & 3
+        if version == 1 or bitrate in (0, 15) or rate == 3:
+            return None
+        hz = (44100, 48000, 32000)[rate] >> {3: 0, 2: 1, 0: 2}[version]
+        if version == 3:
+            kbps = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)[bitrate]
+        else:
+            kbps = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)[bitrate]
+        length = (144000 if version == 3 else 72000) * kbps // hz + ((lead[2] >> 1) & 1)
+        body = stream.read(length - 4)
+        if len(body) != length - 4:
+            return None
+        sha.update(lead + body)
+        count += 1
+        lead = stream.read(4)
+    return sha.digest() if count >= 2 else None
+
+
+def encoded_digest(name, stream):
+    suffix = Path(name).suffix.lower()
+    if suffix == '.mp3':
+        return mp3_digest(stream)
+    if suffix == '.flac':
+        return flac_digest(stream)
+    return None

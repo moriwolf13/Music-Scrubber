@@ -80,18 +80,18 @@ def _compare_names(previous, current):
     return renamed, unmatched
 
 
-def _retagged_flacs(archive, previous, files, renamed, unmatched):
-    """Pair new names by identical FLAC frames when a tag edit changed the file hash."""
-    from media.streams import flac_digest
-    candidates = [name for name in unmatched if name.lower().endswith('.flac')]
+def _retagged_tracks(archive, previous, files, renamed, unmatched):
+    """Pair new names by identical encoded frames when a tag edit changed the file hash."""
+    from media.streams import encoded_digest
+    candidates = [name for name in unmatched if name.lower().endswith(('.flac', '.mp3'))]
     if not candidates:
         return []
     used = {target for _, target in renamed}
     new = defaultdict(deque)
     for name in sorted(files.keys() - previous.keys() - used):
-        if name.lower().endswith('.flac'):
+        if name.lower().endswith(('.flac', '.mp3')):
             with files[name][0].open('rb') as stream:
-                checksum = flac_digest(stream)
+                checksum = encoded_digest(name, stream)
             if checksum:
                 new[checksum].append(name)
     pairs = []
@@ -99,7 +99,7 @@ def _retagged_flacs(archive, previous, files, renamed, unmatched):
         with zipfile.ZipFile(archive) as saved:
             for name in candidates:
                 with saved.open(name) as stream:
-                    checksum = flac_digest(stream)
+                    checksum = encoded_digest(name, stream)
                 if new.get(checksum):
                     pairs.append((name, new[checksum].popleft()))
     return pairs
@@ -178,7 +178,7 @@ def publish(root, artist, album, files, *, existing_only=False):
                 raise RuntimeError('Library ZIP changed during verification.')
             return str(path), digest, expected
         renamed, unmatched = _compare_names(old, expected)
-        retagged = _retagged_flacs(path, old, files, renamed, unmatched)
+        retagged = _retagged_tracks(path, old, files, renamed, unmatched)
         matched = {source for source, _ in retagged}
         unmatched = [name for name in unmatched if name not in matched]
     if existing_only:

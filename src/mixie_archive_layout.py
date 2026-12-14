@@ -268,6 +268,10 @@ def _archive_audit(backup, *, deep):
             name = str(p.relative_to(backup))
             if name not in pins:
                 import backups.library as mixie_library_backup
+                if p.is_relative_to(backup / 'Devices'):
+                    from sync.snapshots import inspect
+                    inspect(p)
+                    continue
                 if p.is_relative_to(backup / mixie_library_backup.RETAINED):
                     mixie_library_backup.inspect_zip(p, retained=True)
                     continue

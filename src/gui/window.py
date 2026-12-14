@@ -6,7 +6,7 @@ import sys
 from PySide6.QtCore import QProcess, Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QFormLayout,
-    QColorDialog, QLineEdit, QMainWindow, QMenu, QMessageBox, QSpinBox, QStackedWidget, QToolButton, QVBoxLayout)
+    QColorDialog, QLineEdit, QMainWindow, QMenu, QMessageBox, QSpinBox, QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
 import mixie_config as config
 from gui.ingest import Ingest
@@ -116,7 +116,7 @@ class Window(QMainWindow):
         if not busy:
             self.review.batch.setEnabled(not self.review.batch_busy and any(r['ready'] for r in self.review.rows))
 
-    def job(self,request,success,failed=None):
+    def job(self,request,success,failed=None,progress=None):
         if self.process:
             return
         self.notice.hide()
@@ -159,6 +159,8 @@ class Window(QMainWindow):
                     kind,value = item['type'],item['value']
                     if kind in ('result','error'):
                         self.packet[kind] = value
+                    elif kind == 'progress' and progress:
+                        progress(value)
                     elif kind=='transcript':
                         if op != 'retest_results':
                             self.transcript = value
@@ -359,9 +361,16 @@ class Window(QMainWindow):
 
     def settings(self):
         state = config.load()
-        dlg = QDialog(self)
+        from gui.storage import SettingsDialog, Storage
+        dlg = SettingsDialog(self)
         dlg.setWindowTitle('Workstation settings')
-        container = QVBoxLayout(dlg)
+        pages = QStackedWidget()
+        QVBoxLayout(dlg).addWidget(pages)
+        settings = QWidget()
+        pages.addWidget(settings)
+        storage = Storage(self, pages)
+        pages.addWidget(storage)
+        container = QVBoxLayout(settings)
         form = QFormLayout()
         container.addLayout(form)
         paths = {}
@@ -439,6 +448,7 @@ class Window(QMainWindow):
             self.theme()
             dlg.accept()
         actions,line = box(True)
+        line.addWidget(button('Storage and recovery', storage.show_page))
         line.addStretch()
         line.addWidget(button('Cancel',dlg.reject))
         line.addWidget(button('Save settings',save,'primary'))

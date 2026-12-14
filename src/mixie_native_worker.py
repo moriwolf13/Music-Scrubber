@@ -144,6 +144,11 @@ def execute(request):
         if op == 'ingest' and request.get('retest') and not request.get('discoveries'):
             return run_command(op, retest=True)
         return run_command(op, request.get("discoveries")) if "discoveries" in request else run_command(op)
+    if op == 'storage':
+        import mixie
+        from backups import storage
+        with mixie.ingest_session():
+            return storage.action(request, lambda text: send('progress', text))
     if op == 'resolve_backups':
         import mixie
         from backups.retention import resolve

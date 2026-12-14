@@ -3169,6 +3169,10 @@ def main():
             raise SystemExit('Use --resolve-backups TOKEN restore|retain|remove')
         with ingest_session():
             return resolve(*sys.argv[2:])
+    if sys.argv[1:2] == ['--migrate-backups']:
+        from backups.migration import cli
+        with ingest_session():
+            return cli(sys.argv[2:])
     if sys.argv[1:2] == ['--retire-backups']:
         from backups.retirement import retire
         args = sys.argv[2:]
@@ -3277,6 +3281,6 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
-        if sys.argv[1:2] not in (['--backup-library'], ['--retire-backups'], ['--resolve-backups']):
+        if sys.argv[1:2] not in (['--backup-library'], ['--retire-backups'], ['--resolve-backups'], ['--migrate-backups']):
             raise
         raise SystemExit(f'Backup operation incomplete: {error}') from None

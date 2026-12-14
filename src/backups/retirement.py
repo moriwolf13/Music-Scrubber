@@ -2,7 +2,7 @@
 
 A preview authorizes nothing. Apply requires a matching inventory, a full
 readback of the current library ZIPs and a fresh check of the live files.
-Never use a saved path as a deletion target or walk a parked work queue.
+Never use a saved path as a deletion target. Only migration checks parked media.
 """
 from collections import Counter
 from copy import deepcopy
@@ -30,12 +30,13 @@ def _files(folder):
     return {p: backup._stamp(p) for p in layout._files(folder)}
 
 
-def _readback(root, library):
+def _readback(root, library, notify=lambda _: None):
     hashes = sort.file_manifest(library)
     if not any(Path(name).suffix.lower() in constants.music_file_types for name in hashes):
         raise RuntimeError('No live library music. All history retained.')
     albums = backup.groups(library, hashes)
     for index, ((artist, album), files) in enumerate(sorted(albums.items()), 1):
+        notify(f'Verifying album {index}/{len(albums)} · {artist} / {album}')
         print(f'[{index}/{len(albums)}] Verifying {artist} / {album}', flush=True)
         path = root / 'Library' / artist / (album + '.zip')
         saved, _, _ = backup.inspect_zip(path)
@@ -96,6 +97,7 @@ def _release_closed_pins(state, hashes, library):
             raise ValueError('Duplicate transaction identity. History retained.')
         completed[key] = txn
     state['completed'] = completed
+    return len(converted)
 
 
 def _original(path, coverage):
@@ -152,13 +154,15 @@ def _old_albums(root, albums, pins, coverage, queue):
             if inventory[backup.MANIFEST] in single_pins:
                 continue
             files = albums.get((artist, stem))
-            if not files:
+            if not files or not coverage.same_album(path, inventory, files):
+                if coverage.recovery:
+                    coverage.archive(path, inventory)
                 continue
-            if coverage.same_album(path, inventory, files) and stamp == backup._stamp(path):
+            if stamp == backup._stamp(path):
                 queue(path, 'superseded album ZIPs', stamp)
 
 
-def retire(token=None):
+def retire(token=None, *, migration=None):
     """Run under the ingest lock. Operate only on fixed, independently inventoried paths."""
     import archive
     root = sort._safe_directory(archive.backup_folder)
@@ -186,12 +190,15 @@ def retire(token=None):
 
     print('Checking current Music Library and reading back the album ZIPs…', flush=True)
     existing_zips = _files(root / 'Library')
-    hashes = _readback(root, library)
+    notify = migration.event if migration else lambda _: None
+    hashes = _readback(root, library, notify)
     if _files(root / 'Library') != existing_zips:
         raise RuntimeError('Library backups changed during verification.')
-    _release_closed_pins(state, hashes, library)
+    converted = _release_closed_pins(state, hashes, library)
+    if migration:
+        migration.changed_receipts = converted
     pins = json.dumps(state, ensure_ascii=False)
-    coverage = Coverage(library, hashes)
+    coverage = Coverage(library, hashes, migration)
     protected = set()
     actions, stamps, changes = {}, {}, {}
     def queue(path, kind, stamp):
@@ -200,8 +207,7 @@ def retire(token=None):
 
     _old_albums(root, backup.groups(library, hashes), pins, coverage, queue)
 
-    # Retiring old snapshots ends rollback for old retests. Never remove their
-    # Inbox, staging, provenance, settings, unmatched files or earlier library.
+    # Only an explicit migration examines the former retest trees.
     if sessions.exists():
         for session in sorted(sessions.iterdir()):
             if not re.fullmatch('[a-f0-9]{24}', session.name):
@@ -209,7 +215,9 @@ def retire(token=None):
             doc = session / 'session.json'
             data = layout.read(doc)
             parked = session / 'trees'
-            if parked.exists():
+            if migration and os.path.lexists(parked):
+                migration.parked_tree(doc, data, coverage, queue, pins)
+            elif parked.exists():
                 amount = sum(p.stat().st_size for p in layout._files(parked))
                 print(f'Protected parked retest folders: {parked} ({amount / 1024**3:.2f} GiB)')
             if data.get('library_only'):
@@ -227,9 +235,15 @@ def retire(token=None):
                 changes[doc] = data
     for path in layout._files(work / 'library-snapshots'):
         match = re.fullmatch(r'(MusicLibrary-[0-9a-f]{16}|FullLibrary-[0-9a-f]{20})\.zip', path.name)
-        if not match or path.name in pins or path.name in protected:
+        pinned = path.name in pins or path.name in protected
+        if not match or pinned:
+            if migration:
+                migration.protected.append(path.name)
+                if match:
+                    coverage.archive(path, sort.zip_manifest(path))
             print('Retained snapshot:', path.name)
             continue
+        notify('Checking snapshot · ' + path.name)
         print('Checking snapshot', path.name, flush=True)
         before = backup._stamp(path)
         inventory = sort.zip_manifest(path)
@@ -239,35 +253,45 @@ def retire(token=None):
             queue(path, 'prior library ZIPs', before)
     changes = {doc: data for doc, data in changes.items()
                if work / 'library-snapshots' / Path(data['snapshot']).name in stamps}
+    if migration:
+        changes.update(migration.parked)
     retired = set()
     for folder in (root / 'Originals', work / 'v1-rollback' / 'Originals'):
         for path in layout._files(folder):
             if path.suffix != '.zip':
                 continue
             before = backup._stamp(path)
+            notify('Checking old download · ' + path.name)
             print('Checking old download ZIP', path.name, flush=True)
             try:
                 ident = _original(path, coverage)
             except (ValueError, zipfile.BadZipFile, NotImplementedError, KeyError) as error:
+                if migration:
+                    migration.protected.append(path.name)
                 print(f'Kept unverified original {path.name}: {error}')
                 continue
             if not ident or ident in pins or path.name in pins or before != backup._stamp(path):
+                if migration:
+                    migration.protected.append(path.name)
                 print('Retained original:', path.name)
                 continue
             queue(path, 'original delivery ZIPs', before)
             retired.add(ident)
     for folder in sorted((work / 'source-snapshots').iterdir()) if layout.directory(work / 'source-snapshots').exists() else ():
-        if not re.fullmatch(r'[0-9a-f]{12}-[0-9a-f]{20}', folder.name) or folder.name in pins:
+        if not re.fullmatch(r'[0-9a-f]{12}-[0-9a-f]{20}', folder.name) or (folder.name in pins and not migration):
             continue
         before = _files(folder)
+        notify('Checking old staging · ' + folder.name)
         print('Checking old staging snapshot', folder.name, flush=True)
-        if not _old_source(folder, coverage):
+        if not _old_source(folder, coverage) or folder.name in pins:
+            if migration:
+                migration.protected.append(folder.name)
             continue
         if _files(folder) != before:
             raise RuntimeError('Legacy staging snapshot changed.')
         for path in before:
             queue(path, 'staging snapshots', before[path])
-    if not stamps:
+    if not stamps and not migration:
         if token:
             raise RuntimeError('Preview changed. No deletions. Preview again.')
         print('No eligible legacy backups. Active references and unknown files were retained.')
@@ -277,6 +301,12 @@ def retire(token=None):
     totals = Counter()
     for path, kind in actions.items():
         totals[kind] += stamps[path][2]
+    if migration:
+        # Include the proposed receipt conversions. Their eligibility depends
+        # on live source paths as well as the contents of the receipt ledger.
+        if not migration.review(_id([check, state]), totals, changes):
+            return
+        token = check
     print(f'Current library verified: {len(hashes):,} files in {library}')
     print(f'Eligible backup history under {root} and {work}:')
     for kind, size in totals.items():
@@ -285,7 +315,8 @@ def retire(token=None):
     print('including older tags, covers and sidecars. Every recognized track has a verified copy.')
     print('This ends rollback for these older retests:')
     print(', '.join(path.parent.name for path in changes) or 'None')
-    print('Parked library, Inbox, staging and provenance trees remain untouched.')
+    if not migration:
+        print('Parked library, Inbox, staging and provenance trees remain untouched.')
     if not token:
         print('Preview only. To discard this exact set, use:')
         print('.venv/bin/python mixie.py --retire-backups --discard-history ' + check)
@@ -303,12 +334,18 @@ def retire(token=None):
         if layout.read(doc) != data:
             raise RuntimeError('Retest changed during retirement.')
         data['rollback_retired'] = True
-        if Path(data['snapshot']).name not in protected and Path(data['snapshot']).name not in pins:
+        # A covered parked file can retire rollback even when the recovery
+        # ZIP is still needed by a receipt or contains unmatched material.
+        snapshot = work / 'library-snapshots' / Path(data['snapshot']).name
+        if snapshot in stamps and snapshot.name not in protected and snapshot.name not in pins:
             data['library_only'] = True
         sort._atomic_json(doc, data)
     marker['retired_originals'] = sorted(set(marker.get('retired_originals', ())) | retired)
     sort._atomic_json(work / layout.MARKER, marker)
-    for path in sorted(stamps, key=lambda p: p.name == 'manifest.json'):
+    order = sorted(stamps, key=lambda p: p.name == 'manifest.json')
+    for index, path in enumerate(order, 1):
+        if index == 1 or index % 25 == 0 or index == len(order):
+            notify(f'Retiring verified history · {index}/{len(order)}')
         if backup._stamp(path) != stamps[path]:
             raise RuntimeError('Changed backup retained. Preview remaining history again.')
         path.unlink()
@@ -318,4 +355,11 @@ def retire(token=None):
         for parent, _, _ in os.walk(tree, topdown=False):
             if not any(Path(parent).iterdir()):
                 Path(parent).rmdir()
+    if migration:
+        for tree in migration.folders:
+            for parent, _, _ in os.walk(tree, topdown=False):
+                if not any(Path(parent).iterdir()):
+                    Path(parent).rmdir()
+        migration.summary = ('Migration complete. Current backups and unmatched recordings kept.\n'
+                             f'{sum(totals.values()) / 1024**3:.2f} GiB of selected history removed.')
     print('Retired the approved backup history. Current album ZIPs retained.')
