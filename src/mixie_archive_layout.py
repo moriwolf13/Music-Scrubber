@@ -171,13 +171,15 @@ def _copy_bytes(jobs, scratch):
 
 def visible_tree(backup, *, recovering=False):
     """Count artist ZIPs and identify every misplaced entry without opening music."""
+    from mixie_library_backup import RETAINED
     backup = directory(Path(backup))
     counts = {'Library': 0, 'Originals': 0}
+    retained = 0
     other, directories = [], []
     for parent, dirs, files in os.walk(backup, onerror=_raise) if backup.exists() else ():
         for name in dirs:
             rel = directory(Path(parent) / name).relative_to(backup)
-            if rel.parts[0] not in counts or len(rel.parts) > 2:
+            if (rel.parts[0] not in counts and rel.parts[0] != RETAINED) or len(rel.parts) > 2:
                 directories.append(str(rel))
         for name in files:
             path = Path(parent) / name
@@ -202,9 +204,11 @@ def visible_tree(backup, *, recovering=False):
                 regular(path)
             if len(rel.parts) == 3 and rel.parts[0] in counts and path.suffix == '.zip':
                 counts[rel.parts[0]] += 1
+            elif len(rel.parts) == 3 and rel.parts[0] == RETAINED and path.suffix == '.zip':
+                retained += 1
             else:
                 other.append(str(rel))
-    return {'visible_zips': counts, 'nonconforming_files': sorted(other),
+    return {'visible_zips': counts, 'retained_zips': retained, 'nonconforming_files': sorted(other),
             'unexpected_directories': sorted(directories)}
 
 
@@ -260,8 +264,11 @@ def _archive_audit(backup, *, deep):
             checked += 1
             name = str(p.relative_to(backup))
             if name not in pins:
+                import mixie_library_backup
+                if p.is_relative_to(backup / mixie_library_backup.RETAINED):
+                    mixie_library_backup.inspect_zip(p, retained=True)
+                    continue
                 if p.is_relative_to(backup / 'Library'):
-                    import mixie_library_backup
                     mixie_library_backup.inspect_zip(p)
                     continue
                 sort.zip_manifest(p)

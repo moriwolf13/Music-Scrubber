@@ -140,6 +140,7 @@ def retire(token=None):
             if source.resolve().is_relative_to(store) or store.is_relative_to(source.resolve()):
                 raise ValueError('Archive cleanup overlaps a live music folder.')
     old = _id(state)
+    backup.report_retained(root)
     print('Checking current Music Library and reading back the album ZIPs…', flush=True)
     existing_zips = _files(root / 'Library')
     hashes = _readback(root, library)

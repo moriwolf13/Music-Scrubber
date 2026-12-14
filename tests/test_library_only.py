@@ -33,8 +33,98 @@ class LibraryBackups(WorkspaceCase):
         self.state = layout.state(self.backup)
 
     def run_backup(self):
-        with patch.object(mixie.sys, 'argv', ['mixie.py', '--backup-library']), redirect_stdout(StringIO()):
+        self.output = StringIO()
+        with patch.object(mixie.sys, 'argv', ['mixie.py', '--backup-library']), redirect_stdout(self.output):
             mixie.main()
+        return self.output.getvalue()
+
+    def test_dirty_mind_numbered_to_title_only_checks_bytes_and_finishes_sweep(self):
+        album = self.library / '3OH!3' / 'Dirty Mind (Single)'
+        album.mkdir(parents=True)
+        track = album / '01 - Dirty Mind.flac'
+        track.write_bytes(b'this exact song')
+        self.run_backup()
+        track.rename(album / 'Dirty Mind.flac')
+        self.track.write_bytes(b'newer unrelated album')
+        output = self.run_backup()
+        self.assertIn('01 - Dirty Mind.flac -> Dirty Mind.flac', output)
+        self.assertIn('Verified 3 files in 2 ZIPs', output)
+        path = self.backup / 'Library/3OH!3/Dirty Mind (Single).zip'
+        with zipfile.ZipFile(path) as z:
+            self.assertEqual(set(z.namelist()), {backup.MANIFEST, 'Dirty Mind.flac'})
+            self.assertEqual(z.read('Dirty Mind.flac'), b'this exact song')
+        self.assertFalse((self.backup / backup.RETAINED).exists())
+        with zipfile.ZipFile(self.path) as z:
+            self.assertEqual(z.read('Disc 1/Song.flac'), self.track.read_bytes())
+        self.assertEqual(retire._readback(self.backup, self.library), sort.file_manifest(self.library))
+
+    def test_unmatched_old_file_kept_once_and_never_retired_with_snapshots(self):
+        extra = self.album / 'lost.flac'
+        extra.write_bytes(b'only remaining copy')
+        self.run_backup()
+        old_zip = self.path.read_bytes()
+        extra.unlink()
+        # Identical bytes in another album cannot explain a missing track here.
+        other = self.library / 'Later Artist' / 'Album'
+        other.mkdir(parents=True)
+        (other/'lost.flac').write_bytes(b'only remaining copy')
+        output = self.run_backup()
+        self.assertIn('No exact match in this album: lost.flac', output)
+        self.assertIn('Verified 3 files in 2 ZIPs', output)
+        retained, = (self.backup / backup.RETAINED / 'Artist').glob('*.zip')
+        self.assertEqual(retained.read_bytes(), old_zip)
+        self.assertNotIn('lost.flac', sort.zip_manifest(self.path))
+        self.assertEqual(layout.audit(self.backup, deep=True)['retained_zips'], 1)
+        before = sort.file_manifest(self.backup)
+        self.run_backup()
+        self.assertEqual(before, sort.file_manifest(self.backup))
+        old = self.legacy()
+        retire.retire(self.preview())
+        self.assertFalse(old.exists())
+        self.assertEqual(before, sort.file_manifest(self.backup))
+
+    def test_duplicate_hashes_cannot_explain_two_missing_names_with_one_file(self):
+        a = self.album / 'Disc 2'
+        a.mkdir()
+        (a / self.track.name).write_bytes(self.track.read_bytes())
+        self.run_backup()
+        self.track.rename(self.album / 'Title.flac')
+        (a / self.track.name).unlink()
+        output = self.run_backup()
+        self.assertEqual(output.count('No exact match in this album'), 1)
+        retained, = (self.backup / backup.RETAINED).rglob('*.zip')
+        self.assertEqual(len(sort.zip_manifest(retained)), 4)
+
+    def test_conflict_preservation_rolls_back_on_failed_publication(self):
+        self.run_backup()
+        before = self.path.read_bytes()
+        self.track.unlink()
+        rename = layout.rename_noreplace
+        def fail_once(source, target):
+            if source.suffix == '.tmp':
+                raise OSError('simulated interrupted publication')
+            return rename(source, target)
+        with patch.object(layout, 'rename_noreplace', fail_once), self.assertRaises(OSError):
+            self.run_backup()
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(list(self.backup.rglob('*.zip')), [self.path])
+        self.assertFalse(list(self.backup.rglob('*.tmp')))
+
+    def test_bad_album_is_reported_after_other_albums_and_blocks_retirement(self):
+        self.run_backup()
+        old = self.legacy()
+        self.path.write_bytes(b'unknown file')
+        other = self.library / 'Zed' / 'Another'
+        other.mkdir(parents=True)
+        (other / 'Second.flac').write_bytes(b'music')
+        with self.assertRaises(zipfile.BadZipFile):
+            self.run_backup()
+        self.assertIn('Verified 1 of 2 ZIPs', self.output.getvalue())
+        self.assertTrue((self.backup / 'Library/Zed/Another.zip').exists())
+        self.assertEqual(self.path.read_bytes(), b'unknown file')
+        with self.assertRaises(zipfile.BadZipFile):
+            retire.retire()
+        self.assertTrue(old.exists())
 
     def test_fresh_default_library_only_level_nine_incremental(self):
         (self.inbox / 'unreviewed.mp3').write_bytes(b'not ready')

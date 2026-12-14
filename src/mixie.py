@@ -142,6 +142,8 @@ def _prepare_artist_archives(*, mirror=None):
 def _print_archive_layout(report):
     counts = report['visible_zips']
     print(f"Artist ZIP folders: {counts['Originals']} Originals, {counts['Library']} Library.")
+    if report.get('retained_zips'):
+        print(f"Older album ZIPs kept for comparison: {report['retained_zips']}")
     print(f"Files outside the layout: {len(report['nonconforming_files'])}. "
           f"Unexpected directories: {len(report['unexpected_directories'])}.")
 
@@ -7873,4 +7875,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
+        if sys.argv[1:2] not in (['--backup-library'], ['--retire-backups']):
+            raise
+        raise SystemExit(f'Backup operation incomplete: {error}') from None

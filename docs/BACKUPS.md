@@ -20,7 +20,11 @@ Only the finished library goes into new backups. MIXIE keeps receipts and checks
 
 MIXIE works one album at a time. It checks free space for a temporary ZIP next to the destination, including at least 64 MiB of headroom. It rereads the ZIP and compares every member against the library before replacing the previous copy. A failed write leaves the old backup in place.
 
-If a library file disappeared or changed names, MIXIE keeps the previous ZIP and reports the conflict. Compare it with the live album before deciding what to keep. Removing a whole album from the library does not automatically remove its backup.
+If a filename changed, MIXIE checks the SHA-256 of the old member against new names in the same album. Each new file can account for one old file. A byte-for-byte match lets MIXIE use the new name without keeping a second ZIP.
+
+When an old name disappears without an exact match, MIXIE prints the unmatched name and moves the existing ZIP to `.backups/Retained/Artist/` after verifying its replacement. The current ZIP in `.backups/Library/` contains exactly the files in the live album. A track that was renamed and retagged can end up here even if the recording sounds the same. Compare the files before deciding what to keep. The cleanup command leaves retained ZIPs alone. Removing an entire album from the library also leaves its backup in place.
+
+If an album ZIP is corrupt or unrecognized, MIXIE leaves it in place, finishes checking other albums and reports an incomplete backup. Resolve any reported failures before proceeding to cleanup.
 
 ## Reclaim space from older versions
 
