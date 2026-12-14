@@ -14,7 +14,7 @@ The full backup includes files at the library root and artist level in the loose
 
 MIXIE uses lossless ZIP Deflate at level 9. Already compressed FLAC and MP3 files may shrink very little. MIXIE reuses unchanged, verified ZIPs. The first run after upgrading can take a while as it recompresses older uncompressed ZIPs.
 
-Only the finished library goes into new backups. MIXIE keeps receipts and checksums to finish interrupted work. It makes no new download archives, staging snapshots, full-library images or parked copies during retests. The Inbox and staging can still contain work in progress.
+Music backups contain the finished library. Optional [device backups](SYNC.md#back-up-and-restore-a-player) keep settings and other non-music files separately in `.backups/Devices/`. MIXIE keeps receipts and checksums to finish interrupted work. It makes no new download archives, staging snapshots, full-library images or parked copies during retests. The Inbox and staging can still contain work in progress.
 
 ## When a backup changes
 
@@ -22,9 +22,9 @@ MIXIE works one album at a time. It checks free space for a temporary ZIP next t
 
 If a filename changed, MIXIE checks the SHA-256 of the old member against new names in the same album. Each new file can account for one old file. A byte-for-byte match lets MIXIE use the new name without keeping a second ZIP.
 
-For a renamed FLAC with changed tags, MIXIE checks the stream information and encoded frames before deciding whether a second ZIP is necessary. Each new file can still account for only one previous name.
+For a renamed FLAC or MP3 with changed tags, MIXIE compares the encoded frames. It also checks FLAC stream information. An MP3 with an unknown trailer or an incomplete frame needs a whole-file match. Each new file can still account for only one previous name.
 
-When an old name disappears without a verified match, MIXIE prints the unmatched name and moves the existing ZIP to `.backups/Retained/Artist/` after verifying its replacement. The current ZIP in `.backups/Library/` contains exactly the files in the live album. A track that was renamed and retagged can end up here even if the recording sounds the same. The cleanup preview can match retagged FLACs against that same album by checking the stream header and every encoded frame. An unresolved recording keeps the whole ZIP out of cleanup.
+When an old name disappears without a verified match, MIXIE prints the unmatched name and moves the existing ZIP to `.backups/Retained/Artist/` after verifying its replacement. The current ZIP in `.backups/Library/` contains exactly the files in the live album. A track that was renamed and retagged can end up here even if the recording sounds the same. An unresolved recording keeps the whole ZIP out of cleanup.
 
 A standalone single can have a receipt from a previous import. When a verified album recording takes its place, MIXIE checks both library ZIPs and saves a small ownership receipt. It no longer parks loose audio files in hidden application state. A ZIP that still proves an older import can remain in the backup folder.
 
@@ -46,15 +46,23 @@ If an album ZIP is corrupt or unrecognized, MIXIE leaves it in place, finishes c
 
 ## Reclaim space from older versions
 
-Close MIXIE and finish any pending cleanup. If you still want to restore an earlier retest, do that before discarding history. Run these commands in order.
+Finish any pending import cleanup. If you need to restore an earlier retest, do that first. Once you retire part of a parked retest, you cannot roll back that session.
+
+1. Run **Workstation → Backup Library**. Resolve any failures. Check that the library path is the one you want.
+2. Under **Workstation → Settings → Storage and recovery**, choose **Preview migration**. The scan reads the live music and current ZIPs, then checks older backups and parked retest files. A large collection may take a while. The preview changes no music.
+3. Filter the unmatched recordings and check only the ones you want. **Recover selected** copies them to a new `Recovered-…` drop in Inbox and verifies the copies. It leaves the old files in place. Identical files appear once. Different versions can appear under the same title, so check the path, size and checksum.
+4. Run Auto-Ingest, finish any review, run Backup Library again and preview migration again. An Inbox copy alone never counts as backup coverage.
+5. Check the size and the listed retests. **Retire verified history** permanently removes the eligible copies after confirmation. This discards old tags, covers, booklets and original containers in those copies. MIXIE checks the plan again and stops if it has changed.
+
+Cleanup needs a whole-file SHA-256 match or verified identical FLAC or MP3 audio in the backed-up library. A similar title or fingerprint is insufficient. An unmatched recording protects its archive. Receipts that still depend on older files can also keep them in place. The space estimate counts file bytes. Actual free space can differ. Do not delete entire state or retest folders.
+
+### Terminal
+
+Close the desktop app first. The preview prints a confirmation token and the commands for that inventory. Use the printed recovery command with comma-separated row numbers to copy recordings, or the separate finish command for permanent cleanup. Run a fresh preview after an interruption.
 
 ```bash
 .venv/bin/python mixie.py --backup-library &&
-.venv/bin/python mixie.py --retire-backups
+.venv/bin/python mixie.py --migrate-backups
 ```
 
-The second command previews eligible old backups. It checks the live library and all current album ZIPs, then reads the old files. A track needs a whole-file SHA-256 match or, for retagged FLACs, an exact match of the stream information and encoded frames. A matching name or a similar fingerprint alone cannot authorize removal. This can take a long time on a large collection. The preview lists sizes by category and shows a separate confirmation command. Stop here to keep everything.
-
-**The confirmation command permanently removes the listed history.** This can include old tags, covers, booklets, sidecars and original download containers. Read the list before confirming. A protected archive may still take up space after cleanup. It also ends rollback for the listed retests. Only run it if you are comfortable losing that history. MIXIE verifies the inventories again and refuses a stale confirmation.
-
-Unrecognized files, backups needed by open receipts, and older parked library, Inbox, staging and provenance folders are retained. Do not delete entire state or retest directories. They can still contain unfinished work. If interrupted, run the preview again to inspect what remains.
+The earlier `--retire-backups` command still previews old backup files without examining individual files in parked retest folders.

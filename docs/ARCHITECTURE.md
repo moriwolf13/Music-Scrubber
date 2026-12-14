@@ -36,6 +36,10 @@ Once the library copy and its backup verify, MIXIE clears the finished album fro
 
 ## Sync
 
-For the HiFi Walker H2 running Rockbox, choose JPEG in Sync. MIXIE converts artwork on the device copy, preserves picture roles, and writes the JPEG format into the audio tag (`image/jpeg` where applicable). Sync leaves the Music Library and its backups unchanged. A cover conversion failure defers the rest of the affected album. Storage and verification errors stop the transfer.
+The [H2 preset](SYNC.md#level-playback-on-the-h2) enables JPEG covers and track loudness tags. When requested, FFmpeg measures the track before MIXIE writes and verifies ReplayGain metadata on the player copy. The local measurement cache contains checksums and numbers only.
+
+Optional [device backups](SYNC.md#back-up-and-restore-a-player) have a separate folder scope and confirmation. Automatic mode verifies a snapshot under `.backups/Devices/` before music transfers. Restore checks the destination against the preview before writing each file.
+
+For artwork, choose JPEG in Sync. MIXIE converts artwork on the device copy, preserves picture roles, and writes the JPEG format into the audio tag (`image/jpeg` where applicable). Sync leaves the Music Library and its backups unchanged. A cover conversion failure defers the rest of the affected album. Storage and verification errors stop the transfer.
 
 To check device compatibility, sync a track with an embedded PNG, read back the JPEG from the device copy, and check that the H2 displays it. Compare the library file's checksum before and after sync.

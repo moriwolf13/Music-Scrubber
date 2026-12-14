@@ -31,9 +31,11 @@ To stage downloads offline, run `.venv/bin/python mixie.py --stage-only`. To see
 
 After import, MIXIE verifies one compressed ZIP of the finished album. Downloads are never archived. Use **Workstation → Backup Library** to check the whole collection. A download that supplied several albums stays in the Inbox until all of them are accounted for. If a backup or cleanup was interrupted, open **Workstation → Finish verified backups and cleanup**.
 
+Older installation with a large backup folder? After checking the library, use **Workstation → Settings → Storage and recovery → Preview migration**. You can recover missing music without deleting anything. Read the [backup guide](docs/BACKUPS.md) before retiring history.
+
 ## Sync a player
 
-Open **Sync** in the desktop app and choose a mounted music folder. Set the folder order, filenames, artwork and free space to keep. Choose **Preview sync** to compare tracks without changing either collection. Expand the list to adjust individual albums or tracks before you start. The [Sync guide](docs/SYNC.md) covers device profiles, copying new music into Inbox and the rules for removing files.
+Open **Sync** in the desktop app and choose a mounted music folder. Set the folder order, filenames, artwork and free space to keep. Choose **Preview sync** to compare tracks without changing either collection. Expand the list to adjust individual albums or tracks before you start. Choose **Compatibility → Use H2 settings** for JPEG artwork and Track ReplayGain on the player copies. **Device backup** can save Rockbox settings and playlists separately. It starts disabled for each card. The [Sync guide](docs/SYNC.md) covers device profiles, copying new music into Inbox and the rules for removing files.
 
 For a read-only comparison from the terminal, replace the path with your destination.
 

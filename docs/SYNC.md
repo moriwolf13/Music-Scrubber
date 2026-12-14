@@ -6,7 +6,7 @@ Sync copies music from the Music Library to a mounted folder on Linux. A player,
 
 1. Choose **Sync** at the top of the desktop app. Select the player's music folder. MIXIE scans only that folder for tracks. When a new volume appears you can also save a device, use it once, dismiss the prompt or ignore the device.
 2. Under **Folders & files**, choose how to arrange the copies. The default is **Album artist → Album → Title**. A guest artist can appear in the filename while the whole album stays in one folder. The example updates as you change settings. Multi-disc albums get separate disc folders by default. Duplicate titles get a disc, track or identifying suffix when needed.
-3. Under **Compatibility**, choose the artwork for this player. For a Rockbox H2, choose **JPEG** for embedded pictures. Optionally include **cover.jpg**. The default keeps the original artwork. Single-disc number and total tags are omitted from device copies by default. Music stays in its original encoding.
+3. Under **Compatibility**, choose the artwork for this player. For a Rockbox H2, **Use H2 settings** enables embedded JPEG artwork, **cover.jpg**, Track ReplayGain and single-disc tag removal. The default keeps the original artwork. Single-disc number and total tags are omitted from device copies by default. Music stays in its original encoding.
 4. Under **Storage & discovery**, choose how much space to keep free. The default is 2 GiB. You can use MiB or a percentage instead. Start with trash cleanup off.
 5. Select **Save profile** to reuse these settings. **Save defaults** sets the baseline for all profiles. Unsaved changes apply to this run only. The trash path stays with a specific storage device and folder.
 6. Choose **Preview sync**. Expand an action, artist or album and check its paths. You can uncheck any proposed operation. Start with one album on a spare folder. Check the result on the player and preview a second time. Unchanged tracks should need no transfer.
@@ -28,6 +28,20 @@ The terminal has an interactive Sync command in menu option 3. For a comparison 
 Mirror checks the file contents again and requires confirmation. A missing, unreadable or empty library cannot authorize removals. Switching the library folder protects copies from the previous library. Selecting fewer albums never instructs Mirror to delete the others.
 
 A changed device file stays in place unless you select and confirm a proposed replacement. A conflict stays untouched. For ambiguous copies with matching tags, MIXIE can compare their encoded audio packets. It also checks the packets when it changes artwork or disc tags. It does no audio fingerprinting or transcoding.
+
+## Level playback on the H2
+
+1. Select the music folder and the H2 profile. Under **Compatibility**, choose **Use H2 settings**. To keep your existing artwork preferences, just enable **Track ReplayGain**. Choose **Save profile**.
+2. Use **Update** and preview one album first. Existing copies may need a one-time refresh. **Add only** leaves those copies alone.
+3. On Rockbox, select **Track Gain** in the ReplayGain playback settings, enable **Prevent Clipping** and start with **Pre-amp** at **0 dB**. Compare a quiet track and a loud one at the same volume setting.
+
+MIXIE measures each selected track locally with FFmpeg. It writes `REPLAYGAIN_TRACK_GAIN` and `REPLAYGAIN_TRACK_PEAK` to the exported copy and checks the saved tags and audio. The player applies the adjustment during playback. The library and its album ZIPs stay unchanged. A player that ignores these tags will sound the same as before.
+
+The target is −18 LUFS with a ceiling of −1 dB true peak. A quiet song with a loud peak can stay quieter to avoid clipping. The first pass reads the full audio and can take a while. MIXIE saves the measurements in `.mixie-sync/loudness.json` by file checksum so a second player can reuse them. To export the library's own tags again, clear **Track ReplayGain** and preview **Update**.
+
+## Resolve a warning
+
+A matching `cover.jpg` is reused when its bytes match the JPEG MIXIE would export. An unfamiliar, different cover stays in place. For a spelling change such as Motley Crue to Mötley Crüe, MIXIE checks the album and saved checksums for both copies before proposing a move. It removes only empty folders it created and still recognizes. The report lists preserved conflicts separately from failed transfers.
 
 ## Keep music off a device
 
@@ -61,6 +75,17 @@ For a preview from the terminal, run `.venv/bin/python mixie.py --sync-preview "
 - **Pause** stops at a safe point. **Cancel** offers stopping now or after the current album. After a disconnect, reconnect and use a fresh preview. Recheck any conflict before replacing a file. Successfully verified transfers can be reused. **Eject** unmounts just the selected partition where supported.
 - MIXIE keeps profiles and one current inventory per destination under `.mixie-sync/` in the installation. A filesystem UUID helps identify the same card in another reader. Without a stable identifier, reconnecting can require selecting the folder again. **Workstation** controls device detection and whether busy requests queue a fresh preview. Connections and queued requests never authorize transfers.
 
+## Back up and restore a player
+
+Device backup is optional. Leave it **Disabled** on devices where you only want music transfers. Each card has its own setting. A backup contains ordinary files, including settings and playlists. It cannot recreate partitions, a bootloader or a damaged filesystem.
+
+1. Choose the player's music folder in **Sync**. In **Device backup**, select **Manual** for **Back up now**, or **Automatic** to verify a backup before Sync writes anything.
+2. Choose the **Card folder to back up**. For a player with `Music/` and `.rockbox/` at the top level, choose the card root. This explicitly expands the backup scope beyond the music folder. The music comparison still uses the chosen music folder.
+3. Leave **Only include** empty to cover all eligible files. To limit the backup, enter one relative path per line, for example `.rockbox` and `Playlists`. **Exclude** takes precedence. Check the selection for private files. The ZIPs are unencrypted. MIXIE skips recognized audio, generated music covers, trash, temporary files and protected system folders. Links and nested mounts in the selection stop the backup.
+4. Choose how many versions to keep, then **Save profile**. MIXIE stores verified ZIPs in `.backups/Devices/` on the computer. The default is two versions. Identical contents reuse the latest ZIP. If more than a quarter of previously saved filenames disappear, MIXIE stops before rotating backups or starting an automatic transfer. Check the card and filters before retrying.
+
+To recover a card, choose the saved ZIP and **Restore folder**. For a blank replacement card, select its mounted root. Choose **Verify and preview restore**, then check the files to restore. New files start selected. Existing files require explicit replacement approval. **Restore selected** verifies the copied bytes and leaves unrelated files alone. Create or select the music folder on that card and preview Sync separately to put music back.
+
 ## Compatibility and testing
 
 The current music formats are FLAC, MP3, WAV and AIFF. A phone must expose a mounted directory supporting space queries, safe renames and read-back. A Dolphin `mtp:/` address alone is insufficient. Playlist selection is planned separately.
@@ -68,7 +93,7 @@ The current music formats are FLAC, MP3, WAV and AIFF. A phone must expose a mou
 Run the isolated Sync tests with generated music and disposable folders.
 
 ```sh
-.venv/bin/python -I -B tests/run_isolated.py test_sync test_sync_desktop
+.venv/bin/python -I -B tests/run_isolated.py test_sync test_sync_desktop test_sync_upgrade test_device_backup
 ```
 
 Before merging, test the actual player with a backed-up card. Check JPEG display, switching readers, disconnecting during a test copy, reconnecting, free space and ejection. Test phone storage independently.

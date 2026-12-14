@@ -31,8 +31,11 @@ Start with the action you want to change. The [launcher](../mixie.py) starts the
 | Read or change tags | [Tag](../src/tag.py) | [Album defaults](../src/mixie_album_defaults.py), [artwork](../src/mixie_artwork.py), [recording credits](../src/mixie_recording_tags.py) |
 | Review a release | [Review](../src/review.py) | [Questions](../src/reviewing/questions.py), [decisions](../src/reviewing/decisions.py), [edition selection](../src/reviewing/edition.py) |
 | Verify backups | [Album ZIP writer](../src/backups/library.py) | [Missing albums](../src/backups/retention.py), [history cleanup](../src/backups/retirement.py), [recording checks](../src/backups/coverage.py) |
+| Recover old recordings | [Storage page](../src/gui/storage.py) | [Space and progress](../src/backups/storage.py), [recovery and parked retests](../src/backups/migration.py) |
 | Finish a delivery | [Finalizer](../src/mixie_finalizer.py) | [Archive paths](../src/archive.py), [earlier cleanup](../src/ingest/cleanup.py), [retest](../src/mixie_full_retest.py) |
 | Sync a device | [Planner](../src/sync/planner.py) | [Profiles](../src/sync/devices.py), [paths](../src/sync/files.py), [music and art](../src/sync/music.py), [transfers](../src/sync/transfer.py) |
+| Level playback | [ReplayGain measurements](../src/sync/loudness.py) | [Prepare a copy](../src/sync/transfer.py), [verify tags and audio](../src/sync/music.py) |
+| Back up a player | [Device backup page](../src/gui/cards.py) | [Inventory, ZIP verification and restore](../src/sync/snapshots.py) |
 | Change a screen | [Main window](../src/gui/window.py) | [Ingest](../src/gui/ingest.py), [review](../src/gui/review.py), [sync](../src/gui/sync.py), [controls](../src/gui/widgets.py) |
 
 ## Trace a problem
