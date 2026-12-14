@@ -7,7 +7,8 @@ import re
 import subprocess
 import time
 
-from mutagen import File, MutagenError
+from mutagen import MutagenError
+from media.streams import open_audio as File
 from mutagen.aiff import AIFF
 from mutagen.flac import FLAC
 from mutagen.wave import WAVE

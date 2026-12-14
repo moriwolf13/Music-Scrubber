@@ -5,44 +5,13 @@ the entire encoded audio stream, ignoring only the other metadata blocks.
 No decoding, temporary audio files or title-based matches are involved.
 """
 from pathlib import Path
-import hashlib
 import zipfile
 
 import constants
 import sort
 
 
-def flac_digest(stream):
-    if stream.read(4) != b'fLaC':
-        return None
-    digest = hashlib.sha256()
-    for index in range(1024):
-        header = stream.read(4)
-        if len(header) != 4:
-            return None
-        length = int.from_bytes(header[1:], 'big')
-        kind = header[0] & 127
-        if index == 0:
-            if kind != 0 or length != 34:
-                return None
-            digest.update(stream.read(34))
-        elif kind not in range(1, 7):
-            return None
-        else:
-            while length:
-                chunk = stream.read(min(1024 * 1024, length))
-                if not chunk:
-                    return None
-                length -= len(chunk)
-        if header[0] & 128:
-            start = stream.read(2)
-            if len(start) != 2 or start[0] != 255 or start[1] & 254 != 248:
-                return None
-            digest.update(start)
-            for data in iter(lambda: stream.read(1024 * 1024), b''):
-                digest.update(data)
-            return digest.digest()
-    return None
+from media.streams import flac_digest
 
 
 class Coverage:

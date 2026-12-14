@@ -124,6 +124,13 @@ def report(service):
             entries[row['fingerprint']] = row['import_receipt']
     library = sort._safe_directory(sort.music_library_folder)
     by_digest = None
+    def live_matches(digest):
+        nonlocal by_digest
+        if by_digest is None:
+            from collections import Counter
+            by_digest = Counter(value for name, value in sort.file_manifest(library).items()
+                                if full.audio_file(name))
+        return by_digest[digest]
     for entry in entries.values():
         envelope = entry.get('source_manifest',{})
         plan = envelope.get('provenance') or {}
@@ -145,14 +152,11 @@ def report(service):
                      and destination.is_file() and not destination.is_symlink()
                      and sort.file_checksum(destination).hex() == digest)
             reason = 'Failed verification' if inside else 'Outside current library'
-            if bound_output and not inside:
+            if bound_output and (not inside or not destination.exists()):
                 # A moved library can be recognized by unique, exact content.
                 # Never open the external destination or repair a receipt by name.
-                if by_digest is None:
-                    from collections import Counter
-                    by_digest = Counter(sort.file_manifest(library).values())
-                valid = by_digest[digest] == 1
-                if by_digest[digest] > 1:
+                valid = live_matches(digest) == 1
+                if live_matches(digest) > 1:
                     reason = 'Ambiguous destination'
             representative = plan.get('origins',{}).get(leaf,owner+'/'+leaf)
             for origin, source in owned:
@@ -163,9 +167,21 @@ def report(service):
                 elif (data['hashes'][source]==mapping['source_sha256']
                       or plan.get('fingerprint_copies',{}).get(leaf,{}).get('sources',{}).get(origin)==data['hashes'][source]):
                     tracks[source] = 'Confirmed redundant'
+    # A retest leaves the library in place. A byte match without an import
+    # mapping proves presence only. Never count it as a successful import.
+    from collections import Counter
+    import constants
+    input_counts = Counter(data['hashes'][source] for source in tracks)
+    for source, status in tracks.items():
+        if status != 'Unaccounted' or Path(source).suffix.lower() not in constants.music_file_types:
+            continue
+        digest = data['hashes'][source]
+        if sort._is_sha256(digest) and live_matches(digest):
+            tracks[source] = ('Present without receipt' if live_matches(digest) == input_counts[digest] == 1
+                              else 'Ambiguous destination')
     counts = {state:sum(item==state for item in tracks.values()) for state in
               ('Imported','Confirmed redundant','Needs review','Failed verification','Unaccounted')}
-    for reason in ('Outside current library', 'Ambiguous destination'):
+    for reason in ('Outside current library', 'Ambiguous destination', 'Present without receipt'):
         if reason in tracks.values():
             counts[reason] = list(tracks.values()).count(reason)
     snapshot = rt.BACKUP / 'Library' if data.get('library_only') else image(identifier)

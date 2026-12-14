@@ -20,7 +20,8 @@ from PIL import Image, ImageChops, ImageOps, ImageStat
 import constants
 import sort
 import archive
-from mutagen import File, MutagenError
+from mutagen import MutagenError
+from media.streams import open_audio as File
 from mutagen.flac import FLAC
 from mutagen.mp3 import MP3
 import json
@@ -2664,7 +2665,7 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
                     preserve_staged_backup=True):
     from shutil import copy2
     from tempfile import TemporaryDirectory
-    from mutagen import File
+    from media.streams import open_audio as File
     from mutagen.mp3 import MP3
     from mutagen.wave import WAVE
     from mutagen.aiff import AIFF

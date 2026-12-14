@@ -9,7 +9,7 @@ import hashlib
 from io import BytesIO
 from pathlib import Path
 
-from mutagen import File
+from media.streams import open_audio as File
 from mutagen.flac import FLAC
 from mutagen.id3 import ID3
 from PIL import Image, ImageOps
@@ -229,7 +229,7 @@ def _unchanged_stream(source, copy, compare):
     # Native FLAC metadata edits leave STREAMINFO and the encoded frames
     # intact. Other containers still use the packet comparison.
     if copy.suffix.lower() == '.flac':
-        from backups.coverage import flac_digest
+        from media.streams import flac_digest
         source.verify()
         with source.path.open('rb') as original, copy.open('rb') as prepared:
             before, after = flac_digest(original), flac_digest(prepared)

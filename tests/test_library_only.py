@@ -404,6 +404,22 @@ class LibraryBackups(WorkspaceCase):
         path.write_bytes(data)
         self.assertFalse(audio._verified_flac_samples(path))
 
+    def test_flac_with_id3_header_and_trailer_stays_readable(self):
+        from io import BytesIO
+        from media.streams import open_audio, flac_digest
+        from mutagen.flac import FLAC
+        from mixie_batch_duplicates import _decoded_signature
+        path = make_audio(self.stage / 'id3.flac', title='Song')
+        original = _decoded_signature(path)
+        encoded = path.read_bytes()
+        wrapped = b'ID3\x04\x00\x00\x00\x00\x00\x00' + encoded + b'TAG' + bytes(125)
+        path.write_bytes(wrapped)
+        self.assertIsInstance(open_audio(BytesIO(wrapped)), FLAC)
+        self.assertEqual(tag.read_track_metadata(path)['title'], ('Song',))
+        self.assertEqual(flac_digest(BytesIO(wrapped)), flac_digest(BytesIO(wrapped[10:])))
+        self.assertEqual(_decoded_signature(path), original)
+        self.assertEqual(path.read_bytes(), wrapped)
+
     def test_album_total_only_replaced_with_complete_disc_sequences(self):
         for sizes in ((12, 6), (11, 5), (15, 15, 14)):
             rows = [metadata_record(self.stage / f'{d}-{n}.flac', disc_number=(str(d),),
@@ -413,6 +429,7 @@ class LibraryBackups(WorkspaceCase):
             self.assertFalse(partial)
             self.assertEqual(totals['track_totals'], {str(d): n for d, n in enumerate(sizes, 1)})
             self.assertEqual(len(fixes), len(rows))
+            self.assertFalse(tag.complete_disc_sizes([{**rows[0], 'track_number': ('1', '7')}, *rows[1:]]))
             self.assertFalse(tag.complete_disc_sizes(rows[1:]))
             self.assertFalse(tag.complete_disc_sizes(rows + [rows[0]]))
             self.assertFalse(tag.complete_disc_sizes([{**rows[0], 'disc_number': ()}, *rows[1:]]))

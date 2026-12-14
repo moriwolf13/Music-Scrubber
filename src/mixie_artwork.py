@@ -47,7 +47,8 @@ def normalized_image(data):
 
 def preview_cover(album, root):
     """Show a readable local front image without interpreting it as a tagging decision."""
-    from mutagen import File, MutagenError
+    from mutagen import MutagenError
+    from media.streams import open_audio as File
     priority = {'cover': 0, 'front': 1, 'folder': 2}
     if root is not None and Path(root).is_dir() and not Path(root).is_symlink():
         for path in sorted(Path(root).iterdir(), key=lambda p: (priority.get(p.stem.casefold(), 9), p.name)):
@@ -165,7 +166,7 @@ def _usable(data, source):
 def local_cover(album, root):
     """Choose a folder image and a donor for empty tracks. Existing pictures are never edit targets."""
     from collections import Counter
-    from mutagen import File
+    from media.streams import open_audio as File
     loose = []
     priority = {'cover':0, 'front':1, 'folder':2}
     if root is not None:

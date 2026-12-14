@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from mutagen import File
+from media.streams import open_audio as File
 import constants
 import lookup
 import mixie_artwork as art

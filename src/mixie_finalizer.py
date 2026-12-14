@@ -422,7 +422,7 @@ def _recheck_library_members(row, folder, current, *, prepare):
     """Bridge an immutable historical ZIP and a separately verified current album ZIP."""
     import mixie_album_purchase as purchase
     import mixie_artwork as art
-    from mutagen import File
+    from media.streams import open_audio as File
     archived = row['library_hashes']
     changed = {name for name in archived.keys() & current.keys() if archived[name] != current[name]}
     if not changed or archived.keys() - current.keys() or not row.get('import_receipt'):

@@ -8,7 +8,7 @@ source gets an independent staged snapshot and ordinary commit/receipt path.
 from __future__ import annotations
 
 from collections import defaultdict, Counter
-from mutagen import File
+from media.streams import open_audio as File
 import re
 import subprocess
 from copy import deepcopy
@@ -45,9 +45,10 @@ def _decoded_signature(path):
     layout = {1: 'mono', 2: 'stereo'}.get(channels)
     if not layout or rate <= 0:
         raise ValueError('Multichannel order is not established for duplicate comparison.')
-    output = subprocess.run(['ffmpeg', '-nostdin', *args, '-xerror', '-i', str(path), '-map', '0:a:0',
+    from media.streams import checked_hash
+    output = checked_hash(path, ['ffmpeg', '-nostdin', *args, '-xerror', '-i', str(path), '-map', '0:a:0',
                              '-c:a', 'pcm_f64le', '-f', 'hash', '-hash', 'sha256', '-'],
-                            capture_output=True, check=True, timeout=180)
+                            timeout=180)
     digest = re.fullmatch(rb'SHA256=([a-fA-F0-9]{64})\s*', output.stdout)
     if not digest:
         raise ValueError('Invalid decoded audio checksum.')

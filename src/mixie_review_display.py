@@ -5,7 +5,8 @@ from pathlib import Path
 import subprocess
 
 from PIL import Image, ImageOps
-from mutagen import File, MutagenError
+from mutagen import MutagenError
+from media.streams import open_audio as File
 from rich.text import Text
 
 import mixie_artwork as art

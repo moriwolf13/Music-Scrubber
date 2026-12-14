@@ -114,6 +114,19 @@ class FullLibraryRetest(unittest.TestCase):
         self.assertEqual(sum(result['counts'].values()),3)
         self.assertIn('liner notes.txt',result['archived_assets'])
 
+    def test_missing_receipt_shows_unique_presence_without_claiming_an_import(self):
+        import types
+        self.empty_work()
+        full.prepare()
+        service = types.SimpleNamespace(load_review_queue=lambda: [], _verified_imports=lambda: {})
+        result = report.report(service)
+        self.assertEqual(result['tracks']['artist/album/t.flac'], 'Present without receipt')
+        self.assertEqual(result['counts']['Imported'], 0)
+        original = self.library / 'artist/album/t.flac'
+        original.with_name('second.flac').write_bytes(original.read_bytes())
+        result = report.report(service)
+        self.assertEqual(result['tracks']['artist/album/t.flac'], 'Ambiguous destination')
+
     def test_measures_actual_bytes_inside_one_file(self):
         f=self.library/'large.bin'
         f.write_bytes(b'x'*(3*1024*1024+19))

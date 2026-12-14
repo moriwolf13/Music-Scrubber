@@ -1,5 +1,6 @@
 from pathlib import Path
-from mutagen import File, MutagenError
+from mutagen import MutagenError
+from media.streams import open_audio as File
 import constants
 from mutagen.oggvorbis import OggVorbis
 from mutagen.oggopus import OggOpus
@@ -86,8 +87,11 @@ def complete_disc_sizes(rows):
     """Recognize album-wide totals only on a complete, unambiguous set."""
     positions, supplied, totals = {}, set(), {}
     for row in rows:
-        disc = parse_disc_number(row.get('disc_number', ()))[0]
-        number = parse_track_number(row.get('track_number', ()))[0]
+        disc_numbers = {parse_disc_number((value,))[0] for value in row.get('disc_number', ())}
+        track_numbers = {parse_track_number((value,))[0] for value in row.get('track_number', ())}
+        if len(disc_numbers) != 1 or len(track_numbers) != 1:
+            return {}
+        disc, number = disc_numbers.pop(), track_numbers.pop()
         if not disc or not number:
             return {}
         disc = int(disc)

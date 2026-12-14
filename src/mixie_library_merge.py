@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 import zipfile
 import constants
 import sort
-from mutagen import File
+from media.streams import open_audio as File
 
 
 _ALLOWED_AUDIO = tuple(part.lower() for part in constants.music_file_types)
@@ -39,11 +39,16 @@ def _stream_digest(path):
                  getattr(info, 'channels', None))
     if not signature[1] or not signature[2]:
         raise ValueError('Incomplete audio stream format.')
-    result = subprocess.run([
+    from media.streams import checked_hash
+    command = [
         'ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror',
         '-protocol_whitelist', 'file,pipe', '-i', str(path.absolute()),
         '-map', '0:a:0', '-c:a', 'copy', '-f', 'hash', '-hash', 'SHA256', '-'
-    ], input=b'', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=False)
+    ]
+    try:
+        result = checked_hash(path, command, timeout=120)
+    except subprocess.CalledProcessError as error:
+        raise ValueError('Encoded audio comparison could not be verified.') from error
     if result.returncode or not re.fullmatch(rb'SHA256=[0-9a-fA-F]{64}\s*', result.stdout):
         raise ValueError('Encoded audio comparison could not be verified.')
     return signature, result.stdout.strip().split(b'=', 1)[1]

@@ -6,7 +6,7 @@ import tempfile
 from threading import Timer
 import subprocess
 
-from mutagen import File
+from media.streams import open_audio as File
 from mutagen.flac import FLAC
 from mutagen.wave import WAVE
 
