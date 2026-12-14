@@ -29,7 +29,7 @@ To stage downloads offline, run `.venv/bin/python mixie.py --stage-only`. To see
 - For a flagged recording, select the recording you want and press **Use choice**. MIXIE advances to the next flagged track.
 - To finish one album, select **Apply this album**, then **Confirm?**. To finish several together, choose **Mark reviewed & next** for each one. Open the **Apply All queue**, select **Apply All**, and confirm the batch.
 
-After import, MIXIE verifies a ZIP of the finished album. A download that supplied several albums stays in the Inbox until all of them are accounted for. If a backup or cleanup was interrupted, open **Workstation → Finish verified backups and cleanup**.
+After import, MIXIE verifies one compressed ZIP of the finished album. Downloads are never archived. Use **Workstation → Backup Library** to check the whole collection. A download that supplied several albums stays in the Inbox until all of them are accounted for. If a backup or cleanup was interrupted, open **Workstation → Finish verified backups and cleanup**.
 
 ## Sync a player
 
@@ -44,5 +44,6 @@ For a read-only comparison from the terminal, replace the path with your destina
 ## Guides
 
 - [How MIXIE matches, tags, and archives albums](docs/ARCHITECTURE.md)
-- [Retest the Music Library and restore a previous run](docs/LIBRARY_RETEST.md)
+- [Back up the library and retire older snapshots](docs/BACKUPS.md)
+- [Retest the Music Library](docs/LIBRARY_RETEST.md)
 - [Run the tests and find the relevant code](docs/DEVELOPMENT.md)

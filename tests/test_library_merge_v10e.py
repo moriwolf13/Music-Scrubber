@@ -46,7 +46,7 @@ class LibraryMergeV10ETests(WorkspaceCase):
                 self.assertEqual(sort.file_checksum(source), sort.file_checksum(destination))
                 self.assertEqual(original_source, sort.file_checksum(source))
                 self.assertIsNotNone(result.backup)
-                self.assertEqual(original_library, sort.file_checksum(result._previous[str(destination)][0]))
+                self.assertEqual(original_library.hex(), sort.zip_manifest(result.backup)[destination.name])
                 self.assertEqual(('Verified Album Title',), tag.read_track_metadata(destination)['title'])
                 result.rollback()
                 self.assertEqual(original_library, sort.file_checksum(destination))

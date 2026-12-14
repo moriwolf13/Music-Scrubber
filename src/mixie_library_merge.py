@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 
-import archive
+import zipfile
 import constants
 import sort
 from mutagen import File
@@ -172,7 +172,7 @@ def _atomic_restore(destination, source, expected):
     destination = Path(destination)
     fd, temp = tempfile.mkstemp(prefix='.mixie-restore-', dir=destination.parent)
     try:
-        with os.fdopen(fd, 'wb') as stream, Path(source).open('rb') as previous:
+        with os.fdopen(fd, 'wb') as stream, (source if hasattr(source, 'read') else Path(source).open('rb')) as previous:
             os.fchmod(stream.fileno(), stat.S_IMODE(destination.stat().st_mode) & 0o777)
             shutil.copyfileobj(previous, stream)
             stream.flush()
@@ -199,14 +199,14 @@ class MergeResult:
     def rollback(self):
         # This is for failures *before* a completion receipt is constructed.
         for name, (original, digest) in reversed(list(self._previous.items())):
-            if sort.file_checksum(original) != digest:
-                raise RuntimeError('An upgrade recovery backup changed; manual recovery required.')
             current = sort.file_checksum(name)
             if current != digest:
                 expected = self._new_hashes.get(name)
                 if expected is None or current != expected:
                     raise RuntimeError('Library file changed after upgrade; verified backup retained for manual recovery.')
-                _atomic_restore(name, original, digest)
+                member = '/'.join(Path(name).relative_to(sort.music_library_folder).parts[2:])
+                with zipfile.ZipFile(original) as saved:
+                    _atomic_restore(name, saved.open(member), digest)
         for created in reversed(self.created):
             if Path(created).is_file() and not Path(created).is_symlink():
                 if created in self._new_hashes and sort.file_checksum(created) != self._new_hashes[created]:
@@ -215,46 +215,24 @@ class MergeResult:
 
 
 def _durable_backup(replacements):
-    """Back up exact old library bytes, preserving the backups after success."""
+    """Use the same verified album ZIP for rollback and regular backups."""
     if not replacements:
         return None, {}
-    root = archive._operational_backup('merge-recovery')
-    scratch = Path(tempfile.mkdtemp(prefix='.mixie-upgrade-preparing-', dir=root))
-    saved = {}
-    try:
-        for index, (item, oldhash) in enumerate(replacements):
-            original = Path(item['destination'])
-            target = scratch / f'{index:04d}.original'
-            shutil.copy2(original, target, follow_symlinks=False)
-            if target.is_symlink() or sort.file_checksum(target) != oldhash:
-                raise RuntimeError('Library original changed during upgrade backup.')
-            saved[str(original)] = (target, oldhash)
-        manifest = {'version': 1, 'replaced_files': [
-            {'destination': path, 'old_sha256': digest.hex(),
-             'backup_name': original.name} for path, (original, digest) in saved.items()
-        ]}
-        record = scratch / 'manifest.json'
-        with record.open('x', encoding='utf-8') as out:
-            json.dump(manifest, out, indent=2, ensure_ascii=False)
-            out.flush()
-            os.fsync(out.fileno())
-        sort._sync_directory(scratch)
-        final = root / ('library-metadata-upgrade-' + hashlib.sha256(record.read_bytes()).hexdigest()[:16])
-        if final.exists() or final.is_symlink():
-            if final.is_symlink() or not final.is_dir():
-                raise RuntimeError('Unsafe existing metadata upgrade backup.')
-            if (final / 'manifest.json').read_bytes() != record.read_bytes() or any(
-                    sort.file_checksum(final / old.name) != digest
-                    for old, digest in saved.values()):
-                raise RuntimeError('Existing metadata upgrade backup failed verification.')
-            shutil.rmtree(scratch)
-        else:
-            scratch.rename(final)
-            sort._sync_directory(root)
-        return final, {key: (final / old.name, digest) for key, (old, digest) in saved.items()}
-    except BaseException:
-        shutil.rmtree(scratch, ignore_errors=True)
-        raise
+    import mixie_finalizer as final
+    library = sort._safe_directory(sort.music_library_folder)
+    saved, albums = {}, {}
+    for item, oldhash in replacements:
+        original = Path(item['destination'])
+        artist, album, *rest = original.relative_to(library).parts
+        folder = library / artist / album
+        if folder not in albums:
+            files, descriptor = final._archive_entries_library(folder)
+            albums[folder] = final._write_zip('Library', artist, album, files, descriptor)
+        path, _, hashes = albums[folder]
+        if hashes.get('/'.join(rest)) != oldhash.hex():
+            raise RuntimeError('Library file changed before metadata upgrade.')
+        saved[str(original)] = (Path(path), oldhash)
+    return Path(next(iter(albums.values()))[0]), saved
 
 
 class LibraryAudioConflict(FileExistsError):
@@ -362,7 +340,7 @@ def commit_verified_audio_plan(plan, audio_destinations, protected=None,
         print(f'Existing files with verified metadata/art upgrades: {len(replacements)}')
         print(f'New library files: {len(result.created)}')
         if result.backup:
-            print(f'Original library bytes backed up: {result.backup}')
+            print(f'Verified album rollback ZIP: {result.backup}')
         return result
     except BaseException:
         result.rollback()

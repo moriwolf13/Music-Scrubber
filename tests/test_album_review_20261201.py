@@ -178,7 +178,7 @@ class AlbumReviewUpdate(_ProviderCase):
         self.assertEqual(current, sort.file_checksum(existing))
         self.assertEqual(history['entries'], mixie._retired_import_receipts())
 
-    def test_library_revision_rechecks_archived_audio_then_retains_the_immutable_original_zip(self):
+    def test_library_revision_rechecks_archived_audio_then_replaces_one_verified_zip(self):
         self.release('band', 'Night', 'Band', ['First', 'Second'])
         for n, title in enumerate(('First','Second'), 1):
             self.song('Download', f'{n}.flac', 'Night', 'Band', title, f'band-{n}', f'{n}/2')
@@ -192,11 +192,12 @@ class AlbumReviewUpdate(_ProviderCase):
         metadata.save()
         final._validate_archives(row, prepare_revisions=True)
         final._validate_archives(row)
-        self.assertEqual(original, sort.file_checksum(library))
+        self.assertNotEqual(original, sort.file_checksum(library))
+        original = sort.file_checksum(library)
         archive_paths = set(final._root().rglob('*.zip'))
-        expected = sort.file_manifest(track.parent)
-        self.assertTrue(any(p != library and {k:v for k,v in sort.zip_manifest(p).items() if k != final.MANIFEST_NAME} == expected
-                            for p in archive_paths))
+        self.assertEqual({library}, archive_paths)
+        self.assertEqual(sort.file_manifest(track.parent),
+                         {k:v for k,v in sort.zip_manifest(library).items() if k != final.MANIFEST_NAME})
         metadata = File(other, easy=True)
         metadata['title'] = ['Completely different song title']
         metadata.save()

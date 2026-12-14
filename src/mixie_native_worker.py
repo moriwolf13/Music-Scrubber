@@ -42,7 +42,7 @@ class Output:
         return False
 
 
-def run_command(kind, discoveries=None):
+def run_command(kind, discoveries=None, *, retest=False):
     recorder = RunRecorder(desk.ROOT, kind)
     send('transcript',recorder.text_path.name)
     def event(data):
@@ -88,7 +88,7 @@ def run_command(kind, discoveries=None):
             finally:
                 child.stdout.close()
                 thread.join()
-            if kind == 'ingest':
+            if kind == 'ingest' and retest and not code:
                 import mixie_full_retest, mixie_retest_report, mixie_retest, mixie
                 if mixie_full_retest.current():
                     with mixie_retest._engine_lock():
@@ -135,6 +135,8 @@ def execute(request):
     op = request['op']
     if op in ('ingest','backup','quick','full','finalize','retest_preview','retest_prepare',
               'retest_preview_existing','retest_prepare_existing','retest_full_preview','retest_full_prepare','retest_full_restore','retest_results'):
+        if op == 'ingest' and request.get('retest') and not request.get('discoveries'):
+            return run_command(op, retest=True)
         return run_command(op, request.get("discoveries")) if "discoveries" in request else run_command(op)
     if op == 'queue':
         return queue()

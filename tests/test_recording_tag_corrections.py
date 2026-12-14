@@ -277,7 +277,8 @@ class RecordingTagTests(WorkspaceCase):
             mixie._main('1')
         output, = self.library.rglob('*.flac')
         self.assertEqual(('GROUP',), tag.read_track_metadata(output)['artist'])
-        for group, data in [('Originals',prior),('Library',output.read_bytes())]:
+        self.assertFalse(list((self.backup/'Originals').rglob('*.zip')))
+        for group, data in [('Library',output.read_bytes())]:
             zpath, = (self.backup/group).rglob('*.zip')
             with zipfile.ZipFile(zpath) as z:
                 member, = [n for n in z.namelist() if n.endswith('.flac')]

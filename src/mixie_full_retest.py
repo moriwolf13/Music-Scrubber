@@ -1,5 +1,7 @@
-"""Run a fresh ingest from an independently verified snapshot of the tagged library."""
+"""Retest a copy of the live library after verifying its album ZIPs."""
 from contextlib import ExitStack
+import tempfile
+import mixie_library_backup as backups
 import os
 from pathlib import Path
 import re
@@ -72,15 +74,32 @@ def preview(data):
     size = data['size']
     print(f"Music Library: {data['library']}\n{data['audio']} tracks and "
           f"{len(data['library_hashes'])-data['audio']} other files · {size:,} bytes.")
-    import mixie
-    snapshot = rt._library_snapshot_path(data['library_hashes'])
-    if mixie._import_first_enabled():
-        snapshot = layout.state(rt.BACKUP)/'library-snapshots'/snapshot.name
-    print(f"Recovery ZIP: {snapshot}")
+    print(f"Library ZIPs: {rt.BACKUP / 'Library'}")
     print(f"Fresh copy destination: {sort.inbox_folder}")
-    print('The current library, Inbox, staging and review queue will be held together for restoration.')
-    for label, path in [('Inbox copy',Path(sort.inbox_folder).parent), ('Recovery ZIP',rt.BACKUP.parent)]:
-        print(f'{label} · {shutil.disk_usage(path).free:,} bytes available on {path}')
+    print('The live library stays in place. Finish pending work and empty Inbox and staging first.')
+    check_ready(data)
+
+
+def check_ready(data):
+    import mixie
+    for name in ('inbox', 'staging'):
+        folder = sort._safe_directory(paths()[name], missing_ok=True)
+        if folder.exists() and (any(folder.iterdir()) if name == 'inbox' else sort.file_manifest(folder)):
+            raise RuntimeError(f'Finish pending work in {folder} before retesting. No folders were moved.')
+    if mixie.load_review_queue():
+        raise RuntimeError('Finish pending reviews before starting a library retest.')
+    inbox = paths()['inbox']
+    parent = next(path for path in inbox.parents if path.exists())
+    if inbox.exists() and parent.stat().st_dev != inbox.stat().st_dev:
+        raise RuntimeError('Select a folder inside the mounted drive as Inbox before retesting.')
+    # Ingest stages its own working copy. Budget both on a shared filesystem.
+    stage = paths()['staging'].parent
+    need = data['size']
+    if stage.stat().st_dev == parent.stat().st_dev:
+        need *= 2
+    else:
+        backups.require_space(stage, need, len(data['library_hashes']))
+    backups.require_space(parent, need, len(data['library_hashes']))
 
 
 def holdings(session, key, live):
@@ -103,58 +122,26 @@ def save(session, data):
     sort._atomic_json(session / 'session.json', data)
 
 
-def space_for(data):
-    needed = {}
-    snapshot = rt._library_snapshot_path(data['library_hashes'])
-    for location in [Path(sort.inbox_folder)] + ([] if snapshot.exists() else [snapshot.parent]):
-        existing = next(p for p in (location,*location.parents) if p.exists())
-        device = existing.stat().st_dev
-        n = needed.get(device,0) + data['size']
-        if n > shutil.disk_usage(existing).free:
-            raise RuntimeError(f'Insufficient space on {existing} for {n:,} bytes of library backup and Inbox copy.')
-        needed[device] = n
-
-
 def prepare():
-    with rt._engine_lock(), ExitStack() as unpublished, progress.task('Music Library retest','Full Music Library'):
-        import mixie
-        # Use the same archive layout the subsequent normal ingest will open.
-        if os.path.lexists(rt.MARKER):
-            raise RuntimeError('Restore the interrupted retest before starting another.')
-        if not layout.active(rt.BACKUP) and mixie._import_first_enabled():
-            mixie._prepare_artist_archives()
+    """Verify album ZIPs and publish a working Inbox. Never park live trees."""
+    import mixie
+    with rt._engine_lock(), ExitStack() as unpublished, progress.task('Music Library retest', 'Music Library'):
         data = inventory()
         preview(data)
-        space_for(data)
-        roots = paths()
-        rt.BACKUP.mkdir(exist_ok=True)
-        snapshot = rt._publish_library_snapshot(data)
-        # Existing homes of optional state may never have been created.
-        for path in roots.values():
-            sort._safe_directory(path.parent, create=True)
+        mixie._prepare_artist_archives()
+        backups.backup_library(expected=data['library_hashes'])
+        check_ready(data)
+        inbox = paths()['inbox']
+        sort._safe_directory(inbox.parent, create=True)
+        incoming = Path(tempfile.mkdtemp(prefix='.mixie-incoming-', dir=inbox.parent))
+        unpublished.callback(shutil.rmtree, incoming, ignore_errors=True)
+        sort._safe_directory(pointer().parent, create=True)
         session_root = sort._safe_directory(rt.SESSIONS, create=True)
         session = session_root / secrets.token_hex(12)
         session.mkdir(mode=0o700)
-        unpublished.callback(shutil.rmtree,session)
-        sort._sync_directory(session_root)
-        record = dict(session=session.name,state='preparing',hashes=data['library_hashes'],
-                      snapshot=str(snapshot),items={},inputs={})
-        for key, live in roots.items():
-            base = holdings(session,key,live)
-            base.mkdir(mode=0o700, parents=True)
-            if session not in base.parents:
-                unpublished.callback(shutil.rmtree,base)
-            record['items'][key] = dict(live=str(live), present=os.path.lexists(live))
-            if key in ('library','inbox','staging'):
-                (base/'next').mkdir()
-            elif key == 'ledger' and layout.active(rt.BACKUP):
-                sort._atomic_json(base/'next', rt.FINALIZER_CLEAR)
-            elif key == 'previous-retest':
-                sort._atomic_json(base/'next', {'session':session.name})
-        save(session,record)
-        incoming = holdings(session,'inbox',roots['inbox'])/'next'
-        sort._atomic_json(rt.MARKER,dict(full_retest=session.name))
-        unpublished.callback(rt.MARKER.unlink, missing_ok=True)
+        unpublished.callback(shutil.rmtree, session)
+        record = dict(session=session.name, state='ready', hashes=data['library_hashes'],
+                      library_only=True, inputs={})
         for directory, _, _ in os.walk(data['library']):
             (incoming/Path(directory).relative_to(data['library'])).mkdir(parents=True,exist_ok=True)
         with progress.phase('Copying library into Inbox',len(record['hashes']),data['size']) as meter:
@@ -179,19 +166,15 @@ def prepare():
         save(session,record)
         for folder, _, _ in os.walk(incoming,topdown=False):
             sort._sync_directory(folder)
-        unpublished.pop_all()  # The durable marker now owns recovery across every live rename.
-        for key, item in record['items'].items():
-            live = roots[key]
-            base = holdings(session,key,live)
-            if item['present']:
-                move(live,base/'previous')
-            if (base/'next').exists():
-                move(base/'next',live)
-        record['state'] = 'ready'
-        save(session,record)
-        rt.MARKER.unlink()
-        sort._sync_directory(rt.ROOT)
-        print(f"Fresh Inbox verified. Session {session.name}. Recovery ZIP: {snapshot}",flush=True)
+        sort._sync_directory(session_root)
+        sort._safe_directory(inbox, missing_ok=True)
+        if inbox.exists():
+            shutil.copymode(inbox, incoming)
+        os.replace(incoming, inbox)  # refuses to replace a nonempty directory
+        unpublished.pop_all()
+        sort._sync_directory(inbox.parent)
+        sort._atomic_json(pointer(), {'session': session.name})
+        print(f"Fresh Inbox verified. Session {session.name}. Library unchanged.", flush=True)
         return record
 
 
@@ -203,6 +186,10 @@ def restore():
             raise RuntimeError('No library retest session is available for restoration.')
         session = session_path(identifier)
         record = rt._json(session/'session.json',{})
+        if record.get('rollback_retired'):
+            raise RuntimeError('This legacy retest was retired. Its parked work remains untouched.')
+        if record.get('library_only'):
+            raise RuntimeError('This retest kept the library in place. There is no parked library to restore.')
         roots = paths()
         if set(record.get('items',{})) != set(roots):
             raise RuntimeError('Retest recovery inventory is incomplete.')

@@ -819,11 +819,10 @@ class ArchiveRetryMenuTests(WorkspaceCase):
         self.assertEqual(draft["tracks"], issues[0]["tracks"])
         self.assertEqual(draft["tag_edits"], issues[0]["tag_edits"])
         self.assertEqual(issues, mixie.load_review_queue())
-        records = assert_shared_originals(self, final._state()['finalized'][identity], {name: {
-            'kind': 'directory', 'tracks': ['Imported/01.flac'],
-            'payload': {f'{album}/01.flac': ('untouched fixture ' + album).encode()
-                        for album in ('Imported', 'Unresolved')}}})
-        self.assertEqual([Path(records[name]['path'])], list((self.backup / 'Originals').rglob('*.zip')))
+        refs = final._state()['finalized'][identity]['originals']
+        self.assertEqual('library_only_v1', refs['format'])
+        self.assertEqual({name}, set(refs['deliveries']))
+        self.assertFalse(list((self.backup / 'Originals').rglob('*.zip')))
         self.assertTrue((self.backup / "Library" / "Artist" / "Imported.zip").is_file())
         self.assertEqual(inbox_before, sort.file_manifest(self.inbox))
         self.assertEqual(stage_before, sort.file_manifest(self.stage))

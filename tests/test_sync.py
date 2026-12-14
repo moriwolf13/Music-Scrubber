@@ -83,6 +83,48 @@ class Sync(WorkspaceCase):
         self.run_sync(artwork='Remove')
         self.assertEqual(File(self.target).pictures, [])
 
+    def test_oversize_jpeg_preview_scales_before_loading_and_preserves_original(self):
+        from io import BytesIO
+        from unittest.mock import patch
+        from PIL import Image
+        import mixie_artwork as art
+        from mixie_sync_music import convert_image
+        out = BytesIO()
+        Image.new('RGB', (4100, 4010), 'purple').save(out, 'JPEG')
+        data = out.getvalue()
+        with patch.object(art, 'MAX_PIXELS', 6_000_000):
+            self.assertEqual(art.normalized_image(data), (data, 'image/jpeg'))
+            small, mime, width, height = convert_image(data, 'JPEG', 600)
+            self.assertEqual(width, 600)
+            self.assertLess(height, 600)
+            self.assertEqual(mime, 'image/jpeg')
+            self.assertNotEqual(small, data)
+
+    def test_artwork_failure_only_defers_affected_album(self):
+        f = File(self.track)
+        cover = Picture()
+        cover.mime, cover.type, cover.data = 'image/png', 3, b'invalid image'
+        f.add_picture(cover)
+        f.save()
+        self.audio(self.library / 'Next' / 'Track.flac', album='Zulu', title='Other')
+        result = apply(self.plan(artwork='JPEG'), confirmed=True)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn('Artwork', result.errors[0])
+        self.assertTrue((self.music/'Group/Zulu/Other.flac').is_file(), result.text())
+        self.assertFalse(self.target.exists())
+
+    def test_known_credits_share_a_device_folder_without_rewriting_tags(self):
+        track = File(self.track)
+        track['albumartist'] = 'VARIOUS ARTISTS'
+        track.save()
+        self.audio(self.library/'Next/Track.flac', albumartist='Various Artists', album='Second')
+        self.audio(self.library/'Live/Track.flac', albumartist='Motley Crue', album='Live')
+        before = checksum(self.track)
+        self.run_sync()
+        self.assertEqual({'Various Artists', 'Mötley Crüe'}, {p.name for p in self.music.iterdir() if p.is_dir()})
+        self.assertEqual(len(list((self.music / 'Various Artists').rglob('*.flac'))), 2)
+        self.assertEqual(before, checksum(self.track))
+
     def test_disc_suffix_and_safe_untrusted_tags(self):
         a = File(self.track)
         a['discnumber'] = '1/2'

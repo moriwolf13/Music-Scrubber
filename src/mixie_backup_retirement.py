@@ -1,0 +1,257 @@
+"""Explicit retirement of recognized pre-library-only backups.
+
+A preview authorizes nothing. Apply requires a matching inventory, a full
+readback of the current library ZIPs and a fresh check of the live files.
+Never use a saved path as a deletion target or walk a parked work queue.
+"""
+from collections import Counter
+from copy import deepcopy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import zipfile
+
+import constants
+import mixie_archive_layout as layout
+import mixie_finalizer as final
+import mixie_library_backup as backup
+import mixie_shared_originals as shared
+import sort
+
+
+def _id(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _files(folder):
+    return {p: backup._stamp(p) for p in layout._files(folder)}
+
+
+def _readback(root, library):
+    hashes = sort.file_manifest(library)
+    if not any(Path(name).suffix.lower() in constants.music_file_types for name in hashes):
+        raise RuntimeError('No live library music. All history retained.')
+    albums = backup.groups(library, hashes)
+    for index, ((artist, album), files) in enumerate(sorted(albums.items()), 1):
+        print(f'[{index}/{len(albums)}] Verifying {artist} / {album}', flush=True)
+        path = root / 'Library' / artist / (album + '.zip')
+        saved, _, _ = backup.inspect_zip(path)
+        if {k: v for k, v in saved.items() if k != backup.MANIFEST} != {
+                k: v for k, (_, v) in files.items()}:
+            raise RuntimeError(f'Current backup differs from {artist}/{album}. Run Backup Library first.')
+    return hashes
+
+
+def _release_closed_pins(state, hashes, library):
+    """Drop dependencies only for completed, fully backed-up album receipts."""
+    closed = {row.get('fingerprint') for txn in state['completed'].values()
+              for row in txn.get('albums', [])}
+    by_hash = Counter(hashes.values())
+    converted = {}
+    for key, row in state['finalized'].items():
+        if key not in closed or row['originals'].get('format') != final.SHARED_ORIGINALS_FORMAT:
+            continue
+        entry = row.get('import_receipt', {})
+        if not row.get('receipt') or entry.get('receipt') != row['receipt']:
+            continue
+        # Some old absolute destinations are on a previous installation.
+        # They can prove coverage by exact, unique bytes, never by filename.
+        def covered(name, digest):
+            target = Path(name)
+            return ((target.is_relative_to(library) and '..' not in target.parts
+                     and hashes.get(target.relative_to(library).as_posix()) == digest)
+                    or by_hash[digest] == 1)
+        if not all(covered(name, digest) for name, digest in row['receipt'].items()):
+            continue
+        if any(os.path.lexists(src[k]) for src in row['sources'] for k in ('source', 'stage')):
+            continue
+        reduced = deepcopy(row)
+        refs = reduced['originals']
+        refs['format'] = final.LIBRARY_ONLY_FORMAT
+        for ref in refs['deliveries'].values():
+            ref.pop('archive', None)
+            ref.pop('library_retest', None)
+        try:
+            final._validate_shared_originals(reduced)
+        except final.FINALIZATION_ERRORS:
+            continue
+        converted[key] = (row, reduced)
+        state['finalized'][key] = reduced
+    completed = {}
+    for key, txn in state['completed'].items():
+        changed = False
+        for i, row in enumerate(txn.get('albums', ())):
+            pair = converted.get(row.get('fingerprint'))
+            if pair and row == pair[0]:
+                txn['albums'][i] = pair[1]
+                changed = True
+        if changed:
+            identity = {'sources': txn['sources'], 'albums': txn['albums']}
+            key = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            txn['id'] = key
+        if key in completed:
+            raise ValueError('Duplicate transaction identity. History retained.')
+        completed[key] = txn
+    state['completed'] = completed
+
+
+def _original(path):
+    with zipfile.ZipFile(path) as saved:
+        if shared.MANIFEST_NAME not in saved.namelist() or saved.getinfo(shared.MANIFEST_NAME).file_size > 32*1024**2:
+            return None
+        desc = json.loads(saved.read(shared.MANIFEST_NAME))
+    if not isinstance(desc, dict) or desc.get('type') != 'shared_original_delivery':
+        return None
+    ident = hashlib.sha256(shared._json(desc)).hexdigest()
+    if not (path.stem.endswith('--' + ident[:16]) or
+            (sort._is_sha256(path.stem) and path.stem == layout._sha(path))):
+        return None
+    if sort.zip_manifest(path) != shared._entries(desc):
+        raise ValueError(f'Original archive changed: {path}')
+    return ident
+
+
+def _old_source(folder):
+    record = layout.read(folder / 'manifest.json')
+    identity = hashlib.sha256(record['import_name'].encode()).hexdigest()[:12] + '-' + _id(record)[:20]
+    if (folder.name != identity or {p.name for p in folder.iterdir()} != {'original', 'manifest.json'}
+            or sort.file_manifest(folder / 'original') != record['files']):
+        raise ValueError(f'Unrecognized staging snapshot. Kept {folder}')
+
+
+def retire(token=None):
+    """Run under the ingest lock. Operate only on fixed, independently inventoried paths."""
+    import archive
+    root = sort._safe_directory(archive.backup_folder)
+    library = sort._safe_directory(sort.music_library_folder)
+    work = layout.state(root)
+    marker = layout.active(root)
+    if not marker or final._root() != root or root.name != '.backups':
+        raise RuntimeError('Run Backup Library first.')
+    state = final._state()
+    if state['active'] or os.path.lexists(work / layout.PENDING):
+        raise RuntimeError('Recover the active transaction before retiring history.')
+    sessions = root.parent / '.mixie-retest-sessions'
+    for store in (work, sessions, root):
+        layout.directory(store)
+        for source in (library, Path(sort.inbox_folder), Path(sort.staging_folder), sort.original_store()):
+            if source.resolve().is_relative_to(store) or store.is_relative_to(source.resolve()):
+                raise ValueError('Archive cleanup overlaps a live music folder.')
+    old = _id(state)
+    print('Checking current Music Library and reading back the album ZIPs…', flush=True)
+    existing_zips = _files(root / 'Library')
+    hashes = _readback(root, library)
+    if _files(root / 'Library') != existing_zips:
+        raise RuntimeError('Library backups changed during verification.')
+    _release_closed_pins(state, hashes, library)
+    pins = json.dumps(state, ensure_ascii=False)
+    protected = set()
+    actions, stamps, changes = {}, {}, {}
+    def queue(path, kind):
+        stamps[path] = backup._stamp(path)
+        actions[path] = kind
+
+    # Retiring old snapshots ends rollback for old retests. Never remove their
+    # Inbox, staging, provenance, settings, unmatched files or earlier library.
+    if sessions.exists():
+        for session in sorted(sessions.iterdir()):
+            if not re.fullmatch('[a-f0-9]{24}', session.name):
+                continue
+            doc = session / 'session.json'
+            data = layout.read(doc)
+            if data.get('library_only'):
+                continue
+            if data.get('session') != session.name or data.get('state') not in ('ready', 'restored'):
+                raise RuntimeError('Unfinished legacy retest. No history retired.')
+            snapshot = Path(data['snapshot']).name
+            if session.name in pins or snapshot in pins:
+                # Retiring rollback must not release live receipt dependencies on
+                # a second pass. They stay protected until the receipt changes.
+                protected.add(snapshot)
+                if data.get('rollback_retired'):
+                    continue
+            changes[doc] = data
+    for path in layout._files(work / 'library-snapshots'):
+        match = re.fullmatch(r'(MusicLibrary-[0-9a-f]{16}|FullLibrary-[0-9a-f]{20})\.zip', path.name)
+        if not match or path.name in pins or path.name in protected:
+            print('Retained snapshot:', path.name)
+            continue
+        print('Checking snapshot', path.name, flush=True)
+        before = backup._stamp(path)
+        if not _id(sort.zip_manifest(path)).startswith(path.stem.split('-')[1]) or before != backup._stamp(path):
+            raise ValueError(f'Unexpected legacy snapshot inventory: {path}')
+        queue(path, 'prior library ZIPs')
+    retired = set()
+    for folder in (root / 'Originals', work / 'v1-rollback' / 'Originals'):
+        for path in layout._files(folder):
+            if path.suffix != '.zip':
+                continue
+            before = backup._stamp(path)
+            print('Checking old download ZIP', path.name, flush=True)
+            ident = _original(path)
+            if not ident or ident in pins or path.name in pins or before != backup._stamp(path):
+                print('Retained original:', path.name)
+                continue
+            queue(path, 'original delivery ZIPs')
+            retired.add(ident)
+    for folder in sorted((work / 'source-snapshots').iterdir()) if layout.directory(work / 'source-snapshots').exists() else ():
+        if not re.fullmatch(r'[0-9a-f]{12}-[0-9a-f]{20}', folder.name) or folder.name in pins:
+            continue
+        before = _files(folder)
+        print('Checking old staging snapshot', folder.name, flush=True)
+        _old_source(folder)
+        if _files(folder) != before:
+            raise RuntimeError('Legacy staging snapshot changed.')
+        for path in before:
+            queue(path, 'staging snapshots')
+    if not stamps:
+        print('No eligible legacy backups. Active references and unknown files were retained.')
+        return
+    records = sorted((str(path), stamp) for path, stamp in stamps.items())
+    check = _id([str(library), hashes, old, marker, records, sorted((str(k), v) for k,v in existing_zips.items()), {str(k): v for k, v in changes.items()}])[:20]
+    totals = Counter()
+    for path, kind in actions.items():
+        totals[kind] += stamps[path][2]
+    print(f'Current library verified: {len(hashes):,} files in {library}')
+    print(f'Eligible backup history under {root} and {work}:')
+    for kind, size in totals.items():
+        print(f'{kind}: {size / 1024**3:.2f} GiB ({size:,} bytes)')
+    print('This permanently discards earlier versions and original downloads in these backups,')
+    print('including bytes absent from today’s library. It ends rollback for these older retests:')
+    print(', '.join(path.parent.name for path in changes) or 'None')
+    print('Parked library, Inbox, staging and provenance trees remain untouched.')
+    if not token:
+        print('Preview only. To discard this exact set, use:')
+        print('.venv/bin/python mixie.py --retire-backups --discard-history ' + check)
+        return
+    if token != check:
+        raise RuntimeError('Preview changed. No deletions. Preview again.')
+    if _id(final._state()) != old or marker != layout.active(root) or sort.file_manifest(library) != hashes:
+        raise RuntimeError('Live inventory changed. No deletions.')
+    if _files(root / 'Library') != existing_zips or any(backup._stamp(p) != stamp for p, stamp in stamps.items()):
+        raise RuntimeError('Archive inventory changed. No deletions.')
+    # Discharge completed metadata dependencies durably before unlinking any
+    # bytes. An interruption leaves extra backups, never a live dangling pin.
+    final._write(state)
+    for doc, data in changes.items():
+        if layout.read(doc) != data:
+            raise RuntimeError('Retest changed during retirement.')
+        data['rollback_retired'] = True
+        if Path(data['snapshot']).name not in protected and Path(data['snapshot']).name not in pins:
+            data['library_only'] = True
+        sort._atomic_json(doc, data)
+    marker['retired_originals'] = sorted(set(marker.get('retired_originals', ())) | retired)
+    sort._atomic_json(work / layout.MARKER, marker)
+    for path in sorted(stamps, key=lambda p: p.name == 'manifest.json'):
+        if backup._stamp(path) != stamps[path]:
+            raise RuntimeError('Changed backup retained. Preview remaining history again.')
+        path.unlink()
+        sort._sync_directory(path.parent)
+    for tree in (root / 'Originals', work / 'library-snapshots', work / 'source-snapshots',
+                 work / 'v1-rollback' / 'Originals'):
+        for parent, _, _ in os.walk(tree, topdown=False):
+            if not any(Path(parent).iterdir()):
+                Path(parent).rmdir()
+    print('Retired the approved backup history. Current album ZIPs retained.')

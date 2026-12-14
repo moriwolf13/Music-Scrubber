@@ -223,8 +223,10 @@ class DeckEvidenceTests(_ProviderCase):
         self.assertEqual(['hold this exact note'],h['owner_annotation'])
         self.assertEqual(1,len([p for p in h.pictures if p.type==3]))
         originals=list(self.script.rglob('0000.original'))
-        self.assertTrue(any(p.read_bytes()==before for p in originals),self.log.getvalue())
-        self.assertEqual(1,len(list((self.backup/'Originals').rglob('*.zip'))))
+        self.assertFalse(originals)
+        current, = (self.backup/'Library').rglob('*.zip')
+        self.assertEqual(sort.zip_manifest(current)[existing.name], sort.file_checksum(existing).hex())
+        self.assertEqual(0,len(list((self.backup/'Originals').rglob('*.zip'))))
         self.assertFalse(layout.audit(self.backup,deep=True)['unbound_zips'])
         self.assertFalse(src.exists())
 

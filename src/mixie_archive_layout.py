@@ -239,10 +239,10 @@ def _archive_audit(backup, *, deep):
             if 'path' in record and (record.get('scope') != 'library_snapshot' or Path(record['path']).is_relative_to(backup)):
                 pins.add(str(Path(record['path']).relative_to(backup)))
         for src in row.get('sources', []):
-            ident = hashlib.sha256(store._json(store.delivery_descriptor(src))).hexdigest()
             ref = (row.get('originals') or {}).get('deliveries',{}).get(src['name'],{}).get('archive')
             if not ref:
                 continue
+            ident = hashlib.sha256(store._json(store.delivery_descriptor(src))).hexdigest()
             if deep:
                 batch.validate(src, ref)
             physical = store.archive_path(backup, src, ref)
@@ -260,12 +260,18 @@ def _archive_audit(backup, *, deep):
             checked += 1
             name = str(p.relative_to(backup))
             if name not in pins:
+                if p.is_relative_to(backup / 'Library'):
+                    import mixie_library_backup
+                    mixie_library_backup.inspect_zip(p)
+                    continue
                 sort.zip_manifest(p)
                 unbound.append(name)
         marker = active(backup)
         if marker:
-            published = set()
+            published = set(marker.get("retired_originals", ()))
             for p in _files(state(backup)/'deliveries'):
+                if p.suffix == '.json' and p.stem in published:
+                    continue
                 if p.suffix != '.json' or p.stem not in source_info:
                     unbound_journals.append(p.name)
                 else:
@@ -280,7 +286,7 @@ def audit(backup, deep=False):
 
 
 def _require_clean(backup, report):
-    for name in ('Originals', 'Library'):
+    for name in ('Library',):
         if not directory(backup/name).is_dir():
             raise ValueError(f'Missing archive directory: {backup/name}')
     for field, description in (('nonconforming_files', 'files outside artist ZIP folders'),
@@ -295,34 +301,22 @@ def _require_clean(backup, report):
 
 
 def prepare_store(backup, *, mirror=None):
-    """Called under the ingest lock. Migrate once, then check layout without rereading music."""
-    import mixie_legacy_snapshots as snapshots
-    backup = Path(backup)
-    root = state(backup)
-    marker = active(backup)
-    changed = False
-    if not marker or os.path.lexists(root/PENDING):
-        print('Preparing artist ZIP folders and verifying existing purchase receipts...', flush=True)
-        activate(backup)
-        marker = active(backup)
-        changed = True
-    regular(root/LEDGER)
-    legacy_paths = [backup/LEDGER, backup/'Originals'/'Shared'/'sha256',
-                    backup/'Originals'/'Shared'/'deliveries']
-    legacy_paths.extend(backup/name for name in marker.get('empty_recovery_dirs', ())
-                        if name in RECOVERY_DIRS)
-    if any(os.path.lexists(path) for path in legacy_paths):
-        print('Preserving the previous archive paths for rollback...', flush=True)
-        retire(backup)
-        changed = True
-    phase = snapshots.phase(backup)
-    if phase == 'restoring':
-        raise ValueError('Resume the interrupted unshelve before repairing the archive.')
-    if phase == 'shelving' or any(snapshots._kind(p.name, preserve_other=mirror is not None) for p in backup.iterdir()):
-        print('Checking loose backup contents against independent copies...', flush=True)
-        snapshots.relocate(backup, mirror, archived=mirror is None, preserve_other=mirror is not None)
-        changed = True
-    report = audit(backup, deep=True) if changed else visible_tree(backup, recovering=True)
+    """Keep transaction metadata outside the ZIP tree. Never shelve music."""
+    backup = directory(Path(backup), create=True)
+    root = directory(state(backup), create=True)
+    if os.path.lexists(root / PENDING):
+        raise ValueError('An older archive migration is unfinished. Recover it before continuing.')
+    if not active(backup):
+        if os.path.lexists(backup / LEDGER) or os.path.lexists(root / LEDGER):
+            raise ValueError('An older ledger needs manual recovery before enabling library backups.')
+        sort._atomic_json(root / MARKER, {'version': 2, 'legacy': {}})
+    if not os.path.lexists(root / LEDGER):
+        sort._atomic_json(root / LEDGER, {'version': 1, 'active': None, 'completed': {}, 'finalized': {}})
+    regular(root / LEDGER)
+    directory(backup / 'Library', create=True)
+    report = visible_tree(backup, recovering=True)
+    if any(name.startswith('.cleanup-quarantine/') for name in report['unexpected_directories']):
+        raise ValueError('Unfinished cleanup recovery remains. Finish recovery before ingest.')
     _require_clean(backup, report)
     return report
 
@@ -550,44 +544,14 @@ def rollback(backup):
 
 
 def main(argv=None):
+    """Legacy layout inspection is read-only. All new backups go through MIXIE."""
     import archive
-    import mixie
-    import mixie_legacy_snapshots as snapshots
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=['audit','verify','plan','activate','retire','rollback',
-                                               'shelf-plan','shelve','unshelve'])
-    parser.add_argument('--confirm')
-    parser.add_argument('--backup-copy',type=Path,help='Independent mirror of .backups for loose snapshot relocation.')
-    args=parser.parse_args(argv)
-    backup = Path(archive.backup_folder)
-    if args.operation in ('audit','verify'):
-        result = audit(backup,deep=args.operation=='verify')
-    elif args.operation=='shelf-plan':
-        result = snapshots.plan(backup,args.backup_copy)
-    elif args.operation=='plan':
-        if active(backup):
-            result = {'layout':'active', **audit(backup)}
-        else:
-            report, marker, jobs = proposal(backup)
-            result = {**report, 'delivery_paths':marker['legacy'],
-                      'copy_bytes':_copy_bytes(jobs,state(backup)/'work'),
-                      'free_bytes':shutil.disk_usage(backup if backup.exists() else backup.parent).free,
-                      'retained_v1_files':len(jobs)}
-    else:
-        if args.confirm != args.operation.upper():
-            parser.error('Explicit confirmation required: --confirm '+args.operation.upper())
-        if not mixie._import_first_enabled():
-            raise ValueError('Artist ZIP layout requires the verified-library-first workflow.')
-        with mixie.ingest_session(archive_maintenance=True):
-            if args.operation in ('shelve','unshelve'):
-                snapshots.relocate(backup,args.backup_copy,restore=args.operation=='unshelve')
-            else:
-                if snapshots.phase(backup) in ('shelving','restoring'):
-                    raise ValueError('Resume the pending loose backup relocation first.')
-                {'activate':activate,'retire':retire,'rollback':rollback}[args.operation](backup)
-        result = {'layout':'v2' if active(backup) else 'v1',**audit(backup)}
-    print(json.dumps(result,indent=2,ensure_ascii=False))
+    parser = argparse.ArgumentParser(description="Inspect existing MIXIE backup records.")
+    parser.add_argument('operation', choices=['audit', 'verify'])
+    args = parser.parse_args(argv)
+    result = audit(Path(archive.backup_folder), deep=args.operation == 'verify')
+    print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
-if __name__=='__main__':
+if __name__ == '__main__':
     main()

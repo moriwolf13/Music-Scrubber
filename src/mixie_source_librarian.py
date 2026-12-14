@@ -362,6 +362,10 @@ def _coverage(album, rows, decoded, *, catalog_single=False, supported_single=Fa
     if discs > 1 and any(not row.get('disc_number') for row in rows):
         raise SourceReview('A multidisc delivery lacks a disc position.')
     sizes = {}
+    per_disc = tag.complete_disc_sizes(rows)
+    if per_disc:
+        repaired_counts.update(per_disc)
+        disc_sizes = {d: {n} for d, n in per_disc.items()}
     partial = set(counts) != set(range(1, discs + 1))
     for disc, numbers in counts.items():
         declared = disc_sizes[disc]

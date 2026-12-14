@@ -14,6 +14,7 @@ from unittest.mock import patch
 SRC = Path(__file__).resolve().parents[1] / 'src'
 sys.path.insert(0, str(SRC))
 import archive
+import legacy_archive
 import mixie_finalizer as finalizer
 import mixie_retest as retest
 import mixie_shared_originals as shared
@@ -56,10 +57,11 @@ class LibraryRetestTests(unittest.TestCase):
             sort, inbox_folder=str(self.inbox), music_library_folder=str(self.library),
             staging_folder=str(self.stage)))
         self.patches.enter_context(patch.object(archive, 'backup_folder', self.backup))
+        self.patches.enter_context(patch.object(retest, 'archive', legacy_archive))
         # The production finalizer verifies detailed matching receipts; these
         # synthetic album records need only represent that already-proven layer.
         self.patches.enter_context(patch.object(finalizer, '_validate_archives', lambda row: None))
-        record = shared.ensure_archive(self.backup, self.source)
+        record = shared._legacy_delivery(self.backup, self.source)
         self.original.unlink()
         fp = 'a' * 64
         row = {'fingerprint': fp, 'library_root': str(self.song.parent),
@@ -80,7 +82,7 @@ class LibraryRetestTests(unittest.TestCase):
         self.assertEqual(preview['albums'], 1)
         self.assertFalse(self.original.exists())
         self.assertEqual(self.song.read_bytes(), before)
-        session = retest.prepare(retest.CONFIRM)
+        session = retest._legacy_prepare(retest.CONFIRM)
         self.assertFalse((self.root / '.mixie-retest-in-progress.json').exists())
         self.assertFalse(self.song.exists())
         self.assertEqual(self.original.read_bytes(), b'untouched original recording')
@@ -102,7 +104,7 @@ class LibraryRetestTests(unittest.TestCase):
                       'stage_hashes': {'disc/song.mp3': hashlib.sha256(b'raw audio inside original ZIP').hexdigest()},
                       'source': str(zip_original), 'stage': str(self.stage / 'delivery--mixie-unit'),
                       'provenance': {}}
-        zip_record = shared.ensure_archive(self.backup, zip_source)
+        zip_record = shared._legacy_delivery(self.backup, zip_source)
         expected_zip = zip_original.read_bytes()
         zip_original.unlink()
 
@@ -115,7 +117,7 @@ class LibraryRetestTests(unittest.TestCase):
                       'stage_hashes': {'demo.mp3': dir_hash},
                       'source': str(folder), 'stage': str(self.stage / 'folder--mixie-unit'),
                       'provenance': {}}
-        dir_record = shared.ensure_archive(self.backup, dir_source)
+        dir_record = shared._legacy_delivery(self.backup, dir_source)
         (folder / 'demo.mp3').unlink()
         folder.rmdir()
         state = finalizer._state()
@@ -124,14 +126,14 @@ class LibraryRetestTests(unittest.TestCase):
         row['originals']['deliveries'][zip_source['name']] = {'archive': zip_record}
         row['originals']['deliveries'][dir_source['name']] = {'archive': dir_record}
         finalizer._write(state)
-        session = retest.prepare(retest.CONFIRM)
+        session = retest._legacy_prepare(retest.CONFIRM)
         self.assertEqual((self.inbox / 'delivery.zip').read_bytes(), expected_zip)
         self.assertEqual((self.inbox / 'Artist Originals' / 'demo.mp3').read_bytes(), b'original directory audio')
         self.assertTrue((session / 'previous_library').is_dir())
 
     def test_confirmation_refuses_changes(self):
         with self.assertRaisesRegex(RuntimeError, 'exact explicit'):
-            retest.prepare('yes')
+            retest._legacy_prepare('yes')
         self.assertTrue(self.song.exists())
         self.assertFalse(self.original.exists())
 
@@ -175,7 +177,7 @@ class LibraryRetestTests(unittest.TestCase):
             return old_writer(path, record)
         with patch.object(sort, '_atomic_json', side_effect=interrupt):
             with self.assertRaisesRegex(OSError, 'synthetic interrupted'):
-                retest.prepare(retest.CONFIRM)
+                retest._legacy_prepare(retest.CONFIRM)
         self.assertTrue((self.root / '.mixie-retest-in-progress.json').exists())
         self.assertFalse(self.song.exists())
         self.assertTrue(self.original.exists())
@@ -209,7 +211,7 @@ class LibraryDerivedRetestTests(unittest.TestCase):
         self.assertEqual(plan['albums'], 1)
         self.assertFalse(plan['archive_path'].exists())
         self.assertTrue(self.song.exists())
-        session = retest.prepare(retest.CONFIRM, mode='library_copy')
+        session = retest._legacy_prepare(retest.CONFIRM, mode='library_copy')
         snapshots = list((self.backup / 'Library').glob('FullLibrary-*.zip'))
         self.assertEqual(len(snapshots), 1)
         self.assertEqual(sort.zip_manifest(snapshots[0]), {'Artist/Album/song.mp3': self.library_sha})
@@ -243,7 +245,7 @@ class LibraryDerivedRetestTests(unittest.TestCase):
             return original_writer(path, record)
         with patch.object(sort, '_atomic_json', side_effect=fail_once):
             with self.assertRaisesRegex(OSError, 'synthetic library'):
-                retest.prepare(retest.CONFIRM, mode='library_copy')
+                retest._legacy_prepare(retest.CONFIRM, mode='library_copy')
         self.assertTrue((self.root / '.mixie-retest-in-progress.json').exists())
         retest.undo_interrupted('UNDO INTERRUPTED RETEST')
         self.assertEqual(self.song.read_bytes(), b'tagged music for library')
@@ -269,7 +271,7 @@ class LibraryDerivedRetestTests(unittest.TestCase):
         plan = retest.preflight_library()
         self.assertEqual(plan['albums'], 2)
         self.assertEqual(len(plan['originals']), 2)
-        session = retest.prepare(retest.CONFIRM, mode='library_copy')
+        session = retest._legacy_prepare(retest.CONFIRM, mode='library_copy')
         restored = {item.name: item for item in self.inbox.iterdir() if item.is_dir()}
         self.assertEqual(len(restored), 2)
         self.assertTrue(any((item / 'cover.png').exists() for item in restored.values()))
@@ -278,7 +280,7 @@ class LibraryDerivedRetestTests(unittest.TestCase):
     def test_library_copy_requires_exact_confirmation(self):
         self._drop_old_original_evidence()
         with self.assertRaisesRegex(RuntimeError, 'exact explicit'):
-            retest.prepare('confirm', mode='library_copy')
+            retest._legacy_prepare('confirm', mode='library_copy')
         self.assertTrue(self.song.exists())
 
 
@@ -294,7 +296,7 @@ class ExistingInboxRetestTests(unittest.TestCase):
         self.assertEqual(preview['mode'], 'existing_inbox')
         self.assertEqual(preview['download_bytes'], 0)
         self.assertEqual(preview['inbox_hashes'], {'original.mp3': hashlib.sha256(before).hexdigest()})
-        session = retest.prepare(retest.CONFIRM, mode='existing_inbox')
+        session = retest._legacy_prepare(retest.CONFIRM, mode='existing_inbox')
         self.assertEqual(self.original.read_bytes(), before)
         self.assertFalse(self.song.exists())
         self.assertEqual((session / 'previous_library' / 'Artist/Album/song.mp3').read_bytes(),
@@ -330,7 +332,7 @@ class ExistingInboxRetestTests(unittest.TestCase):
             return writer(path, row)
         with patch.object(sort, '_atomic_json', side_effect=fail):
             with self.assertRaisesRegex(OSError, 'interrupted existing Inbox'):
-                retest.prepare(retest.CONFIRM, mode='existing_inbox')
+                retest._legacy_prepare(retest.CONFIRM, mode='existing_inbox')
         retest.undo_interrupted('UNDO INTERRUPTED RETEST')
         self.assertEqual(self.song.read_bytes(), b'tagged music for library')
         self.assertEqual(self.original.read_bytes(), previous)

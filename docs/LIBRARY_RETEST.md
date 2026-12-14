@@ -1,25 +1,28 @@
 # Retest the Music Library
 
-A retest runs Auto-Ingest on a copy of the tagged Music Library. It includes the artwork and other files stored alongside the tracks. The library itself supplies the test input.
+Retest sends a fresh copy of the finished library through Auto-Ingest. The live library stays in place, so MIXIE can reuse existing recordings. Normal ingest and review decisions can still update the library.
 
-## Start a retest
+## Before starting
 
-1. Choose **Workstation → Retest Music Library…**. The preview shows the track and file counts, the recovery ZIP path, the Inbox destination, and the space available.
-2. Type `RESET FOR RETEST` and choose **Back up & start retest**. MIXIE verifies a full-library ZIP and checks the fresh Inbox copy against the library's file checksums. It then sets aside the previous library, Inbox, staging folders, and review queue before starting Auto-Ingest.
-3. Open **Workstation → Library retest results** to see which tracks were imported, confirmed as duplicates, sent to Review, or left unaccounted for. The report also identifies failed verification and lists the other files preserved in the snapshot.
+Finish outstanding reviews and clear pending work through MIXIE. Retest requires an empty Inbox and no staged files. It checks the space needed for the Inbox and staging copies, then verifies the album ZIPs in [Backup Library](BACKUPS.md). There is no extra recovery image or parked copy of the library.
 
-## Restore the previous library
+## Run a retest
 
-Choose **Workstation → Restore previous library & pending work…** to put the previous library, Inbox, staging folders, and review queue back in place. MIXIE keeps the retest outputs in the recovery session. If you changed either storage path after the retest, select its original location in Settings before restoring.
+1. Choose **Workstation → Retest Music Library…**. Check the library path, file count, and Inbox destination.
+2. Type **RESET FOR RETEST** and choose **Back up & start retest**. MIXIE checks the Inbox copy against the library before starting Auto-Ingest.
+3. Open **Workstation → Library retest results** to see the results again. Ordinary Auto-Ingest runs do not repeat the retest summary.
+
+A track marked **Outside current library** has an old destination and no unique matching file in the selected library. MIXIE checks exact file hashes within the current library. A filename match alone cannot establish a successful import. **Unaccounted** means the report could not connect a retest input to an import or a review.
 
 ## Terminal commands
 
-Run these from the repository root. The desktop starts Auto-Ingest after preparation. In the terminal, those are separate steps.
+Run these from the folder containing the launcher.
 
-| Action | Command |
+| Operation | Command |
 | --- | --- |
-| Preview the retest | `.venv/bin/python src/mixie_retest.py --preview-full-library` |
-| Back up and prepare the fresh Inbox | `.venv/bin/python src/mixie_retest.py --prepare-full-library 'RESET FOR RETEST'` |
-| Scan the prepared Inbox | `.venv/bin/python mixie.py --auto-ingest` |
-| Read the results | `.venv/bin/python src/mixie_retest.py --retest-results` |
-| Restore the previous library and pending work | `.venv/bin/python src/mixie_retest.py --restore-full-library 'RESTORE PREVIOUS LIBRARY'` |
+| Preview | `.venv/bin/python src/mixie_retest.py --preview-full-library` |
+| Verify backups and prepare Inbox | `.venv/bin/python src/mixie_retest.py --prepare-full-library 'RESET FOR RETEST'` |
+| Start ingest | `.venv/bin/python mixie.py --auto-ingest` |
+| Read results | `.venv/bin/python src/mixie_retest.py --retest-results` |
+
+**Restore legacy retest** is for older installations that parked their previous work. Resolve any outstanding legacy restore before starting another retest or retiring previous backups.

@@ -20,7 +20,7 @@ SOURCE_FILES = (
     "mixie_review_console.py", "mixie_review_display.py", "mixie_album_defaults.py", "mixie_tag_sequence.py", "mixie_manual_edition.py", "mixie_review_session.py", "mixie_release_ownership.py", "mixie_staging_match.py",
     "mixie_fingerprint_copies.py", "mixie_staging.py", "mixie_staging_finalize.py", "mixie_legacy_snapshots.py", "mixie_partial_folders.py", "mixie_review_questions.py",
     "mixie.py", "audio.py", "lookup.py", "tag.py", "sort.py",
-    "archive.py", "constants.py", "review.py", "mixie_review_ui.py", "mixie_library_merge.py", "mixie_terminal.py", "mixie_events.py", "mixie_runlog.py", "mixie_config.py", "mixie_settings.py", "mixie_gui.py", "mixie_gui_presentation.py", "mixie_retest.py", "mixie_artwork.py", "mixie_batch_duplicates.py", "mixie_source_librarian.py", "mixie_recording_tags.py", "mixie_album_purchase.py", "mixie_cue.py", "mixie_edition_labels.py", "mixie_delivery_context.py", "mixie_finalizer.py", "mixie_shared_originals.py", "mixie_archive_layout.py",
+    "archive.py", "constants.py", "review.py", "mixie_review_ui.py", "mixie_library_merge.py", "mixie_terminal.py", "mixie_events.py", "mixie_runlog.py", "mixie_config.py", "mixie_settings.py", "mixie_gui.py", "mixie_gui_presentation.py", "mixie_retest.py", "mixie_artwork.py", "mixie_batch_duplicates.py", "mixie_source_librarian.py", "mixie_recording_tags.py", "mixie_album_purchase.py", "mixie_cue.py", "mixie_edition_labels.py", "mixie_delivery_context.py", "mixie_finalizer.py", "mixie_library_backup.py", "mixie_backup_retirement.py", "mixie_shared_originals.py", "mixie_archive_layout.py",
 )
 LEGACY_TESTS = (
     "mixie_auto_ingest_integration_test.py", "mixie_inbox_purge_test.py",

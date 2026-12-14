@@ -156,7 +156,7 @@ def _repair_artist_archives(mirror):
     retained = final._recover_verified_albums(service, {}, _verified_imports())
     if retained:
         count, problems = final.finish_verified_albums(service, retained, allow_source_cleanup=False)
-        print(f'Previously verified imports given a new archive pair: {count}.')
+        print(f'Previously verified imports given a library backup: {count}.')
         for problem in problems:
             print('Source retained:', problem)
         retained_messages = (': ' + final.SHARED_UNRESOLVED, ': ' + final.SHARED_UNCLAIMED)
@@ -381,7 +381,7 @@ def _numbering_edit_approvals(matched, tracklist, edits, existing=(), *, numberi
             if field in fields and int(fields[field]) != expected[field]:
                 raise ValueError("Edited numbering does not match the selected release.")
             if tag._numbering_agrees(metadata, field, expected[field],
-                                      (expected[field], totals["album_total"]) if field == "track_total" else (expected[field],)):
+                                      (expected[field],)):
                 continue
             key = (str(path), field)
             if key in index:
@@ -430,8 +430,9 @@ def _review_artwork_snapshot(choice):
     if (len(data) > 20_000_000 or hashlib.sha256(data).hexdigest() != choice.get("sha256")):
         raise ValueError("Saved cover bytes changed since approval.")
     with Image.open(BytesIO(data)) as image:
+        mixie_artwork.bounded_decode(image)
         image.load()
-        if image.format not in ("JPEG", "PNG") or image.width * image.height > 60_000_000:
+        if image.format not in ("JPEG", "PNG"):
             raise ValueError("Saved cover is not a supported image.")
         mime = "image/jpeg" if image.format == "JPEG" else "image/png"
     if mime != choice.get("mime"):
@@ -444,8 +445,9 @@ def select_album_art(album, release_ids, artwork_decision=None, *, matched=None)
     def prepare_image(data):
         normalized, mime = mixie_artwork.normalized_image(data)
         with Image.open(BytesIO(normalized)) as image:
-            image.load()
             pixels = image.width * image.height
+            mixie_artwork.bounded_decode(image)
+            image.load()
             preview = ImageOps.fit(
                 ImageOps.exif_transpose(image).convert("RGB"),
                 (256, 256), method=Image.Resampling.LANCZOS)
@@ -2301,6 +2303,7 @@ def artwork_difference(first_data, first_mime, second_data, second_mime):
             raise ValueError("Artwork is missing or too large.")
 
         with Image.open(BytesIO(data)) as image:
+            mixie_artwork.bounded_decode(image)
             image.load()
 
             if (
@@ -2366,14 +2369,10 @@ def _receipt_protected_destinations(recent_receipts=()):
 
 
 def _import_first_enabled():
-    """Opt-in state: an import receipt is independent of optional ZIP backups.
-
-    The installer enables this mode on the user's working copy. Unmarked legacy
-    installations and isolated historical tests keep their original behavior.
-    """
+    """Every installation uses verified library-first finalization."""
     path = _state_path('.mixie-import-first.json')
     if not path.exists():
-        return sort.clean_album_layout()
+        return True
     with path.open('r', encoding='utf-8') as stream:
         state = json.load(stream)
     if state != {'version': 1, 'mode': 'verified_library_first'}:
@@ -2814,25 +2813,19 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
     for source in originals:
         if not source.is_relative_to(staging_root):
             raise PermissionError("Source is outside staging.")
-    # Old callers retain their legacy loose backup. For the explicit pending-
-    # only import-first workflow the complete unmodified staged delivery stays
-    # retained, and ZIP archival is a separate mandatory finalization gate.
-    # This also keeps a verification-only retry free of redundant backup copies.
-    if not preserve_staged_backup:
-        if (not auto or not _import_first_enabled() or
-                plan.get("provenance") not in
-                ("independently_verified", "independently_verified_partial", "source_consistent") or
-                source_manifest.get("provenance") is None):
-            raise ValueError("Skipping a loose backup requires managed independent import-first evidence.")
-        print("Staged originals retained; no redundant loose backup created.")
-    else:
-        backup_path = archive.backup_staged_import(album)
-        print(f"Protected backup: {backup_path}")
+    # Review edits occur on disposable working files. Keep the actual inputs
+    # in place until the finished library ZIP and source ownership both verify.
+    if commit and (plan.get('provenance') == 'user_approved'
+                   or any(a.get('status') == 'invalid_audio' for a in plan.get('audits') or ())):
+        for path in originals:
+            valid, reason = audio.validate_audio(path)
+            if not valid:
+                raise ValueError(f'Audio verification failed for {path.name}. Staged files retained. {reason}')
     original_hashes = {path: sort.file_checksum(path) for path in originals}
     import_root = staging_root / source_issue["import_name"]
     if any(digest.hex() != source_manifest["payload_hashes"].get(path.relative_to(import_root).as_posix())
            for path, digest in original_hashes.items()):
-        raise RuntimeError("Source changed during backup; approved bytes cannot be copied.")
+        raise RuntimeError("Staged source changed before copying.")
 
 
     receipt = None
@@ -3077,8 +3070,7 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
             if not unknown_total and (not isinstance(disc_size, int) or disc_size < int(number)):
                 raise ValueError("Full-release or explicit reviewed track total is unavailable.")
             totals = tag.get_track_totals(metadata)
-            allowed_totals = ({disc_size}, {(full_totals or {}).get("album_total", disc_size)})
-            if not unknown_total and totals not in allowed_totals:
+            if not unknown_total and totals != {disc_size}:
                 raise ValueError(f"Track total verification failed: {target.name}")
             terminal.mixie_events.emit('verify_progress', index=len(verified_tracks)+1, total=len(copies), filename=source.name)
             verified_tracks.append({
@@ -3138,7 +3130,7 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
             ):
                 library_relative = Path("Original Artwork") / relative
 
-            # Other file types remain protected by the original backup
+            # Other file types remain with the source until cleanup
             if source_asset.suffix.lower() not in (
                 ".jpg", ".jpeg", ".png", ".pdf"
             ):
@@ -3178,7 +3170,7 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
             if commit and _import_first_enabled() and not plan.get('partial') and not plan.get('interpretation'):
                 exact=ownership.full_copy_receipt(sys.modules[__name__],album,parent/base_label,edition,copies,plan)
                 if exact is not None:
-                    print('Confirmed duplicate edition. Existing album and original delivery verified.')
+                    print('Confirmed duplicate edition. Existing album and incoming files verified.')
                     return exact
         partial_name = re.compile(re.escape(base_label) + r" \(Incomplete, [0-9]+ of (?:[0-9]+|unknown)\)", re.I)
         prior_partials = {p for p in parent.iterdir() if partial_name.fullmatch(p.name)} if parent.is_dir() else set()
@@ -3289,7 +3281,7 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
                     text += '. Using the existing library copy with matching credits and cover'
                 terminal.album_stage(f"{Path(path).name}: {text}.")
             if any(item['kind'] == 'owner_kept_library' for item in purchase_comparisons.values()):
-                # This exact purchase is retained in the verified original-delivery archive.
+                # The purchase has been matched against the existing library recording.
                 # The owned album (including its existing artwork and extras) stays byte-identical.
                 artwork_plan = [asset for asset in artwork_plan
                                 if Path(asset['destination']).parent == purchase_folder
@@ -3478,7 +3470,7 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
                         f"{len(created)} new files, "
                         f"{len(already_present)} already verified."
                     )
-                    print("Originals and backup preserved.")
+                    print("Staged inputs retained until the album ZIP verifies.")
 
                     # Pin explicit source -> output evidence; a file count is not proof.
                     files = {str(Path(item["destination"]).resolve()): sort.file_checksum(item["destination"]).hex()
@@ -4078,7 +4070,7 @@ def finalize_verified_imports(*, allow_source_cleanup=False):
         print(f"Verified source deliveries retired this pass: {len(proofs['purged'])}")
     pending = reconcile_review_queue([])
     save_review_queue(pending)
-    print(f'Newly verified album archive pairs: {count}')
+    print(f'Newly verified album ZIPs: {count}')
     for problem in problems:
         print(f'Archive/source retention: {problem}')
     if not allow_source_cleanup:
@@ -7078,15 +7070,10 @@ def _run_main(selection=None, *, allow_source_cleanup=False, discoveries=None):
                 print(f"\nCannot load review queue: {error}")
             return
         elif choice == "5" and _import_first_enabled():
-            print('\nVerifying an optional Music Library ZIP backup...')
             try:
-                _prepare_artist_archives()
-                with terminal.compact_operation('Verifying optional library ZIP', root=tag.script_folder):
-                    saved = archive.create_verified_zip(sort.music_library_folder, 'MusicLibrary')
-                print(f'Verified library ZIP: {saved}')
-                print('This operation does not delete original downloads or staging files.')
+                _backup_library()
             except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
-                print(f'Optional library ZIP deferred: {error}')
+                print(f'Library backup incomplete: {error}')
             return
         elif choice == "0":
             print("\nGoodbye!")
@@ -7748,7 +7735,7 @@ def _main_choice():
     terminal.header('Music Manager', 'Offline-first music ingestion')
     count = _active_review_count()
     if _import_first_enabled():
-        print(f'1. Ingest Music\n2. Repair Library\n3. Sync Device\n4. Review Pending Albums ({count})\n5. Backup Music Library (Optional ZIP)\n6. Settings & Personalization\n7. Diagnostics\n0. Exit')
+        print(f'1. Ingest Music\n2. Repair Library\n3. Sync Device\n4. Review Pending Albums ({count})\n5. Backup Music Library (album ZIPs)\n6. Settings & Personalization\n7. Diagnostics\n0. Exit')
         return input('\nSelect an option (0-7): ').strip()
     print(f'1. Ingest Music\n2. Repair Library\n3. Sync Device\n4. Review Pending Albums ({count})\n5. Settings & Personalization\n6. Diagnostics\n0. Exit')
     return input('\nSelect an option (0-6): ').strip()
@@ -7774,7 +7761,23 @@ def _run_diagnostics():
     print(f'Full output and logs are under {root / ".mixie_logs"}.')
 
 
+def _backup_library():
+    import mixie_library_backup
+    _prepare_artist_archives()
+    mixie_library_backup.backup_library()
+
+
 def main():
+    if sys.argv[1:2] == ['--retire-backups']:
+        from mixie_backup_retirement import retire
+        args = sys.argv[2:]
+        if args and (len(args) != 2 or args[0] != '--discard-history' or not args[1]):
+            raise SystemExit('Preview with --retire-backups first.')
+        with ingest_session():
+            return retire(args[1] if args else None)
+    if sys.argv[1:] == ['--backup-library']:
+        with ingest_session():
+            return _backup_library()
     if sys.argv[1:2] == ['--sync-preview']:
         from mixie_sync_cli import dry_run
         return dry_run(sys.modules[__name__], sys.argv[2:])

@@ -76,6 +76,33 @@ def _run_audio_process(arguments, timeout):
             diagnostic[:65_536].decode("utf-8", errors="replace") + suffix)
 
 
+def _verified_flac_samples(path):
+    """Allow trailing non-audio tags only when every decoded sample is proven."""
+    from mutagen import MutagenError
+    from mutagen.flac import FLAC
+    path = Path(path).absolute()
+    if path.suffix.casefold() != '.flac' or path.is_symlink():
+        return False
+    try:
+        before = path.stat()
+        info = FLAC(path).info
+        codec = {8: 'pcm_s8', 16: 'pcm_s16le', 24: 'pcm_s24le', 32: 'pcm_s32le'}.get(info.bits_per_sample)
+        if not codec or not info.md5_signature or not info.total_samples:
+            return False
+        result = _run_audio_process([
+            'ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error',
+            '-protocol_whitelist', 'file,pipe', '-f', 'flac', '-i', str(path),
+            '-map', '0:a:0', '-c:a', codec, '-f', 'hash', '-hash', 'md5', '-'
+        ], DECODE_TIMEOUT)
+        after = path.stat()
+        return (result.returncode == 0
+                and result.stdout.strip().lower() == f'md5={info.md5_signature:032x}'
+                and (before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns)
+                == (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns))
+    except (OSError, ValueError, MutagenError, subprocess.SubprocessError):
+        return False
+
+
 # Check whether an audio file can be decoded without following network protocols.
 def validate_audio(path):
     result = _run_audio_process([
@@ -83,6 +110,8 @@ def validate_audio(path):
         "-protocol_whitelist", "file,pipe", "-i", str(Path(path).absolute()),
         "-map", "0:a:0", "-f", "null", "-"
     ], DECODE_TIMEOUT)
+    if result.returncode and _verified_flac_samples(path):
+        return True, ''
     return result.returncode == 0, result.stderr.strip()
 
 

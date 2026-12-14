@@ -458,7 +458,10 @@ class ReviewPlan(QWidget):
                     item.setCheckState(0, CHECKED)
 
 
-class SyncDialog(QDialog):
+class SyncDialog(QWidget):
+    """Sync lives in the workstation stack, including during transfers."""
+    finished = Signal()
+
     def __init__(self, window, data):
         super().__init__(window)
         self.window = window
@@ -677,7 +680,7 @@ class SyncDialog(QDialog):
                 self.handoff()
 
     def handoff(self):
-        self.accept()
+        self.finished.emit()
         self.window.command('ingest', discoveries=self.report.discovered)
 
     def eject(self):
@@ -692,7 +695,7 @@ class SyncDialog(QDialog):
         if self.task:
             self.cancel()
         else:
-            super().reject()
+            self.finished.emit()
 
     def closeEvent(self, event):
         if self.task:
@@ -720,7 +723,7 @@ class SyncController(QObject):
 
     def request(self, device=None, profile='', *, once=False):
         if self.dialog:
-            self.dialog.raise_()
+            self.window.stack.setCurrentWidget(self.dialog)
             return
         try:
             data = preferences()
@@ -757,12 +760,18 @@ class SyncController(QObject):
                     if not once:
                         dlg.status.setText('Choose your Music folder and save a profile to recognize this device.')
             self.dialog = dlg
+            previous = self.window.stack.currentWidget()
+            self.window.stack.addWidget(dlg)
+            self.window.stack.setCurrentWidget(dlg)
+            self.window.busy(True)
             def closed(*_):
                 self.dialog = None
+                self.window.stack.removeWidget(dlg)
+                self.window.stack.setCurrentWidget(previous)
+                self.window.busy(self.busy())
                 self.queued = None
                 dlg.deleteLater()
             dlg.finished.connect(closed)
-            dlg.open()
             if self.busy():
                 dlg.preview_btn.setText('Queue preview')
         except (OSError, ValueError, KeyError, TypeError) as exc:

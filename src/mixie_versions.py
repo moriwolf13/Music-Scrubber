@@ -109,16 +109,27 @@ def supported_pair(audit, title, artist):
     return True
 
 
+# Exact artist aliases only. Accents on unrelated artists are significant.
+_PREFERRED = {'various artists': 'Various Artists',
+              'motley crue': 'Mötley Crüe', 'mötley crüe': 'Mötley Crüe'}
+
+
+def preferred_credit(value):
+    key = ' '.join(unicodedata.normalize('NFC', value or '').casefold().split())
+    return _PREFERRED.get(key, value)
+
+
 def credit_key(value):
-    return ' '.join(unicodedata.normalize('NFKC', value or '').translate(str.maketrans({'’':"'", '‘':"'", '–':'-', '‑':'-'})).casefold().split())
+    return ' '.join(unicodedata.normalize('NFKC', preferred_credit(value) or '').translate(str.maketrans({'’':"'", '‘':"'", '–':'-', '‑':'-'})).casefold().split())
 
 
 def canonical_spelling(credit, spellings):
+    credit = preferred_credit(credit)
     if not credit or not spellings:
         return credit
     entire = spellings.get(credit_key(credit))
     if entire:
-        return entire
+        return preferred_credit(entire)
     # Keep the printed join phrase, punctuation and any unverified guest name.
     parts = re.split(r'(\s+(?:feat\.?|ft\.?|featuring)\s+)',credit,flags=re.I)
     return ''.join((spellings.get(credit_key(part), part) if i%2==0 else part)

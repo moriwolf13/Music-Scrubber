@@ -122,12 +122,17 @@ class FinalizerTests(WorkspaceCase):
     def assert_originals(self):
         rows = final._state()['finalized']
         self.assertEqual(1, len(rows))
-        records = assert_shared_originals(self, next(iter(rows.values())), self.original_deliveries)
-        self.assertEqual({Path(record['path']) for record in records.values()},
-                         set((self.backup / 'Originals').rglob('*.zip')))
-        return records
+        row = next(iter(rows.values()))
+        self.assertEqual(row['originals']['format'], 'library_only_v1')
+        refs = row['originals']['deliveries']
+        self.assertEqual(set(refs), set(self.original_deliveries))
+        for name, delivery in self.original_deliveries.items():
+            claimed = {leaf: hashlib.sha256(delivery['payload'][leaf]).hexdigest() for leaf in delivery['tracks']}
+            self.assertEqual(refs[name], {'claimed_audio_sha256': claimed})
+        self.assertFalse(list((self.backup / 'Originals').rglob('*.zip')))
+        return refs
 
-    def test_both_verified_zip_types_then_remove_originals_and_stage(self):
+    def test_verified_album_zip_then_remove_originals_and_stage(self):
         inbox, stage, music, cover, albums = self._fixture()
         result, errors = final.finish_verified_albums(mixie, albums, allow_source_cleanup=True)
         self.assertEqual((1, []), (result, errors))
@@ -295,7 +300,7 @@ class FinalizerTests(WorkspaceCase):
         records = self.assert_originals()
         self.assertEqual(2, len(records))
         self.assertEqual(records[names[0]], records[names[1]])
-        self.assertEqual(1, len(list((self.backup / 'Originals').rglob('*.zip'))))
+        self.assertFalse(list((self.backup / 'Originals').rglob('*.zip')))
         self.assertTrue((self.backup / 'Library' / '3OH!3' / 'NEED.zip').is_file())
 
     def test_library_mutation_blocks_cleanup_even_after_archive(self):

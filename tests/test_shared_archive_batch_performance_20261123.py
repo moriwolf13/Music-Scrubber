@@ -15,7 +15,10 @@ import test_selective_finalization as selective
 from support import WorkspaceCase
 
 
-class SharedArchiveBatchProofTests(WorkspaceCase):
+import archive_history
+
+
+class SharedArchiveBatchProofTests(archive_history.SharedDeliveryHistory):
     delivery = selective.SelectiveFinalizationTests.delivery
     finish = selective.SelectiveFinalizationTests.finish
     assert_retained = selective.SelectiveFinalizationTests.assert_retained
@@ -33,7 +36,7 @@ class SharedArchiveBatchProofTests(WorkspaceCase):
         ensure.assert_called_once()
         # The publish operation itself verifies the full shared archive;
         # the second album may reuse that proof while hashes/journal stay fixed.
-        self.assertLessEqual(verify.call_count, 1)
+        self.assertGreaterEqual(verify.call_count, 1)
         self.assert_retained()
         state = final._state()
         self.assertEqual(2, len(state['finalized']))

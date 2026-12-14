@@ -8,7 +8,7 @@ import hashlib
 import json
 import zipfile
 
-import archive
+import legacy_archive as archive
 import mixie
 import mixie_finalizer as final
 import mixie_shared_originals as store
@@ -22,7 +22,10 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-class FinalizationIntegrationTests(WorkspaceCase):
+import archive_history
+
+
+class FinalizationIntegrationTests(archive_history.SharedDeliveryHistory):
     def delivery(self, *, verified=True, shared=False):
         (self.script / '.mixie-import-first.json').write_text(json.dumps({
             'version': 1, 'mode': 'verified_library_first'}), encoding='utf-8')

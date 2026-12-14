@@ -236,7 +236,7 @@ class StagingIngest(_ProviderCase):
         self.assertEqual(3,sum(len(t) for t in row['source_claims'].values()))
         self.assertEqual(2,len(row['tracks']))
         final._validate_archives(row)
-        self.assertEqual({'Library':1,'Originals':2},layout.visible_tree(self.backup)['visible_zips'])
+        self.assertEqual({'Library':1,'Originals':0},layout.visible_tree(self.backup)['visible_zips'])
         with patch.object(mixie,'preview_album',side_effect=AssertionError('empty rerun must not rescan')):
             self.ingest()
 
@@ -372,7 +372,7 @@ class CleanFolderIngest(StagingIngest):
         self.assertFalse(list(sort.original_store().iterdir()),self.log.getvalue())
         row, = final._state()['finalized'].values()
         final._validate_archives(row)
-        self.assertEqual({'Library':1,'Originals':1},layout.visible_tree(self.backup)['visible_zips'])
+        self.assertEqual({'Library':1,'Originals':0},layout.visible_tree(self.backup)['visible_zips'])
 
 
 class TagOnlyAlbumFolders(WorkspaceCase):

@@ -17,7 +17,7 @@ from mixie_sync import DANGER, INCOMING, WRITES, batch_space, fingerprint, libra
 from mixie_sync_devices import digest, identify, inventory, write_state
 from mixie_sync_files import (CHUNK, Entry, checksum, confirm_entry, empty, parent_fd,
                               remove, roots, scan, stamp)
-from mixie_sync_music import front_cover, part, prepare_copy, read, transform
+from mixie_sync_music import ArtworkError, front_cover, part, prepare_copy, read, transform
 
 
 class Cancelled(Exception):
@@ -259,6 +259,8 @@ def _apply(plan, indices, exclusions, control, progress):
     verified = set(plan.known)
     for group, actions in by_album.items():
         batch = 'Sync-' + uuid.uuid4().hex
+        stop = False
+        batch_start = done
         try:
             # Recheck each album before the first write, including after a pause.
             control.check()
@@ -308,12 +310,17 @@ def _apply(plan, indices, exclusions, control, progress):
                     state[key] = dict(state[key], complete=True)
         except Cancelled:
             report.cancelled = True
+        except ArtworkError as exc:
+            report.errors.append(f'{a.target} · {exc} · remaining album files deferred')
+            done = batch_start + len(actions)
+            progress('Batch', done, total, f'Artwork deferred · {a.target}')
         except Exception as exc:
+            stop = True
             report.errors.append(f'{group} · {exc}')
         persist()
         if control.after_album and done < total:
             report.cancelled = True
-        if report.cancelled or report.errors:
+        if report.cancelled or stop:
             break
     if not by_album:
         persist()

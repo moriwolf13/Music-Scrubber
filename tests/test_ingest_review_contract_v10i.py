@@ -313,12 +313,12 @@ class ImportReceiptBoundaryTests(WorkspaceCase):
     def test_optional_zip_failure_cannot_invalidate_success_or_retire_sources(self):
         before = (self.script / '.verified_imports.json').read_bytes()
         with patch.object(mixie.sys, 'argv', ['mixie.py']), \
-             patch.object(mixie.archive, 'create_verified_zip', side_effect=RuntimeError('Synthetic ZIP failure')), \
+             patch('mixie_library_backup.publish', side_effect=RuntimeError('Synthetic ZIP failure')), \
              patch.object(mixie, 'auto_purge_verified_quarantines',
                           side_effect=AssertionError('Optional ZIP cannot authorize purge')), \
              redirect_stdout(StringIO()) as output:
             mixie._main('5')
-        self.assertIn('Optional library ZIP deferred', output.getvalue())
+        self.assertIn('Library backup incomplete', output.getvalue())
         self.assertEqual(before, (self.script / '.verified_imports.json').read_bytes())
         self.assertTrue(mixie.is_library_import_verified(self.issue))
         self.assertTrue((self.stage / 'Delivery/01.flac').is_file())

@@ -133,7 +133,7 @@ def child_command(kind: str) -> tuple[list[str], str | None]:
     if kind == 'repair':
         return [py, '-u', '-B', launcher], '2\n'
     if kind == 'backup':
-        return [py, '-u', '-B', launcher], '5\n'
+        return [py, '-u', '-B', launcher, '--backup-library'], None
     if kind in ('retest_full_preview','retest_full_prepare','retest_full_restore','retest_results','retest_preview', 'retest_prepare',
                 'retest_preview_existing', 'retest_prepare_existing'):
         script = ROOT / 'src' / 'mixie_retest.py'

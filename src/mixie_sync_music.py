@@ -14,6 +14,7 @@ from PIL import Image, ImageOps
 import constants
 import mixie_artwork as art
 import mixie_config as config
+from mixie_versions import preferred_credit
 from mixie_sync_devices import digest
 from mixie_sync_files import Entry, folded, relative
 from sort import safe_path_part
@@ -87,7 +88,7 @@ def read(entry):
         release = str(audio.tags.get('TXXX:MusicBrainz Album Id', ''))
     frames = art.pictures(audio)
     metadata = digest([{k: v for k, v in tags.items() if k != 'path'}, release, art.picture_inventory(audio)])
-    return Track(entry, value('artist'), value('album_artist') or value('artist'), value('album'),
+    return Track(entry, preferred_credit(value('artist')), preferred_credit(value('album_artist') or value('artist')), value('album'),
                  value('title'), value('genre'), value('date')[:4], release,
                  number(disc, 1), max(number(value('disc_total') or discs, 1), number(disc, 1)),
                  number(track), number(value('track_total') or count), audio.info.length,
@@ -137,12 +138,25 @@ def destinations(tracks, options):
             yield key, str(name)
 
 
+class ArtworkError(ValueError):
+    """A conversion problem confined to one album, before a file is published."""
+
+
 def convert_image(data, fmt, limit):
+    try:
+        return _convert_image(data, fmt, limit)
+    except (ValueError, OSError, Image.DecompressionBombError) as error:
+        # Only BytesIO is involved here. Never swallow a filesystem failure.
+        raise ArtworkError(f'Artwork conversion failed: {error}') from error
+
+
+def _convert_image(data, fmt, limit):
     image, mime = art.normalized_image(data)
     with Image.open(BytesIO(image)) as im:
         target = fmt if fmt in ('JPEG', 'PNG') else im.format
         if target == im.format and (not limit or max(im.size) <= limit):
             return image, mime, im.width, im.height
+        art.bounded_decode(im)
         im = ImageOps.exif_transpose(im)
         if limit:
             im.thumbnail((limit, limit), Image.Resampling.LANCZOS)
@@ -204,10 +218,10 @@ def front_cover(entry, options):
     if entry.path.suffix.lower() in AUDIO:
         pictures = art.cover_frames(art.pictures(File(entry.path)))
         if not pictures:
-            raise ValueError('No embedded front cover.')
+            raise ArtworkError('No embedded front cover.')
         data = pictures[0].data
     else:
         if entry.size > art.MAX_BYTES:
-            raise ValueError('Folder cover exceeds size limit.')
+            raise ArtworkError('Folder cover exceeds size limit.')
         data = entry.path.read_bytes()
     return convert_image(data, 'JPEG', options.resolution)[0]

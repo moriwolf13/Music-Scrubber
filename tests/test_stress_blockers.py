@@ -9,7 +9,7 @@ import warnings
 import zipfile
 
 from support import WorkspaceCase
-import archive
+import legacy_archive as archive
 import sort
 import tag
 

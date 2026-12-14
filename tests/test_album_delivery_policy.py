@@ -221,14 +221,17 @@ class AlbumDeliveryTests(_ProviderCase):
         added=folder/'03 - Dramophone.flac'
         self.assertTrue(added.exists(),self.log.getvalue())
         self.assertEqual(old_hash,sort.file_checksum(first))
-        self.assertTrue(all(sort.file_checksum(p)==h for p,h in before_archives.items()))
+        self.assertEqual(set(before_archives),set(self.backup.rglob('*.zip')))
+        zip_path, = before_archives
+        self.assertNotEqual(before_archives[zip_path], sort.file_checksum(zip_path))
+        self.assertEqual(sort.zip_manifest(zip_path)[added.name], sort.file_checksum(added).hex())
         self.assertFalse(layout.audit(self.backup,deep=True)['unbound_zips'])
         self.assertEqual([folder],list(folder.parent.iterdir()))
         snapshot_files=sort.file_manifest(folder)
         self.song('new-delivery','third.flac','Panic','Caravan Palace','Dramophone','album-3','3/4')
         self.ingest()
         self.assertEqual(snapshot_files,sort.file_manifest(folder))
-        self.assertEqual((3,2),(len(list((self.backup/'Originals').rglob('*.zip'))),
+        self.assertEqual((0,1),(len(list((self.backup/'Originals').rglob('*.zip'))),
                                  len(list((self.backup/'Library').rglob('*.zip')))),self.log.getvalue())
         self.assertEqual([],mixie.load_review_queue())
         self.assertFalse(layout.audit(self.backup,deep=True)['unbound_zips'])
@@ -284,7 +287,7 @@ class AlbumDeliveryTests(_ProviderCase):
         self.assertEqual(before, sort.file_manifest(folder))
         self.assertFalse(new.exists(), self.log.getvalue())
         self.assertEqual([], mixie.load_review_queue())
-        self.assertEqual(2,len(list((self.backup/'Originals').rglob('*.zip'))))
+        self.assertEqual(0,len(list((self.backup/'Originals').rglob('*.zip'))))
         self.assertFalse(layout.audit(self.backup,deep=True)['unbound_zips'])
 
     def test_unbound_or_altered_purchase_receipt_cannot_bless_an_added_file(self):

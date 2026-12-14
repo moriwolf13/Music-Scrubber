@@ -26,6 +26,10 @@ def sha(data):
 
 
 class SharedOriginalStoreTests(WorkspaceCase):
+    def setUp(self):
+        super().setUp()
+        self.stack.enter_context(patch.object(store, 'ensure_archive', store._legacy_delivery))
+
     def fixture(self, kind='directory', outer=None, payload=None):
         number = len(list(self.stage.iterdir()))
         outer = outer or {'directory': f'download-{number}', 'zip': f'download-{number}.zip',

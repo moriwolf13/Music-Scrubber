@@ -9,6 +9,7 @@ import mixie
 import review
 import sort
 import tag
+import archive_history
 from support import WorkspaceCase, metadata_record
 
 
@@ -55,7 +56,7 @@ class SuggestionTests(WorkspaceCase):
         self.assertEqual(before, path.read_bytes())
 
 
-class BatchTests(WorkspaceCase):
+class BatchTests(archive_history.BulkWorkflowHistory):
     def _run(self, count, effects):
         albums = {}
         for index in range(count):
@@ -94,7 +95,7 @@ class BatchTests(WorkspaceCase):
         self.assertEqual("interrupted", issues[1]["details"]["kind"])
 
 
-class OriginalArchiveBoundaryTests(WorkspaceCase):
+class OriginalArchiveBoundaryTests(archive_history.BulkWorkflowHistory):
     def run_review_only(self, archive_error):
         path = self.track_path("Delivery/Album/01.flac")
         albums = {("Delivery", "Album"): {"album": "Album", "folder": path.parent,

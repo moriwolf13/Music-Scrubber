@@ -46,7 +46,7 @@ class Window(QMainWindow):
         self.menu = QMenu(self.tools)
         for title,slot in (('Settings',self.settings),('Copy full run',self.copy_run),
                 ('Backup Library',lambda:self.command('backup')),('Finish verified backups and cleanup',lambda:self.command('finalize')),
-                ('Retest Music Library…',self.retest),('Restore previous library & pending work…',self.restore_retest),('Library retest results',self.retest_results),('Quick diagnostics',lambda:self.command('quick')),('Full diagnostics',lambda:self.command('full')),
+                ('Retest Music Library…',self.retest),('Restore legacy retest…',self.restore_retest),('Library retest results',self.retest_results),('Quick diagnostics',lambda:self.command('quick')),('Full diagnostics',lambda:self.command('full')),
                 ('Repair Library · unavailable',None)):
             action = self.menu.addAction(title)
             if slot:
@@ -102,6 +102,7 @@ class Window(QMainWindow):
             self.notice.show()
 
     def busy(self, busy):
+        busy = busy or self.sync.dialog is not None
         self.tools.setDisabled(busy)
         for tab in self.tabs.values():
             tab.setDisabled(busy)
@@ -205,11 +206,11 @@ class Window(QMainWindow):
         proc.errorOccurred.connect(lambda e:finish(1) if e==QProcess.ProcessError.FailedToStart else None)
         proc.start()
 
-    def command(self,op, *, discoveries=None):
+    def command(self,op, *, discoveries=None, retest=False):
         if self.process:
             return
         if self.stack.currentWidget() is self.review and self.review.edits:
-            self.review.save_then(lambda:self.command(op, discoveries=discoveries))
+            self.review.save_then(lambda:self.command(op, discoveries=discoveries, retest=retest))
             return
         if op!='ingest':
             prompt = ('Verify backups and clear completed deliveries from Inbox and staging?'
@@ -235,6 +236,8 @@ class Window(QMainWindow):
             self.ingest.finish(error)
             self.error(error)
         request = {'op':op}
+        if retest:
+            request['retest'] = True
         if discoveries:
             request['discoveries'] = discoveries
         self.job(request,done,failed)
@@ -286,7 +289,7 @@ class Window(QMainWindow):
                 preview.setReadOnly(True)
                 preview.setPlainText(text)
                 layout.addWidget(preview)
-                layout.addWidget(label('Type RESET FOR RETEST to archive the library and start a fresh Auto-Ingest.',wrap=True))
+                layout.addWidget(label('Type RESET FOR RETEST to verify album ZIPs and copy the library to an empty Inbox. The live library stays in place.',wrap=True))
                 entry = QLineEdit()
                 layout.addWidget(entry)
                 go = button('Back up && start retest',dlg.accept,'primary')
@@ -298,7 +301,7 @@ class Window(QMainWindow):
                 self.ingest.backup.finish()
                 if dlg.exec() and entry.text()=='RESET FOR RETEST':
                     self.ingest.reset()
-                    self.job({'op':'retest_full_prepare'},lambda _:self.command('ingest'),self.retest_error)
+                    self.job({'op':'retest_full_prepare'},lambda _:self.command('ingest', retest=True),self.retest_error)
                 else:
                     self.ingest.reset()
                     self.ingest.album.setText('Ready to scan')

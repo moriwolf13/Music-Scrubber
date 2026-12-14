@@ -13,7 +13,10 @@ import test_selective_finalization as selective
 from support import WorkspaceCase
 
 
-class SharedOriginalPinRecoveryTests(WorkspaceCase):
+import archive_history
+
+
+class SharedOriginalPinRecoveryTests(archive_history.SharedDeliveryHistory):
     # Alias helpers, not the TestCase: importing/inheriting it duplicates its suite.
     delivery = selective.SelectiveFinalizationTests.delivery
     finish = selective.SelectiveFinalizationTests.finish

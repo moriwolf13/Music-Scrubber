@@ -1,10 +1,4 @@
-"""Verified and recoverable Music Library retest workflows.
-
-Retest of a preserved Library needs verified source bytes, a verified Library
-snapshot, and durable rollback state. The original-download restoration mode
-remains stricter and requires original archive receipts. No mode deletes the
-previous library or its recovery ZIP.
-"""
+"""CLI for library-only retests and recovery of older interrupted sessions."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -490,7 +484,15 @@ def _update_marker(record):
     sort._atomic_json(MARKER, record)
 
 
-def prepare(confirmation, *, mode="originals"):
+def prepare(confirmation, *, mode="library"):
+    if confirmation != CONFIRM or mode != "library":
+        raise RuntimeError('Use the confirmed full-library retest. Original restoration is retired.')
+    import mixie_full_retest
+    return mixie_full_retest.prepare()
+
+
+def _legacy_prepare(confirmation, *, mode="originals"):
+    """Historical transaction used to reproduce pre-upgrade interruptions."""
     if confirmation != CONFIRM:
         raise RuntimeError('Retest requires exact explicit confirmation.')
     with _engine_lock(), sort._staging_lock():
@@ -729,37 +731,11 @@ def cli(args):
     if args == ['--undo-interrupted','UNDO INTERRUPTED RETEST'] and (_json(MARKER,{}) or {}).get('full_retest'):
         full.restore()
         return 0
-    if args == ['--preview-existing-inbox']:
-        with _engine_lock():
-            preflight_library(verbose=True, use_existing_inbox=True)
-        return 0
-    if args == ['--prepare-existing-inbox', CONFIRM]:
-        prepare(CONFIRM, mode='existing_inbox')
-        return 0
-    if args == ['--preview-library']:
-        with _engine_lock():
-            preflight_library(verbose=True)
-        return 0
-    if args == ['--prepare-library', CONFIRM]:
-        prepare(CONFIRM, mode='library_copy')
-        return 0
-    if args == ['--preview']:
-        with _engine_lock():
-            preflight(verbose=True)
-        return 0
-    if args == ['--prepare', CONFIRM]:
-        prepare(CONFIRM)
-        return 0
     if args == ['--undo-interrupted', 'UNDO INTERRUPTED RETEST']:
         undo_interrupted('UNDO INTERRUPTED RETEST')
         return 0
-    print('Usage: python src/mixie_retest.py --preview-existing-inbox (original downloads in Inbox)')
-    print('       python src/mixie_retest.py --prepare-existing-inbox "RESET FOR RETEST"')
-    print('       python src/mixie_retest.py --preview-library (tagged library copies)')
-    print('       python src/mixie_retest.py --prepare-library "RESET FOR RETEST"')
-    print('       python src/mixie_retest.py --preview (verified original downloads)')
-    print('       python src/mixie_retest.py --prepare "RESET FOR RETEST"')
-    print('       python src/mixie_retest.py --undo-interrupted "UNDO INTERRUPTED RETEST"')
+    print('Use --preview-full-library, --prepare-full-library "RESET FOR RETEST" or --retest-results.')
+    print('Legacy recovery remains available with --restore-full-library "RESTORE PREVIOUS LIBRARY".')
     return 2
 
 

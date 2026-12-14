@@ -1,6 +1,7 @@
 """Deck archive cutover, preservation, recovery and public ingest reporting."""
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
 import json
 import shutil
 from unittest.mock import patch
@@ -8,7 +9,7 @@ import warnings
 import zipfile
 
 from support import WorkspaceCase
-import archive
+import legacy_archive as archive
 import mixie
 import mixie_archive_layout as layout
 import mixie_finalizer as final
@@ -17,7 +18,10 @@ import sort
 import test_selective_finalization as fixtures
 
 
-class ArchiveRepairTests(WorkspaceCase):
+import archive_history
+
+
+class ArchiveRepairTests(archive_history.SharedDeliveryHistory):
     delivery = fixtures.SelectiveFinalizationTests.delivery
 
     def setUp(self):
@@ -25,6 +29,22 @@ class ArchiveRepairTests(WorkspaceCase):
         (self.script/'.mixie-import-first.json').write_text('{"version":1,"mode":"verified_library_first"}')
 
     def repair(self, *options):
+        # Explicitly build the former v2 layout for legacy rollback tests.
+        # New installs must never perform this migration during startup.
+        try:
+            if not layout.active(self.backup) or (layout.state(self.backup)/layout.PENDING).exists():
+                try:
+                    layout.activate(self.backup)
+                except layout.PendingLegacyPurchase:
+                    final.finish_verified_albums(mixie, self.albums)
+                    layout.activate(self.backup)
+            if (self.backup/layout.LEDGER).exists():
+                layout.retire(self.backup)
+            if any(snapshots._kind(p.name, preserve_other=bool(options)) for p in self.backup.iterdir()):
+                snapshots.relocate(self.backup, Path(options[1]) if options else None,
+                                   archived=not options, preserve_other=bool(options))
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
+            raise SystemExit(str(error)) from None
         output = StringIO()
         with (patch.object(mixie.sys, 'argv', ['mixie.py', '--repair-archives', *options]),
               redirect_stdout(output)):
@@ -78,6 +98,29 @@ class ArchiveRepairTests(WorkspaceCase):
         layout.rollback(self.backup)
         restored = sort.file_manifest(self.backup)
         self.assertTrue(all(restored.get(path)==digest for path,digest in old.items()))
+
+    def test_retire_closed_deliveries_preserves_active_receipts_and_current_zips(self):
+        import mixie_backup_retirement as retirement
+        import re
+        self.legacy(name='Finished', loose=True)
+        self.legacy(name='Unfinished', cleanup=False)
+        self.repair()
+        before = sort.file_manifest(self.library)
+        staging = sort.file_manifest(self.stage)
+        with redirect_stdout(StringIO()) as out:
+            retirement.retire()
+        token = re.search(r'--discard-history ([0-9a-f]{20})', out.getvalue())[1]
+        self.assertEqual(2, len(list((self.backup/'Originals').rglob('*.zip'))))
+        retirement.retire(token)
+        remaining, = (self.backup/'Originals').rglob('*.zip')
+        self.assertTrue(remaining.name.startswith('Unfinished--'))
+        self.assertEqual(before, sort.file_manifest(self.library))
+        self.assertEqual(staging, sort.file_manifest(self.stage))
+        self.assertFalse((layout.state(self.backup)/'source-snapshots').exists())
+        report = layout.audit(self.backup, deep=True)
+        self.assertEqual([], report['unbound_journals'])
+        self.assertEqual([], report['unbound_zips'])
+        self.assertEqual(4, report['visible_zips']['Library'])
 
     def test_insufficient_space_stops_before_cutover_leaves_source_and_rollback_bytes(self):
         self.legacy(cleanup=False)
@@ -219,6 +262,14 @@ class ArchiveRepairTests(WorkspaceCase):
         self.assertEqual(self.inbox_before,sort.file_manifest(self.inbox))
         self.assertIn('1 Originals, 2 Library', self.repair())
 
+    def test_new_startup_does_not_automatically_copy_or_relocate_legacy_payloads(self):
+        self.legacy(loose=True)
+        original = sort.file_manifest(self.backup)
+        with self.assertRaisesRegex(ValueError, 'older ledger'):
+            mixie._prepare_artist_archives()
+        self.assertEqual(original, sort.file_manifest(self.backup))
+        self.assertFalse(layout.active(self.backup))
+
     def test_malformed_delivery_reaches_terminal_and_gui_summary_on_empty_inbox_scan(self):
         path=self.inbox/'The Offspring.zip'
         with warnings.catch_warnings(), zipfile.ZipFile(path,'w') as z:
@@ -242,4 +293,4 @@ class ArchiveRepairTests(WorkspaceCase):
         self.assertEqual(0,summary['needs_review'])
         self.assertEqual(digest,sort.file_checksum(path))
         self.assertEqual({},sort.file_manifest(self.stage))
-        self.assertEqual({'Originals','Library'},{p.name for p in self.backup.iterdir()})
+        self.assertEqual({'Library'},{p.name for p in self.backup.iterdir()})

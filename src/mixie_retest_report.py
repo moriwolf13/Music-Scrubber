@@ -79,6 +79,8 @@ def reference(source, identifier=None):
     if (source['source_kind'] != details(expected)['inputs'][name]['kind']
             or source['stage_hashes'] != deliveries(expected).get(name)):
         raise ValueError('Library retest delivery differs from its recovery inventory.')
+    if details(expected).get('library_only'):
+        return None
     image(expected)
     return expected
 
@@ -120,6 +122,8 @@ def report(service):
     for row in rows:
         if row.get('import_receipt'):
             entries[row['fingerprint']] = row['import_receipt']
+    library = sort._safe_directory(sort.music_library_folder)
+    by_digest = None
     for entry in entries.values():
         envelope = entry.get('source_manifest',{})
         plan = envelope.get('provenance') or {}
@@ -134,16 +138,26 @@ def report(service):
             if not owned:
                 continue
             destination = rt.finalizer.live_path(mapping['destination'])
-            library = Path(sort.music_library_folder)
-            valid = (destination.is_relative_to(library) and '..' not in destination.parts
-                     and not any(p.is_symlink() for p in destination.parents)
+            digest = mapping['destination_sha256']
+            bound_output = sort._is_sha256(digest) and entry['receipt'].get(mapping['destination']) == digest
+            inside = destination.is_relative_to(library) and '..' not in destination.parts
+            valid = (bound_output and inside and not any(p.is_symlink() for p in destination.parents)
                      and destination.is_file() and not destination.is_symlink()
-                     and sort.file_checksum(destination).hex() == mapping['destination_sha256']
-                     and entry['receipt'].get(mapping['destination']) == mapping['destination_sha256'])
+                     and sort.file_checksum(destination).hex() == digest)
+            reason = 'Failed verification' if inside else 'Outside current library'
+            if bound_output and not inside:
+                # A moved library can be recognized by unique, exact content.
+                # Never open the external destination or repair a receipt by name.
+                if by_digest is None:
+                    from collections import Counter
+                    by_digest = Counter(sort.file_manifest(library).values())
+                valid = by_digest[digest] == 1
+                if by_digest[digest] > 1:
+                    reason = 'Ambiguous destination'
             representative = plan.get('origins',{}).get(leaf,owner+'/'+leaf)
             for origin, source in owned:
                 if not valid:
-                    tracks[source] = 'Failed verification'
+                    tracks[source] = reason
                 elif origin==representative:
                     tracks[source] = 'Imported'
                 elif (data['hashes'][source]==mapping['source_sha256']
@@ -151,7 +165,10 @@ def report(service):
                     tracks[source] = 'Confirmed redundant'
     counts = {state:sum(item==state for item in tracks.values()) for state in
               ('Imported','Confirmed redundant','Needs review','Failed verification','Unaccounted')}
-    snapshot = image(identifier)
+    for reason in ('Outside current library', 'Ambiguous destination'):
+        if reason in tracks.values():
+            counts[reason] = list(tracks.values()).count(reason)
+    snapshot = rt.BACKUP / 'Library' if data.get('library_only') else image(identifier)
     assets = sorted(set(data['hashes'])-set(tracks))
     result = dict(session=identifier,counts=counts,tracks=tracks,archived_assets=assets,snapshot=str(snapshot))
     sort._atomic_json(folder/'results.json',result)

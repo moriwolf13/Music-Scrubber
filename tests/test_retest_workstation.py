@@ -52,56 +52,46 @@ class FullLibraryRetest(unittest.TestCase):
         self.assertTrue((self.root/'.needs_review.json').is_file())
         self.assertFalse(rt.MARKER.exists())
 
-    def test_copies_whole_tree_pins_exact_occurrence_and_rejects_damaged_image(self):
-        r=full.prepare()
-        self.assertEqual(sort.file_manifest(self.inbox),self.inventory)
-        self.assertTrue((self.inbox/'empty folder').is_dir())
-        self.assertEqual(sort.zip_manifest(Path(r['snapshot'])),self.inventory)
-        payload=report.deliveries(r['session'])['artist']
-        source=dict(name='source',source_name='artist',source_kind='directory',stage_hashes=payload,
-                    provenance=dict(import_name='source',transaction_id='a'*32,state='committed',
-                    source_name='artist',source_kind='directory',payload_hashes=payload))
-        full.bind(source['provenance'])
-        self.assertEqual(report.reference(source),r['session'])
-        wrong={**source,'provenance':dict(source['provenance'],transaction_id='b'*32)}
-        self.assertIsNone(report.reference(wrong))
-        import zipfile
-        with zipfile.ZipFile(r['snapshot'],'w') as broken:
-            broken.writestr('different','changed')
-        with self.assertRaisesRegex(RuntimeError,'does not match'):
-            report.reference(source)
-        full.restore()
-        self.previous_is_back()
+    def empty_work(self):
+        (self.inbox/'pending.zip').unlink()
+        (self.stage/'pending folder'/'track.flac').unlink()
 
-    def test_recovers_after_separate_interruptions_switching_and_restoring(self):
-        real=full.move
-        def interrupted(src,dst):
-            real(src,dst)
-            if dst==self.inbox:
-                raise RuntimeError('power loss')
-        with patch.object(full,'move',interrupted), self.assertRaisesRegex(RuntimeError,'power loss'):
-            full.prepare()
-        self.assertTrue(rt.MARKER.exists())
-        self.assertTrue((self.inbox/'artist/album/t.flac').is_file())
-        (self.library/'test output.txt').write_bytes(b'new work')
-        def interrupt_restore(src,dst):
-            real(src,dst)
-            if dst==self.inbox:
-                raise RuntimeError('power loss again')
-        with patch.object(full,'move',interrupt_restore), self.assertRaisesRegex(RuntimeError,'power loss again'):
+    def test_copy_uses_only_album_zips_and_leaves_library_in_place(self):
+        self.empty_work()
+        r = full.prepare()
+        self.assertEqual(sort.file_manifest(self.inbox), self.inventory)
+        self.assertEqual(sort.file_manifest(self.library), self.inventory)
+        self.assertTrue((self.inbox/'empty folder').is_dir())
+        self.assertTrue(r['library_only'])
+        self.assertNotIn('snapshot', r)
+        self.assertTrue(all(path.suffix == '.json' for path in rt.SESSIONS.rglob('*') if path.is_file()))
+        self.assertEqual(len(list(rt.BACKUP.rglob('*.zip'))), 2)
+        self.assertIn('t.flac', sort.zip_manifest(rt.BACKUP/'Library/artist/album.zip'))
+        self.assertIn('liner notes.txt', sort.zip_manifest(rt.BACKUP/'Library/.mixie-loose/Library files.zip'))
+        with self.assertRaisesRegex(RuntimeError, 'kept the library'):
             full.restore()
-        full.restore()
+
+    def test_never_parks_pending_work(self):
+        with self.assertRaisesRegex(RuntimeError, 'pending work'):
+            full.prepare()
         self.previous_is_back()
-        self.assertEqual(next(rt.SESSIONS.rglob('test output.txt')).read_bytes(),b'new work')
+        self.assertFalse(rt.SESSIONS.exists())
+        (self.inbox/'pending.zip').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'pending work'):
+            full.prepare()
 
     def test_copy_failure_never_switches_live_music_or_leaves_an_interrupted_reset(self):
-        with patch.object(progress,'copy_stream',side_effect=OSError('disk full')),self.assertRaises(OSError):
+        self.empty_work()
+        with patch.object(progress, 'copy_stream', side_effect=OSError('disk full')), self.assertRaises(OSError):
             full.prepare()
-        self.previous_is_back()
-        self.assertFalse(list(rt.SESSIONS.iterdir()))
+        self.assertEqual(sort.file_manifest(self.library), self.inventory)
+        self.assertFalse(any(self.inbox.iterdir()))
+        self.assertFalse(rt.MARKER.exists())
+        self.assertFalse(list(self.root.glob('.mixie-incoming-*')))
 
     def test_reports_review_missing_output_and_unaccounted_input_separately(self):
         import types
+        self.empty_work()
         (self.library/'artist/album/other.flac').write_bytes(b'another song')
         (self.library/'loose.aac').write_bytes(b'unsupported audio')
         r=full.prepare()

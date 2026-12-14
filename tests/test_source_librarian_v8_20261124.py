@@ -477,7 +477,7 @@ class SourceLibrarianOutputTests(WorkspaceCase):
         self.assertEqual({}, mixie.load_completed_reviews(), report)
         originals = list((self.backup / 'Originals').rglob('*.zip'))
         library = list((self.backup / 'Library').rglob('*.zip'))
-        self.assertEqual(1, len(originals), report)
+        self.assertEqual([], originals, report)
         self.assertEqual(1, len(library), report)
         for path in originals + library:
             with zipfile.ZipFile(path) as archive_zip:

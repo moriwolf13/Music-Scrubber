@@ -152,7 +152,7 @@ class EditionTests(_ProviderCase):
         self.assertNotIn('musicbrainz_trackid',tags)
         self.assertFalse(any('When You Danced' in p.name for p in files))
         self.assertFalse(layout.audit(self.backup,deep=True)['unbound_zips'])
-        self.assertEqual(1,len(list((self.backup/'Originals').rglob('*.zip'))))
+        self.assertEqual(0,len(list((self.backup/'Originals').rglob('*.zip'))))
 
     def test_confirmation_does_not_authorize_wrong_bytes_a_different_fingerprint_or_another_track(self):
         paths,group,chosen,args=self.confirmed_cue(['A Long Song','Another Long Song','No Doubt About It'])
@@ -318,6 +318,6 @@ class EditionTests(_ProviderCase):
         self.assertTrue(all(sort.file_checksum(directory/name).hex()==value for name,value in before.items()))
         self.assertFalse(layout.audit(self.backup,deep=True)['unbound_zips'])
         import zipfile
-        with zipfile.ZipFile(next((self.backup/'Originals').rglob('*.zip'))) as z:
-            archived=next(k for k in z.namelist() if k.endswith('/Dramophone.flac'))
-            self.assertEqual(purchase_before,hashlib.sha256(z.read(archived)).hexdigest())
+        self.assertFalse(list((self.backup/'Originals').rglob('*.zip')))
+        path, = (self.backup/'Library').rglob('*.zip')
+        self.assertTrue(before.items() <= sort.zip_manifest(path).items())

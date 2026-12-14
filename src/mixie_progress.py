@@ -77,6 +77,10 @@ def write_member(zipped, source, name, meter):
         return
     info = ZipInfo.from_file(source, name)
     info.compress_type = zipped.compression
+    if hasattr(info, "compress_level"):
+        info.compress_level = zipped.compresslevel
+    else:
+        info._compresslevel = zipped.compresslevel  # Python 3.12 and earlier
     meter.begin(name)
     with Path(source).open('rb') as incoming, zipped.open(info, 'w', force_zip64=info.file_size >= ZIP64_LIMIT) as outgoing:
         copy_stream(incoming,outgoing,meter)

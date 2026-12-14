@@ -7,7 +7,7 @@ import zipfile
 
 from support import WorkspaceCase
 import test_finalization_integration_stabilization as fixtures
-import archive
+import legacy_archive as archive
 import mixie
 import mixie_archive_layout as layout
 import mixie_finalizer as final
@@ -15,7 +15,10 @@ import mixie_shared_originals as store
 import sort
 
 
-class ArtistZipTests(WorkspaceCase):
+import archive_history
+
+
+class ArtistZipTests(archive_history.SharedDeliveryHistory):
     delivery = fixtures.FinalizationIntegrationTests.delivery
 
     def setup_legacy(self):

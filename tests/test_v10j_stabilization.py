@@ -124,7 +124,10 @@ class CohortTests(WorkspaceCase):
         self.assertNotIn('3. Disc Number:',output.getvalue())
 
 
-class SharedDeliveryTests(WorkspaceCase):
+import archive_history
+
+
+class SharedDeliveryTests(archive_history.SharedDeliveryHistory):
     def _shared(self, only_one=False, zipped=False):
         inbox=self.inbox/'Shared collection'
         for album in ('First', 'Second'):

@@ -430,9 +430,7 @@ class DistinctPurchaseTests(_ProviderCase):
         self.assertEqual([],mixie.load_review_queue(),self.log.getvalue())
         self.assertEqual(before,sort.file_manifest(target.parent))
         self.assertFalse(src.exists(),self.log.getvalue())
-        with zipfile.ZipFile(next((self.backup/'Originals').rglob('*.zip'))) as z:
-            member, = [k for k in z.namelist() if k.endswith('/Dramophone.flac')]
-            self.assertEqual(original,z.read(member))
+        self.assertFalse(list((self.backup/'Originals').rglob('*.zip')))
         with zipfile.ZipFile(next((self.backup/'Library').rglob('*.zip'))) as z:
             member, = [k for k in z.namelist() if Path(k).name=='09 - Dramophone.flac']
             self.assertEqual(target.read_bytes(),z.read(member))

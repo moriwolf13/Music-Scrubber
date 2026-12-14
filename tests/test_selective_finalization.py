@@ -27,7 +27,10 @@ def canonical(value):
                       separators=(',', ':')).encode('utf-8')
 
 
-class SelectiveFinalizationTests(WorkspaceCase):
+import archive_history
+
+
+class SelectiveFinalizationTests(archive_history.SharedDeliveryHistory):
     def delivery(self, *, verified=('First',), zipped=False, unclaimed=False,
                  album_names=('First', 'Second'), delivery_name='Shared delivery'):
         source = self.inbox / delivery_name
@@ -231,8 +234,8 @@ class SelectiveFinalizationTests(WorkspaceCase):
                     'label': label, 'original_name': source['source_name'],
                     'source_kind': 'directory', 'import_name': self.name, 'payload_sha256': part}]}
             else:
-                files, descriptor = final._archive_entries_original([source])
-            original, original_sha, original_entries = final._write_zip(
+                files, descriptor = archive_history.original_entries([source])
+            original, original_sha, original_entries = archive_history.original_zip(
                 'Originals', 'Synthetic Artist', album, files, descriptor)
             files, descriptor = final._archive_entries_library(self.library / 'Synthetic Artist' / album)
             library, library_sha, library_entries = final._write_zip(
@@ -934,11 +937,11 @@ class SelectiveFinalizationTests(WorkspaceCase):
             fingerprint = self.identities[album]
             entry = mixie._verified_imports()[fingerprint]
             claims = {self.name: sorted(issue['tracks'])}
-            files, descriptor = final._archive_entries_original([source])
+            files, descriptor = archive_history.original_entries([source])
             descriptor['claimed_audio_sha256'] = {self.name: {
                 relative: source['stage_hashes'][relative]
                 for relative in (f'{album}/01.flac', f'{album}/02.flac')}}
-            original, original_sha, original_entries = final._write_zip(
+            original, original_sha, original_entries = archive_history.original_zip(
                 'Originals', 'Synthetic Artist', album, files, descriptor)
             library_root = self.library / 'Synthetic Artist' / album
             files, descriptor = final._archive_entries_library(library_root)
@@ -995,8 +998,8 @@ class SelectiveFinalizationTests(WorkspaceCase):
         duplicate_name = sort.staging_import_name(duplicate.name, 'directory')
         tracks = [f'{duplicate_name}/First/{number:02d}.flac' for number in (1, 2)]
         second = final._complete_source(duplicate_name, tracks)
-        files, descriptor = final._archive_entries_original([first, second])
-        original, original_sha, original_entries = final._write_zip(
+        files, descriptor = archive_history.original_entries([first, second])
+        original, original_sha, original_entries = archive_history.original_zip(
             'Originals', 'Synthetic Artist', 'First', files, descriptor)
         files, descriptor = final._archive_entries_library(self.library / 'Synthetic Artist' / 'First')
         library, library_sha, library_entries = final._write_zip(

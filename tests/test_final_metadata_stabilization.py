@@ -254,14 +254,8 @@ class _ProviderCase(WorkspaceCase):
             self.assertEqual(expected_genre, metadata['genre'])
         for path, digest in originals.items():
             self.assertEqual(digest, sha(path), f'Protected source changed: {path}')
-        backups = list(self.backup.glob('*/manifest.json'))
-        self.assertTrue(backups)
-        matching = [path for path in backups if json.loads(path.read_text()).get('files') ==
-                    receipt.source_manifest['payload_hashes']]
-        self.assertTrue(matching)
-        for manifest in matching:
-            self.assertEqual(receipt.source_manifest['payload_hashes'],
-                             sort.file_manifest(manifest.parent / 'original'))
+        self.assertFalse(list(self.backup.rglob('manifest.json')))
+        self.assertFalse((self.backup / 'Originals').exists())
         self.assertFalse(list(self.root.glob('.mixie-work-*')))
         return plan, receipt
 

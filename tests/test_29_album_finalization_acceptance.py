@@ -168,12 +168,11 @@ class Named29AlbumFinalizationAcceptanceTests(WorkspaceCase):
             with self.subTest(phase=phase, delivery=unit['label'], album=row['album']):
                 record = state['finalized'][row['identity']]
                 self.assertEqual({unit['name']: row['issue']['tracks']}, record['source_claims'])
-                delivery = {'kind': unit['kind'], 'payload': unit['payload'], 'tracks': [row['leaf']]}
-                if unit['kind'] == 'zip':
-                    delivery['raw'] = unit['zip_bytes']
-                original = assert_shared_originals(self, record, {unit['name']: delivery})[unit['name']]
-                previous = by_delivery.setdefault(unit['label'], original)
-                self.assertEqual(previous, original, 'Sibling albums must pin the same complete delivery object')
+                proof = record['originals']
+                self.assertEqual(proof['format'], 'library_only_v1')
+                self.assertEqual(proof['deliveries'][unit['name']], {
+                    'claimed_audio_sha256': {row['leaf']: digest(unit['payload'][row['leaf']])}})
+                by_delivery[unit['label']] = True
                 files = row['library_bytes']
                 path = self.backup / 'Library' / unit['label'] / (row['album'] + '.zip')
                 saved_record = record['library']
@@ -186,14 +185,10 @@ class Named29AlbumFinalizationAcceptanceTests(WorkspaceCase):
                     manifest = json.loads(saved.read(final.MANIFEST_NAME))
                 self.assertEqual('corrected_library', manifest['type'])
                 self.assertEqual({name: digest(data) for name, data in files.items()}, manifest['sha256'])
-        with self.subTest(phase=phase, boundary='11 physical delivery objects, not per-album copies'):
+        with self.subTest(phase=phase, boundary='only finished albums have ZIPs'):
             self.assertEqual(set(self.units), set(by_delivery))
-            paths = {Path(record['path']) for record in by_delivery.values()}
-            self.assertEqual(11, len(paths))
-            self.assertEqual(paths, set((self.backup / 'Originals').rglob('*.zip')))
-            self.assertEqual(11, len({(path.stat().st_dev, path.stat().st_ino) for path in paths}))
-            journals = list((self.script / '.mixie_state/archive-v2/deliveries').glob('*.json'))
-            self.assertEqual(11, len(journals))
+            self.assertFalse((self.backup / 'Originals').exists())
+            self.assertFalse(self.shared_snapshot())
             self.assertEqual(len(keys), len(list((self.backup / 'Library').rglob('*.zip'))))
 
     def test_named_six_shared_plus_five_independent_receipt_only_finalization(self):
@@ -227,10 +222,10 @@ class Named29AlbumFinalizationAcceptanceTests(WorkspaceCase):
             self.assertIsNone(final._state()['active'])
             self.assert_sources(set(self.units), 'default recovery retains all 11 sources')
             self.assert_queue(self.pending_keys, '24 archived, five unresolved')
-            self.assert_archives(self.verified_keys, '24 Library ZIPs reference 11 complete delivery objects')
+            self.assert_archives(self.verified_keys, '24 Library ZIPs retain source claims')
             original_archives = self.archive_snapshot()
             original_shared = self.shared_snapshot()
-            self.assertEqual(35, len(original_archives))
+            self.assertEqual(24, len(original_archives))
             for label in sorted(self.partial_units):
                 with self.subTest(phase='known unresolved, not unknown audio', delivery=label):
                     notices = [problem for problem in problems if self.units[label]['name'] in problem]
@@ -277,9 +272,9 @@ class Named29AlbumFinalizationAcceptanceTests(WorkspaceCase):
             self.assertEqual(29, len(final._state()['finalized']))
             self.assert_sources(self.partial_units, 'all 29 archived, cleanup still defaults off')
             self.assert_queue(set(), 'last five retire only after both ZIPs verify')
-            self.assert_archives(set(self.albums), '29 Library ZIPs still share exactly 11 delivery objects')
+            self.assert_archives(set(self.albums), '29 Library ZIPs and no original archives')
             all_archives = self.archive_snapshot()
-            self.assertEqual(40, len(all_archives))
+            self.assertEqual(29, len(all_archives))
             self.assertEqual(original_shared, self.shared_snapshot())
             self.assertEqual(original_archives, {name: all_archives[name] for name in original_archives})
 

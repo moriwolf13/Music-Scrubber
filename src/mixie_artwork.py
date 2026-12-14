@@ -12,13 +12,21 @@ MAX_BYTES = 20_000_000
 MAX_PIXELS = 60_000_000
 
 
+def bounded_decode(image):
+    """Decode oversized JPEGs at reduced resolution without rewriting source art."""
+    pixels = image.width * image.height
+    if pixels > MAX_PIXELS and image.format == 'JPEG' and pixels <= 85_000_000:
+        image.draft('RGB', (1800, 1800))
+    if min(image.size) < 16 or image.width * image.height > MAX_PIXELS:
+        raise ValueError('Artwork image dimensions are unsupported.')
+
+
 def normalized_image(data):
     """Return (JPEG/PNG bytes, MIME); convert WebP without touching the original."""
     if not isinstance(data, bytes) or not data or len(data) > MAX_BYTES:
         raise ValueError("Artwork must be a nonempty image under 20 MB.")
     with Image.open(BytesIO(data)) as image:
-        if image.width < 16 or image.height < 16 or image.width * image.height > MAX_PIXELS:
-            raise ValueError("Artwork image dimensions are unsupported.")
+        bounded_decode(image)
         if getattr(image, "n_frames", 1) > 1:
             raise ValueError("Animated artwork is not accepted.")
         if image.format not in ("JPEG", "PNG", "WEBP"):
@@ -70,6 +78,7 @@ def stage_thumbnail(album, root):
     if not item:
         return None
     with Image.open(BytesIO(item['data'])) as source:
+        bounded_decode(source)
         source.thumbnail((256, 256))
         image = ImageOps.exif_transpose(source).convert('RGB')
         buf = BytesIO()

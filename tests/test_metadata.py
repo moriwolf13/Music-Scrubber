@@ -181,12 +181,14 @@ class ReleaseNumberingTests(WorkspaceCase):
             self.assertEqual(proposal["value"], expected)
         self.assertEqual(len(proposals), 6)
 
-    def test_existing_album_wide_multi_disc_totals_are_preserved(self):
+    def test_existing_album_wide_multi_disc_totals_are_corrected(self):
         matched, release_tracks, records = self.release([2, 1])
         for record in records.values():
             record["track_total"] = ("3",)
             record["disc_total"] = ("2",)
-        self.assertEqual(self.propose(matched, release_tracks, records), [])
+        changes = self.propose(matched, release_tracks, records)
+        self.assertEqual([c['value'] for c in changes], [2, 2, 1])
+        self.assertTrue(all(c['field'] == 'track_total' and c['previous'] == ['3'] for c in changes))
 
     def test_numbering_conflicts_are_structured_with_actual_values(self):
         cases = (
@@ -327,13 +329,14 @@ class ReleaseNumberingTests(WorkspaceCase):
         with self.assertRaises(ValueError):
             self.propose(subset, tracks, records, allow_partial=True, reviewed_decision=decisions)
 
-    def test_partial_mode_preserves_valid_album_wide_totals_and_full_match_compatibility(self):
+    def test_partial_uses_known_full_disc_size_not_album_or_local_count(self):
         matched, tracks, records = self.release([3, 2])
         self.assertEqual(self.propose(matched, tracks, records, allow_partial=True),
                          self.propose(matched, tracks, records))
         path = matched[("2", "2")]
         records[path].update(track_total=("5",), disc_total=("2",))
-        self.assertEqual(self.propose({("2", "2"): path}, tracks, records, allow_partial=True), [])
+        changes = self.propose({("2", "2"): path}, tracks, records, allow_partial=True)
+        self.assertEqual([(c['field'], c['value']) for c in changes], [('track_total', 2)])
 
     def test_reviewed_numbering_is_exact_scoped_and_not_called_verified(self):
         matched, release_tracks, records = self.release([2])

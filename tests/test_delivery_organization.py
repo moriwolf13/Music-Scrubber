@@ -137,7 +137,7 @@ class DeliveryOrganizationTests(WorkspaceCase):
         self.assertIn('Library destinations verified: 1', output)
         self.assertIn('Purged: 1', output)
         self.assertEqual(['Second Album'], [r['album'] for r in mixie.load_review_queue()])
-        self.assertEqual({'Originals':1, 'Library':1}, layout.audit(self.backup, deep=True)['visible_zips'])
+        self.assertEqual({'Originals':0, 'Library':1}, layout.audit(self.backup, deep=True)['visible_zips'])
         self.assertEqual([], layout.audit(self.backup)['nonconforming_files'])
         self.assertTrue(uncertain.is_dir())
         self.assertFalse(self.folder.exists())

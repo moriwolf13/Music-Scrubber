@@ -548,10 +548,12 @@ class WorkingPlanTests(WorkspaceCase):
         source = album["tracks"][0]["path"]
         plan = {"matched": {("2", "1"): source}, "proposals": [], "artwork": make_cover(),
                 "source_fingerprint": mixie.review_fingerprint(mixie._album_issue(album))}
-        def changed(unused):
-            source.write_bytes(b"changed during backup fixture")
-            return self.backup
-        with patch.object(archive, "backup_staged_import", side_effect=changed), \
+        original = mixie.completion_source_manifest
+        def changed(issue):
+            manifest = original(issue)
+            source.write_bytes(b'changed after manifest read')
+            return manifest
+        with patch.object(mixie, "completion_source_manifest", side_effect=changed), \
              patch.object(shutil, "copy2", side_effect=AssertionError("must reject changed source first")) as copy, redirect_stdout(StringIO()):
             with self.assertRaises((ValueError, RuntimeError)):
                 mixie.test_album_plan(plan, album, commit=True, auto=True)

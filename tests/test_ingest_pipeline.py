@@ -15,10 +15,11 @@ import mixie
 import review
 import sort
 import tag
+import archive_history
 from support import WorkspaceCase, make_audio, make_cover, metadata_record
 
 
-class IngestPipelineTests(WorkspaceCase):
+class IngestPipelineTests(archive_history.BulkWorkflowHistory):
     def album(self, title="Album", count=1):
         tracks = [metadata_record(self.track_path(f"Import/{index:02d}.flac"),
                     title=(f"Song {index}",), track_number=(str(index),),
@@ -197,7 +198,7 @@ class IngestPipelineTests(WorkspaceCase):
         self.assertIn("Deferred:", output.getvalue())
 
 
-class LegacyRegressionTests(WorkspaceCase):
+class LegacyRegressionTests(archive_history.BulkWorkflowHistory):
     def test_existing_six_orchestration_cases(self):
         with patch.object(mixie, "finish_prior_cleanup_before_ingest", return_value=None), redirect_stdout(StringIO()):
             runpy.run_path(str(Path.cwd() / "mixie_auto_ingest_integration_test.py"), run_name="__main__")

@@ -1,0 +1,38 @@
+# Back up the Music Library
+
+Choose **Workstation → Backup Library** or run `.venv/bin/python mixie.py --backup-library` from the MIXIE folder. Auto-Ingest and Review use the same writer for the albums they finish.
+
+## Where the music goes
+
+| Music Library | ZIP under the MIXIE folder | Inside the ZIP |
+| --- | --- | --- |
+| `Artist/Album/Disc 1/Song.flac` | `.backups/Library/Artist/Album.zip` | `Disc 1/Song.flac` |
+| `Artist/Album/cover.jpg` | `.backups/Library/Artist/Album.zip` | `cover.jpg` |
+| `Artist/notes.txt` | `.backups/Library/.mixie-loose/Library files.zip` | `Artist/notes.txt` |
+
+The full backup includes files at the library root and artist level in the loose files ZIP. To restore an album manually, extract it into the matching empty artist/album folder. Leave out `mixie-archive-manifest.json`, which lists the SHA-256 checksums. Extract loose files relative to the library root.
+
+MIXIE uses lossless ZIP Deflate at level 9. Already compressed FLAC and MP3 files may shrink very little. MIXIE reuses unchanged, verified ZIPs. The first run after upgrading can take a while as it recompresses older uncompressed ZIPs.
+
+Only the finished library goes into new backups. MIXIE keeps receipts and checksums to finish interrupted work. It makes no new download archives, staging snapshots, full-library images or parked copies during retests. The Inbox and staging can still contain work in progress.
+
+## When a backup changes
+
+MIXIE works one album at a time. It checks free space for a temporary ZIP next to the destination, including at least 64 MiB of headroom. It rereads the ZIP and compares every member against the library before replacing the previous copy. A failed write leaves the old backup in place.
+
+If a library file disappeared or changed names, MIXIE keeps the previous ZIP and reports the conflict. Compare it with the live album before deciding what to keep. Removing a whole album from the library does not automatically remove its backup.
+
+## Reclaim space from older versions
+
+Close MIXIE and finish any pending cleanup. If you still want to restore an earlier retest, do that before discarding history. Run these commands in order.
+
+```bash
+.venv/bin/python mixie.py --backup-library
+.venv/bin/python mixie.py --retire-backups
+```
+
+The second command previews eligible old backups. It checks the live library and all current album ZIPs, then reads the old files. This can take a long time on a large collection. The preview lists sizes by category and shows a separate confirmation command. Stop here to keep everything.
+
+**The confirmation command permanently removes the listed history.** This can include earlier versions, original downloads and files absent from the current library. It also ends rollback for the listed retests. Only run it if you are comfortable losing that history. MIXIE verifies the inventories again and refuses a stale confirmation.
+
+Unrecognized files, backups needed by open receipts, and older parked library, Inbox, staging and provenance folders are retained. Do not delete entire state or retest directories. They can still contain unfinished work. If interrupted, run the preview again to inspect what remains.

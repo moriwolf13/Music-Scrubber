@@ -9,7 +9,7 @@ import stat
 import zipfile
 
 from support import WorkspaceCase, make_audio, metadata_record
-import archive
+import legacy_archive as archive
 import sort
 import tag
 

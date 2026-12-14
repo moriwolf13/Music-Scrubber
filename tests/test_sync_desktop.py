@@ -51,6 +51,8 @@ class DesktopSync(WorkspaceCase):
         import mixie_qt_sync as ui
         self.window.sync.request()
         dlg = self.window.sync.dialog
+        self.assertIs(self.window.stack.currentWidget(), dlg)
+        self.assertFalse(dlg.isWindow())
         dlg.setup.path.setText(str(self.music))
         dlg.setup.form['reserve'].setValue(.01)
         self.assertIn('Dramophone.flac', dlg.setup.example.text())

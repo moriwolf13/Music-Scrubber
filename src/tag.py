@@ -82,6 +82,31 @@ def get_disc_totals(track):
             totals.add(int(value.strip()))
     return totals
 
+def complete_disc_sizes(rows):
+    """Recognize album-wide totals only on a complete, unambiguous set."""
+    positions, supplied, totals = {}, set(), {}
+    for row in rows:
+        disc = parse_disc_number(row.get('disc_number', ()))[0]
+        number = parse_track_number(row.get('track_number', ()))[0]
+        if not disc or not number:
+            return {}
+        disc = int(disc)
+        positions.setdefault(disc, []).append(int(number))
+        supplied.update(get_disc_totals(row))
+        totals.setdefault(disc, set()).update(get_track_totals(row))
+    count = len(positions)
+    if count < 2 or supplied - {count} or set(positions) != set(range(1, count + 1)):
+        return {}
+    size = sum(map(len, positions.values()))
+    for disc, numbers in positions.items():
+        if (sorted(numbers) != list(range(1, len(numbers) + 1))
+                or totals[disc] - {size, len(numbers)}):
+            return {}
+    if not any(size in values for values in totals.values()):
+        return {}
+    return {d: len(values) for d, values in positions.items()}
+
+
 # Extract the disc number and reported disc total
 def parse_disc_number(value):
     if not value:
@@ -1583,14 +1608,16 @@ def propose_release_numbering(matched, release_tracks, reviewed_decision=None, *
             if disc_total == 1 and field in ("disc_number", "disc_total"):
                 continue
             existing = _numbering_existing(metadata, field)
-            allowed = (disc_tracks, album_total) if field == "track_total" else (expected,)
+            allowed = (expected,)
             replacement = {}
             if existing:
                 if _numbering_agrees(metadata, field, expected, allowed):
                     continue
                 key = (path.resolve(), field)
                 decision = indexed.get(key)
-                total_authority = field == "track_total" and independently_verified_totals
+                total_authority = field == "track_total" and (independently_verified_totals or (
+                    disc_total > 1 and get_track_totals(metadata) == {album_total}
+                    and (len(matched) == album_total or allow_partial)))
                 if decision is None and not (independently_verified or total_authority):
                     raise MetadataConflictError(field, path, existing, expected)
                 if decision is not None:

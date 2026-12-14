@@ -323,7 +323,7 @@ def _review_edits(service, issue, mapping):
     tracks = {path:{**edits['tracks'].get(path, {}), **tracks.get(path, {})}
               for path in set(edits['tracks']) | set(tracks)}
     spellings = _review_artist_spellings(service, issue)
-    if spellings and 'artist' not in album:
+    if 'artist' not in album:
         for path,row in mapping.items():
             raw = _single(row,'artist')
             canonical = versions.canonical_spelling(raw, spellings)
@@ -390,7 +390,8 @@ def _album_summary(service, issue, mapping):
             if number:
                 bins.setdefault(int(number),[]).append(row)
         if bins:
-            summary['track_total'] = '; '.join(f"Disc {d}: {explicit.get(str(d)) or _review_track_total(service, group) or '?'}"
+            per_disc = service.tag.complete_disc_sizes(mapping.values())
+            summary['track_total'] = '; '.join(f"Disc {d}: {explicit.get(str(d)) or per_disc.get(d) or _review_track_total(service, group) or '?'}"
                                               for d,group in sorted(bins.items()))
     # An audio-supported release may have resolved album-level metadata
     # before a separate track-artist conflict blocked automatic import.
@@ -740,13 +741,14 @@ def preflight_issues(service, issue):
                 label = f"D{key[0]}:T{key[1]}" if layout == "multiple" else f"track {key[1]}"
                 problems.append(f"Duplicate {label}: {Path(positions[key]).name} / {Path(relative).name}")
             positions[key] = relative
+    per_disc = service.tag.complete_disc_sizes(mapping.values()) if layout == 'multiple' else {}
     for disc, relatives in sorted(by_disc.items()):
         saved_totals = {numbering.get(path, {}).get("track_total") for path in relatives}
         explicit = (next(iter(saved_totals)) if len(saved_totals) == 1 and None not in saved_totals else
                     edits["album"].get("track_total") if layout == "single" else (issue.get("review_disc_totals") or {}).get(str(disc)))
         total = _review_track_total(service, [mapping[path] for path in relatives],
             explicit=explicit,
-            remote=remote[1].get(disc) if remote else None,
+            remote=remote[1].get(disc) if remote else per_disc.get(disc),
             local_default=_allow_local_total_default(issue, layout))
         if total is None:
             problems.append((f"Disc {disc}: " if layout == "multiple" else "") + "Track Total missing or conflicting; " +
@@ -1293,6 +1295,7 @@ def _build_user_interpretation(service, issue):
         if disc_count is None or disc_count < max(discs):
             raise ValueError("Specify Disc Total under Album Tags before approving a multi-disc release.")
     totals = {}
+    per_disc = service.tag.complete_disc_sizes(mapping.values()) if layout == 'multiple' else {}
     explicit_counts = issue.get('review_disc_totals') or {}
     if explicit_counts and (layout!='multiple' or set(explicit_counts)!={str(disc) for disc in discs}):
         raise ValueError('Set a track total for each represented disc.')
@@ -1302,7 +1305,7 @@ def _build_user_interpretation(service, issue):
         track_total = _review_track_total(service,
             [row for other, row in mapping.items() if tracks[other]["disc"] == disc],
             explicit=edits["album"].get("track_total") if layout == "single" else explicit_counts.get(str(disc)),
-            remote=evidence[1].get(disc) if evidence else None,
+            remote=evidence[1].get(disc) if evidence else per_disc.get(disc),
             local_default=_allow_local_total_default(issue, layout))
         if track_total is None:
             raise ValueError((f"Disc {disc}: " if layout == "multiple" else "") + "Track Total missing or conflicting. " +

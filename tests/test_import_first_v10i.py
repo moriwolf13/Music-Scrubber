@@ -87,7 +87,8 @@ class ImportFirstTests(WorkspaceCase):
             mixie._main('5')
         library_zip = list((self.script/'.mixie_state/archive-v2/library-snapshots').glob('MusicLibrary-*.zip'))
         self.assertFalse(list(self.backup.glob('MusicLibrary-*.zip')))
-        self.assertEqual(len(library_zip), 1)
+        self.assertEqual(library_zip, [])
+        self.assertTrue((self.backup/'Library/Artist/Album.zip').is_file())
         self.assertFalse((self.backup / 'OriginalDownloads-Bulk.zip').exists())
         self.assertTrue((self.stage / 'Example/Album/01.flac').exists())
 
@@ -167,8 +168,8 @@ class ImportFirstTests(WorkspaceCase):
         self.assertEqual(destination.read_bytes(), old_bytes)
         self.assertEqual(File(destination, easy=True)['title'], ['User corrected title'])
 
-    def test_old_installations_stay_on_original_mode(self):
-        self.assertFalse(mixie._import_first_enabled())
+    def test_unmarked_installations_use_verified_library_only_mode(self):
+        self.assertTrue(mixie._import_first_enabled())
         self.assertEqual({}, mixie._verified_imports())
 
 

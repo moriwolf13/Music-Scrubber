@@ -1,8 +1,7 @@
 """Verified album ZIPs and resumable, source-bound finalization for import-first.
 
 Never treat an import-only receipt as cleanup permission. Only an independently
-validated output receipt, independently verified shared-original delivery ZIPs,
-a per-album library ZIP, and a durable quarantine journal permit source removal.
+validated output receipt, a verified per-album library ZIP, and a durable quarantine journal permit source removal.
 One physically shared source must be entirely accounted for before it moves.
 Albums can finish independently while that complete physical source is retained.
 Source cleanup additionally requires explicit allow_source_cleanup=True.
@@ -43,7 +42,8 @@ SHARED_UNRESOLVED = ('Shared source still has unresolved album(s); '
                      'verified albums archived independently, full original and staging retained.')
 SHARED_UNCLAIMED = 'Shared source has unaccounted audio; full original and staging retained.'
 QUARANTINE_NAME = '.mixie-finalization-quarantine'
-SHARED_ORIGINALS_FORMAT = 'shared_originals_v1'
+SHARED_ORIGINALS_FORMAT = 'shared_originals_v1'  # historical receipts
+LIBRARY_ONLY_FORMAT = 'library_only_v1'
 
 
 _observed = ContextVar('verified_album_archives', default=None)
@@ -84,7 +84,7 @@ def _durable_json(path, state):
 def _root():
     from archive import _backup_root, backup_folder
     destination = Path(backup_folder).resolve()
-    if any(destination.is_relative_to(Path(root).resolve()) for root in (
+    if any(destination.is_relative_to(Path(root).resolve()) or Path(root).resolve().is_relative_to(destination) for root in (
             sort.inbox_folder, sort.staging_folder, sort.original_store(), sort.music_library_folder)):
         raise RuntimeError('Archive storage cannot be inside Inbox, staging, or Music Library.')
     return _backup_root()
@@ -204,27 +204,6 @@ def _complete_source(name, tracks, *, allow_partial=False):
     }
 
 
-def _archive_entries_original(sources):
-    files = {}
-    descriptions = []
-    for index, source in enumerate(sorted(sources, key=lambda item: (item['source_name'], item['name']))):
-        # Stable, descriptive delivery labels without relying on weird downloader names.
-        label = f"{index + 1:02d}-{hashlib.sha256(source['name'].encode()).hexdigest()[:10]}"
-        root = Path(source['source'])
-        if source['source_kind'] == 'directory':
-            for relative in sorted(source['source_hashes']):
-                member = f'deliveries/{label}/{relative}'
-                files[member] = (root / relative, source['source_hashes'][relative])
-        else:
-            member = f'deliveries/{label}/{root.name}'
-            files[member] = (root, source['source_hashes'][root.name])
-        descriptions.append({'label': label, 'original_name': source['source_name'],
-                             'source_kind': source['source_kind'],
-                             'import_name': source['name'],
-                             'payload_sha256': source['stage_hashes']})
-    return files, {'type': 'untouched_originals', 'deliveries': descriptions}
-
-
 def _archive_entries_library(folder):
     contents = sort.file_manifest(folder)
     if not contents:
@@ -239,68 +218,10 @@ def _zip_inventory(destination):
 
 
 def _write_zip(root, artist, album, files, descriptor, *, existing_only=False):
-    """Write once; verify every decompressed byte, reread sources, never overwrite."""
-    backup = sort._safe_directory(_root() / root, create=not existing_only)
-    folder = sort._safe_directory(backup / artist, create=not existing_only)
-    manifest = {'version': 1, 'artist': artist, 'album': album, **descriptor,
-                'sha256': {key: value for key, (_src, value) in sorted(files.items())}}
-    manifest_bytes = json.dumps(manifest, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    if MANIFEST_NAME in files:
-        raise RuntimeError('Reserved backup manifest filename already exists.')
-    expected = dict(manifest['sha256'])
-    expected[MANIFEST_NAME] = hashlib.sha256(manifest_bytes).hexdigest()
-    canonical = folder / (album + '.zip')
-    digest = hashlib.sha256(manifest_bytes).hexdigest()
-    existing = canonical
-    if os.path.lexists(existing):
-        if _zip_inventory(existing) != expected:
-            existing = folder / f'{album}--{digest[:12]}.zip'
-            if os.path.lexists(existing):
-                if _zip_inventory(existing) != expected:
-                    raise RuntimeError('Backup archive name collision; refuse overwrite.')
-    if not os.path.lexists(existing):
-        if existing_only:
-            raise RuntimeError('The verified revision needs a current album backup. Retry backup / cleanup.')
-        scratch = layout.ops(_root(), 'work', create=True) if layout.active(_root()) else folder
-        descriptor_fd, temporary = tempfile.mkstemp(prefix='.mixie-final-zip-', suffix='.tmp', dir=scratch)
-        try:
-            with os.fdopen(descriptor_fd, 'wb') as raw:
-                with zipfile.ZipFile(raw, 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as zipped:
-                    zipped.writestr(MANIFEST_NAME, manifest_bytes)
-                    size = sum(p.stat().st_size for p,_ in files.values())
-                    with progress_events.phase('Checking archive inputs',len(files),size) as check:
-                        for member,(path,expected_digest) in sorted(files.items()):
-                            if check:
-                                check.begin(member)
-                            if _sha(path) != expected_digest:
-                                raise RuntimeError('ZIP input changed during creation.')
-                            if check:
-                                check.done()
-                    with progress_events.phase('Writing ZIP', len(files), size) as meter:
-                        for member, (path, digest_expected) in sorted(files.items()):
-                            if (path.is_symlink() or not path.is_file()
-                                    or member.startswith('/') or any(part in ('', '.', '..') for part in member.split('/'))):
-                                raise RuntimeError('Archive input changed or unsafe.')
-                            progress_events.write_member(zipped,path,member,meter)
-                raw.flush()
-                os.fsync(raw.fileno())
-            if _zip_inventory(Path(temporary)) != expected:
-                raise RuntimeError('ZIP verification failed; originals retained.')
-            for path, digest_expected in files.values():
-                if _sha(path) != digest_expected:
-                    raise RuntimeError('ZIP input changed during creation.')
-            if os.path.lexists(existing):
-                raise RuntimeError('Archive collision occurred before publication.')
-            os.link(temporary, existing)  # no-clobber publication of durable bytes
-            sort._sync_directory(folder)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
-    if _zip_inventory(existing) != expected:
-        raise RuntimeError('Published archive verification failed.')
-    for path, digest_expected in files.values():
-        if _sha(path) != digest_expected:
-            raise RuntimeError('Archive input changed during verification.')
-    return str(existing), _sha(existing), expected
+    import mixie_library_backup
+    if root != 'Library' or descriptor != {'type': 'corrected_library'}:
+        raise ValueError('Only finished Music Library albums can be archived.')
+    return mixie_library_backup.publish(_root(), artist, album, files, existing_only=existing_only)
 
 
 def _validate_shared_originals(row, batch=None):
@@ -309,7 +230,7 @@ def _validate_shared_originals(row, batch=None):
         batch = _SharedOriginalBatchProof()
     originals, sources, claims = row['originals'], row['sources'], row['source_claims']
     if (set(originals) != {'format', 'deliveries'}
-            or originals['format'] != SHARED_ORIGINALS_FORMAT
+            or originals['format'] not in (SHARED_ORIGINALS_FORMAT, LIBRARY_ONLY_FORMAT)
             or not isinstance(sources, list) or not sources or not isinstance(claims, dict)
             or not isinstance(originals['deliveries'], dict)):
         raise RuntimeError('Invalid shared-originals album references.')
@@ -328,6 +249,9 @@ def _validate_shared_originals(row, batch=None):
             # _validate_archives verifies the corrected album ZIP (or a legacy
             # snapshot), including this receipt's output paths and checksums.
             continue
+        elif originals['format'] == LIBRARY_ONLY_FORMAT:
+            if set(reference) != {'claimed_audio_sha256'}:
+                raise RuntimeError('Invalid library-only source claim.')
         elif set(reference) == {'library_retest','claimed_audio_sha256'}:
             import mixie_retest_report
             if not reference['library_retest'] or mixie_retest_report.reference(source,reference['library_retest']) != reference['library_retest']:
@@ -532,12 +456,32 @@ def _recheck_library_members(row, folder, current, *, prepare):
     if not _library_snapshot_present(folder, {**archived, **revisions}, current):
         return {}
     files = {name: (folder / name, digest) for name, digest in current.items()}
+    if prepare:
+        _verified_revisions(row, revisions)
     _write_zip('Library', artist, album, files, {'type': 'corrected_library'}, existing_only=not prepare)
     if sort.file_manifest(folder) != current:
         raise RuntimeError('Music Library album changed while verifying its revision.')
     if prepare:
         print('Reverified library audio and backup: ' + ', '.join(sorted(revisions)), flush=True)
     return revisions
+
+
+def _verified_revisions(row, updates=None):
+    """Keep only hashes for verified tag revisions. Never trust a ZIP to re-pin itself."""
+    identity = row.get('library', {}).get('file_sha256')
+    if not identity:
+        return {}
+    path = layout.state(_root()) / 'verified-revisions.json'
+    records = layout.read(path) if os.path.lexists(path) else {}
+    values = records.get(identity, {})
+    if not isinstance(values, dict) or any(n not in row['library_hashes'] or not sort._is_sha256(h)
+                                           for n, h in values.items()):
+        raise ValueError('Invalid library revision record.')
+    if updates:
+        layout.directory(path.parent, create=True)
+        values = records[identity] = {**values, **updates}
+        sort._atomic_json(path, records)
+    return values
 
 
 def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
@@ -557,6 +501,8 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
         shared = isinstance(originals, dict) and 'format' in originals
         if shared:
             _validate_shared_originals(row, batch)
+        refreshed = None
+        accepted = {}
         archives = (('library', 'Library'),) if shared else (
             ('originals', 'Originals'), ('library', 'Library'))
         for key, category in archives:
@@ -573,9 +519,25 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
             if layout.active(_root()) and len(path.relative_to(_root() / category).parts) != 2:
                 raise RuntimeError(f'{category} ZIP is outside its artist folder.')
             if (not path.is_absolute() or '..' in path.parts or not path.is_relative_to(_root() / category)
-                    or path.suffix != '.zip' or path.is_symlink()
-                    or _sha(path) != record['file_sha256'] or _zip_inventory(path) != record['entries']):
-                raise RuntimeError(f'Finalization {key} archive no longer verifies.')
+                    or path.suffix != '.zip' or path.is_symlink()):
+                raise RuntimeError(f'Unsafe finalization {key} archive.')
+            if _sha(path) == record['file_sha256']:
+                if _zip_inventory(path) != record['entries']:
+                    raise RuntimeError(f'Finalization {key} archive no longer verifies.')
+            else:
+                # Recompression and adding tracks may replace a ZIP. Require each
+                # pinned member and verify the entire replacement independently.
+                if key != 'library' or not row.get('library_hashes'):
+                    raise RuntimeError(f'Finalization {key} archive no longer verifies.')
+                import mixie_library_backup
+                inventory, compressed, _ = mixie_library_backup.inspect_zip(path)
+                accepted = _verified_revisions(row)
+                effective = {**row['library_hashes'], **accepted}
+                if (not compressed or
+                        {k: v for k, v in record['entries'].items() if k != MANIFEST_NAME} != row['library_hashes']
+                        or not effective.items() <= inventory.items()):
+                    raise RuntimeError('Replacement ZIP does not cover this album receipt.')
+                refreshed = {**record, 'entries': inventory}
         revised_files = {}
         if row.get('library_root') is not None:
             original_root = live_path(row['library_root'])
@@ -591,9 +553,12 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
                     current[name] = _sha(retained)
             if not Path(row['library_root']).is_relative_to(sort._safe_directory(sort.music_library_folder)):
                 raise RuntimeError('Library receipt is outside Music Library.')
-            if not _library_snapshot_present(library_root, row['library_hashes'], current):
+            baseline = {**row['library_hashes'], **accepted}
+            revised_files = {library_root / name: digest for name, digest in accepted.items()}
+            if not _library_snapshot_present(library_root, baseline, current):
                 try:
-                    revisions = _recheck_library_members(row, library_root, current, prepare=prepare_revisions)
+                    revisions = _recheck_library_members({**row, 'library_hashes': baseline}, library_root,
+                                                         current, prepare=prepare_revisions)
                 except (OSError, ValueError, MutagenError, subprocess.SubprocessError) as error:
                     raise RuntimeError(f'Music Library album inventory changed in {library_root.name}: '
                                        f'{_changed_members(row["library_hashes"], current)}. {error}') from error
@@ -601,7 +566,10 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
                     differences = _changed_members(row['library_hashes'], current)
                     raise RuntimeError(f'Music Library album inventory changed in {library_root.name}: {differences}. '
                                        'Compare the named library file with its album backup, then retry backup / cleanup.')
-                revised_files = {library_root / name: digest for name, digest in revisions.items()}
+                revised_files.update({library_root / name: digest for name, digest in revisions.items()})
+                if row['library'].get('scope') != 'library_snapshot':
+                    accepted.update(revisions)
+                    refreshed = {**row['library'], 'entries': _zip_inventory(Path(row['library']['path']))}
         for target, digest in row['receipt'].items():
             path = _proof_path(target)
             sort._safe_directory(path.parent)
@@ -613,10 +581,10 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
             if row['receipt'] != row['import_receipt']['receipt'] or not row['sources']:
                 raise RuntimeError('Finalized import mapping differs from its archive receipt.')
             if row['library'].get('scope') != 'library_snapshot':
-                library_desc = _archive_descriptor(row['library'], 'corrected_library')
+                library_desc = _archive_descriptor(refreshed or row['library'], 'corrected_library')
                 artist, album, library_root = _relative_output(row['import_receipt'])
                 if (library_root != _proof_path(row['library_root'])
-                        or library_desc['sha256'] != row['library_hashes']
+                        or not {**row['library_hashes'], **accepted}.items() <= library_desc['sha256'].items()
                         or library_desc.get('artist') != artist or library_desc.get('album') != album):
                     raise RuntimeError('Finalized Library ZIP differs from its import receipt.')
             if not shared:
@@ -873,27 +841,6 @@ class _SharedOriginalBatchProof:
             self._proofs[key] = signatures
         return descriptor
 
-    def ensure(self, source, artist=None):
-        descriptor = mixie_shared_originals.delivery_descriptor(source)
-        identity = hashlib.sha256(mixie_shared_originals._json(descriptor)).hexdigest()
-        previous = self._published.get(identity)
-        if previous is not None:
-            # Cached archive bytes are NOT evidence about the live source.
-            # Check the entire retained physical and staged inventory before
-            # reusing any verified archive for another album claim.
-            _check_retained_source(source)
-            self.validate(source, previous)
-            return previous
-        result = (mixie_shared_originals.ensure_archive(_root(), source, artist=artist)
-                  if artist and layout.active(_root()) else mixie_shared_originals.ensure_archive(_root(), source))
-        # ensure_archive already performed full SHA256/ZIP verification and
-        # published its matching durable journal before returning.
-        verified_descriptor, key, signatures = self._current(source, result)
-        if verified_descriptor != descriptor:
-            raise RuntimeError('Shared-originals descriptor changed during publication.')
-        self._proofs[key] = signatures
-        self._published[identity] = result
-        return result
 
 
 FINALIZATION_ERRORS = (ValueError, OSError, RuntimeError, KeyError, TypeError, zipfile.BadZipFile)
@@ -924,38 +871,18 @@ def _verified_entry(service, issue, records):
     return None
 
 
-def _check_shared_original_pins(state, source, batch=None):
-    """A new album cannot rebuild an object already pinned by another receipt."""
-    descriptor = mixie_shared_originals.delivery_descriptor(source)
-    rows = list(state['finalized'].values())
-    for transaction in state['completed'].values():
-        rows.extend(transaction.get('albums') or [transaction])
-    for row in rows:
-        originals = row.get('originals')
-        if isinstance(originals, dict) and set(originals) == {'path', 'file_sha256', 'entries'}:
-            continue  # Existing per-album originals remain independently protected.
-        for previous in row.get('sources', ()):
-            if (previous.get('source_kind') != source['source_kind']
-                    or previous.get('stage_hashes') != source['stage_hashes']):
-                continue
-            if mixie_shared_originals.delivery_descriptor(previous) != descriptor:
-                continue
-            if (not isinstance(originals, dict) or originals.get('format') != SHARED_ORIGINALS_FORMAT
-                    or not isinstance(originals.get('deliveries'), dict)):
-                raise RuntimeError('Published shared-original pin is damaged; owner restoration required.')
-            reference = originals['deliveries'].get(previous['name'])
-            if isinstance(reference, dict) and reference.get('unavailable') == 'inbox_absent':
-                continue
-            if isinstance(reference,dict) and reference.get('library_retest'):
-                import mixie_retest_report
-                if mixie_retest_report.reference(previous,reference['library_retest']) == reference['library_retest']:
-                    continue
-            if not isinstance(reference, dict) or 'archive' not in reference:
-                raise RuntimeError('Published shared-original reference is missing; owner restoration required.')
-            if batch is None:
-                mixie_shared_originals.validate_archive(_root(), previous, reference['archive'])
-            else:
-                batch.validate(previous, reference['archive'])
+def _source_references(sources, claims):
+    """Persist ownership of each staged input, without archiving its bytes."""
+    originals = {'format': LIBRARY_ONLY_FORMAT, 'deliveries': {}}
+    for source in sources:
+        name = source['name']
+        _check_source_record(source)
+        claimed = _claimed_audio(name, claims[name], source['stage_hashes'])
+        reference = {'claimed_audio_sha256': {relative: source['stage_hashes'][relative] for relative in sorted(claimed)}}
+        if not os.path.lexists(source['source']):
+            reference['unavailable'] = 'inbox_absent'
+        originals['deliveries'][name] = reference
+    return originals
 
 
 def _archive_album(service, issue, fingerprint, entry, sources, claims, *, batch=None, delivery_artist=None):
@@ -969,9 +896,8 @@ def _archive_album(service, issue, fingerprint, entry, sources, claims, *, batch
 def _archive_album_files(service, issue, fingerprint, entry, sources, claims, *, batch=None, delivery_artist=None):
     """Publish a durable album receipt; this never authorizes physical cleanup.
 
-    Complete physical deliveries are stored once in the shared content store.
-    Album receipts pin those objects and exact audio ownership independently;
-    unresolved siblings never require partitioning or mutating provenance.
+    Record source hashes for ownership checks only. Unresolved siblings keep
+    their physical delivery until all of its audio is accounted for.
     """
     if batch is None:
         batch = _SharedOriginalBatchProof()
@@ -998,23 +924,7 @@ def _archive_album_files(service, issue, fingerprint, entry, sources, claims, *,
         relative = live_path(output).relative_to(library_folder).as_posix()
         if library_files.get(relative, (None, None))[1] != digest:
             raise RuntimeError('Album archive candidates differ from verified import receipt.')
-    originals = {'format': SHARED_ORIGINALS_FORMAT, 'deliveries': {}}
-    for source in sources:
-        name = source['name']
-        _check_source_record(source)
-        claimed = _claimed_audio(name, claims[name], source['stage_hashes'])
-        reference = {'claimed_audio_sha256': {relative: source['stage_hashes'][relative] for relative in sorted(claimed)}}
-        import mixie_retest_report
-        derived = mixie_retest_report.reference(source)
-        if derived:
-            reference['library_retest'] = derived
-        elif os.path.lexists(source['source']):
-            _check_shared_original_pins(state, source, batch=batch)
-            audio = {path for path in source['stage_hashes'] if Path(path).suffix.lower() in constants.music_file_types}
-            reference['archive'] = batch.ensure(source, artist if claimed == audio else delivery_artist)
-        else:
-            reference['unavailable'] = 'inbox_absent'
-        originals['deliveries'][name] = reference
+    originals = _source_references(sources, claims)
     library_path, library_sha, library_manifest = _write_zip('Library', artist, album_name, library_files, library_desc)
     library = {'path': library_path, 'file_sha256': library_sha, 'entries': library_manifest}
     row = {**identity, 'originals': originals, 'library': library,
@@ -1024,7 +934,7 @@ def _archive_album_files(service, issue, fingerprint, entry, sources, claims, *,
     _validate_archives(row, batch=batch)
     for source in sources:
         ref = originals['deliveries'][source['name']]
-        if 'unavailable' in ref or (ref.get('library_retest') and not os.path.lexists(source['source'])):
+        if 'unavailable' in ref:
             _check_retained_source(source, stage_only=True)
         else:
             _check_retained_source(source)

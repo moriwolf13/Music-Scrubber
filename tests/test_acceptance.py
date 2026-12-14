@@ -1,8 +1,8 @@
 """Offline end-to-end acceptance: synthetic silence, actual ingest and recovery.
 
-Run only with tests/run_isolated.py. The only application function doubles are
-fingerprint/AcoustID/MusicBrainz/art transports. Filesystem obstructions exercise
-archive and purge failures without replacing storage, ledger or cleanup code.
+Run in the isolated workspace with the old bulk backup fixtures and simulated
+fingerprint, AcoustID, MusicBrainz and artwork transports. Filesystem obstructions
+exercise archive and purge failures against the real ledger and cleanup code.
 """
 from contextlib import redirect_stdout
 from copy import deepcopy
@@ -46,7 +46,10 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-class AcceptanceTests(WorkspaceCase):
+import archive_history
+
+
+class AcceptanceTests(archive_history.BulkWorkflowHistory):
     def setUp(self):
         super().setUp()
         self.releases = {}
@@ -201,6 +204,7 @@ class AcceptanceTests(WorkspaceCase):
         # Reload orchestration and clear provider snapshots; durable files are not reconstructed.
         self.clear_provider_caches()
         importlib.reload(mixie)
+        self.legacy_mode()
 
     def run_main(self, *, stage_only=False):
         self.clear_provider_caches()
@@ -318,16 +322,7 @@ class AcceptanceTests(WorkspaceCase):
             self.assertEqual(len(fronts), 1)
             self.assertEqual((fronts[0].mime, fronts[0].data), (self.cover["mime"], self.cover["data"]))
         self.assert_raw_archive(delivery, Path(entry["originals_archive"]))
-        backups = []
-        for record in self.backup.glob("*/manifest.json"):
-            data = json.loads(record.read_text())
-            if (data.get("import_name") == delivery["import_name"]
-                    and data.get("staging_provenance") == manifest["provenance"]):
-                backups.append(record.parent / "original")
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(sort.file_manifest(backups[0]), delivery["hashes"])
-        for relative, data in delivery["payload"].items():
-            self.assertEqual((backups[0] / relative).read_bytes(), data)
+        self.assertFalse(list(self.backup.glob('*/manifest.json')))
         return entry
 
     def audit_snapshot(self):
@@ -434,7 +429,7 @@ class AcceptanceTests(WorkspaceCase):
         self.assertEqual(('Already Imported Album Song 1-1',), tag.read_track_metadata(library_track)['title'])
         self.assertNotEqual(stale_hash, sort.file_checksum(library_track))
         self.assert_raw_archive(delivered)
-        self.assertTrue(list(self.backup.glob('library-metadata-upgrade-*')))
+        self.assertFalse(list(self.backup.glob('library-metadata-upgrade-*')))
         self.assertEqual([], mixie.load_review_queue(), second)
         self.current_entry(delivered)
 
@@ -931,7 +926,7 @@ class AcceptanceTests(WorkspaceCase):
         self.assertIn("Applied and verified: 1/1", self.output)
 
     def test_import_first_complete_album_archives_cleans_and_skips_repeat(self):
-        """Shared original and per-album Library ZIPs precede input removal."""
+        """Only a verified Library ZIP precedes input removal."""
         import mixie_finalizer as final
         from test_finalizer_v10i import assert_shared_originals
 
@@ -969,20 +964,13 @@ class AcceptanceTests(WorkspaceCase):
         finalized = final._state()['finalized']
         self.assertEqual(set(entries), set(finalized))
         row = finalized[next(iter(entries))]
-        records = assert_shared_originals(self, row, {delivery['import_name']: {
-            'kind': delivery['kind'], 'payload': delivery['payload'],
-            'raw': delivery['raw'][delivery['name']], 'tracks': list(delivery['tracks'])}})
-        originals = [Path(records[delivery['import_name']]['path'])]
-        self.assertEqual(originals, list((self.backup / 'Originals').rglob('*.zip')))
+        self.assertEqual(row['originals']['format'], 'library_only_v1')
+        self.assertFalse((self.backup / 'Originals').exists())
         library_zips = list(self.backup.glob('Library/*/*.zip'))
         self.assertEqual(len(library_zips), 1, self.output)
         self.assertEqual(str(library_zips[0]), row['library']['path'])
         self.assertEqual(_sha(library_zips[0].read_bytes()), row['library']['file_sha256'])
         self.assertEqual(sort.zip_manifest(library_zips[0]), row['library']['entries'])
-        shared = self.backup / 'Originals'
-        shared_before = self.storage_identity(shared)
-        journal = self.script / '.mixie_state/archive-v2/deliveries' / f'{records[delivery["import_name"]]["object_id"]}.json'
-        journal_bytes = journal.read_bytes()
         with zipfile.ZipFile(library_zips[0]) as library_zip:
             self.assertIsNone(library_zip.testzip())
             manifest = json.loads(library_zip.read('mixie-archive-manifest.json'))
@@ -997,7 +985,7 @@ class AcceptanceTests(WorkspaceCase):
         # Restart must not recreate deleted deliveries or rescan online.
         before = sort.file_manifest(self.library)
         ledger = (self.script / '.verified_imports.json').read_bytes()
-        archive_hashes = (_sha(originals[0].read_bytes()), _sha(library_zips[0].read_bytes()))
+        archive_hashes = _sha(library_zips[0].read_bytes())
         calls = len(self.calls)
         self.restart()
         self.run_main()
@@ -1005,9 +993,8 @@ class AcceptanceTests(WorkspaceCase):
         self.assertIn('No staged albums found.', self.output)
         self.assertEqual(before, sort.file_manifest(self.library))
         self.assertEqual(ledger, (self.script / '.verified_imports.json').read_bytes())
-        self.assertEqual(archive_hashes, (_sha(originals[0].read_bytes()), _sha(library_zips[0].read_bytes())))
-        self.assertEqual(shared_before, self.storage_identity(shared))
-        self.assertEqual(journal_bytes, journal.read_bytes())
+        self.assertEqual(archive_hashes, _sha(library_zips[0].read_bytes()))
+        self.assertFalse((self.backup / 'Originals').exists())
         self.assertFalse(delivery['source'].exists())
         self.assertFalse((self.stage / delivery['import_name']).exists())
 

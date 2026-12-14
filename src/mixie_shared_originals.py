@@ -1,9 +1,7 @@
-"""Content-addressed physical deliveries; caller holds MIXIE's ingest/root lock.
+"""Validate old delivery archives and their original receipt data.
 
-Only ensure_archive writes, and only under backup_root. Published or sealed pins
-are never repaired automatically. Journals remain after publication; an owned,
-unpinned interrupted build may reuse its single partial in place. Provenance and
-album claims belong to the caller, not to this content identity.
+New imports use the finished album ZIP. Legacy publication code supports
+reproducing historical interrupted transactions in the recovery tests.
 """
 from __future__ import annotations
 
@@ -425,6 +423,10 @@ def _write_partial(partial, source, descriptor):
 
 
 def ensure_archive(backup_root, source, *, artist=None):
+    raise RuntimeError('Original downloads are no longer archived.')
+
+
+def _legacy_delivery(backup_root, source, *, artist=None):
     """Verify/reuse or durably publish one delivery; never modify source/stage."""
     descriptor = delivery_descriptor(source)
     shared, identity, journal, partial = _layout(backup_root, descriptor)
