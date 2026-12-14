@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 import mixie_config as config
 import mixie_sync as engine
 from mixie_sync import DANGER, WRITES
-from mixie_sync_devices import (LEVELS, MODES, Options, eject, identify, preferences,
+from mixie_sync_devices import (LEVELS, MODES, VERIFICATION, Options, eject, identify, preferences,
                                 profile_options, remember, removable, write_state)
 from mixie_sync_files import roots
 from mixie_sync_transfer import Cancelled, Control, apply
@@ -141,7 +141,10 @@ class Setup(QWidget):
         spin.setRange(.01, 999999)
         self.form.update(reserve=spin, unit=choice(['GiB', 'MiB', '%']))
         storage.addRow('Keep free', row(spin, self.form['unit'], None))
-        field(storage, 'Verification', 'full', QCheckBox('Full · also read back existing managed tracks'))
+        field(storage, 'Verification', 'verification', choice(VERIFICATION))
+        self.form['verification'].setToolTip(
+            'Quick reuses unchanged tags on both sides. Standard rereads device tags. '
+            'Deep also hashes the music on both sides. Every transfer is read back.')
         field(storage, 'Device-only tracks', 'discovery', choice(['Copy to Inbox', 'Ask', 'Ignore']))
         self.trash = QLineEdit()
         self.trash.setPlaceholderText('Optional · disabled by default')

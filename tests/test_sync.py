@@ -1,5 +1,6 @@
 """Disconnected, disposable sync runs. All music is generated locally."""
 from dataclasses import replace
+from unittest.mock import patch
 import shutil
 
 from mutagen import File
@@ -35,6 +36,64 @@ class Sync(WorkspaceCase):
         report = apply(self.plan(**changes), confirmed=True)
         self.assertEqual(report.errors, [])
         return report
+
+    def test_scan_levels_are_saved_and_refresh_only_the_required_tags(self):
+        self.run_sync()
+        for mode, reads in (('Quick', 0), ('Standard', 1), ('Deep', 2)):
+            with patch.object(sync, 'read', wraps=sync.read) as read:
+                plan = self.plan(verification=mode)
+                self.assertFalse(plan.selection(), mode)
+                self.assertEqual(read.call_count, reads, mode)
+        data = preferences()
+        remember(data, 'H2', identify(self.music), replace(self.opts, verification='Quick'))
+        self.assertEqual(profile_options(data, 'H2').verification, 'Quick')
+        data['defaults'] = {'full': True}
+        self.assertEqual(profile_options(data).verification, 'Deep')
+        self.assertEqual(profile_options(data, 'H2').verification, 'Quick')
+        with self.assertRaises(ValueError):
+            self.plan(verification='Never')
+
+    def test_quick_refreshes_changed_device_even_with_restored_mtime(self):
+        import os
+        self.run_sync()
+        saved = self.target.stat()
+        changed = bytearray(self.target.read_bytes())
+        changed[-8] ^= 1
+        self.target.write_bytes(changed)
+        os.utime(self.target, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+        with patch.object(sync, 'read', wraps=sync.read) as read:
+            plan = self.plan(verification='Quick')
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual([a.kind for a in plan.actions], ['Replace'])
+            self.assertFalse(plan.selection())
+
+    def test_missing_cache_falls_back_to_live_tags(self):
+        self.run_sync()
+        data = sync.inventory(identify(self.music))
+        for row in data['files'].values():
+            row.pop('device_info')
+            row['source_info']['tags']['title'] = 'Wrong'
+        with patch.object(sync, 'inventory', return_value=data), patch.object(sync, 'read', wraps=sync.read) as read:
+            self.assertFalse(self.plan(verification='Quick').selection())
+            self.assertEqual(read.call_count, 2)
+
+    def test_convert_one_shared_cover_once_per_album(self):
+        import mixie_sync_music as music
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new('RGB', (128, 128), 'black').save(buf, format='PNG')
+        for path in (self.track, self.audio(self.track.with_name('next.flac'), title='Another', tracknumber='2')):
+            f = File(path)
+            pic = Picture()
+            pic.mime, pic.data, pic.type = 'image/png', buf.getvalue(), 3
+            f.add_picture(pic)
+            f.save()
+        plan = self.plan(artwork='JPEG', external_cover=True)  # preview sizes the sidecar
+        with patch.object(music, '_convert_image', wraps=music._convert_image) as convert:
+            self.assertFalse(apply(plan).errors)
+            self.assertEqual(convert.call_count, 1)
+        self.assertEqual(File(self.target).pictures[0].mime, 'image/jpeg')
 
     def test_preview_read_only_repeat_and_device_changes(self):
         p = self.plan()

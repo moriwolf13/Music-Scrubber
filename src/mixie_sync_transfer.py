@@ -13,11 +13,11 @@ import tempfile
 import threading
 import uuid
 
-from mixie_sync import DANGER, INCOMING, WRITES, batch_space, fingerprint, library_identity, policy
+from mixie_sync import DANGER, INCOMING, WRITES, batch_space, fingerprint, library_identity, policy, track_summary
 from mixie_sync_devices import digest, identify, inventory, write_state
 from mixie_sync_files import (CHUNK, Entry, checksum, confirm_entry, empty, parent_fd,
                               remove, roots, scan, stamp)
-from mixie_sync_music import ArtworkError, front_cover, part, prepare_copy, read, transform
+from mixie_sync_music import ArtworkError, album_art_cache, front_cover, part, prepare_copy, read, transform
 
 
 class Cancelled(Exception):
@@ -187,10 +187,18 @@ def _record(plan, action, out_hash, source_hash):
     old = plan.prior['files'].get(action.key, {})
     # Adopting or moving a user's own file never gives Mirror delete authority.
     owned = action.kind == 'Copy' or bool(old.get('owned'))
+    # A direct copy has already passed a full byte readback. Its tags and
+    # pictures are identical to the input, including for large embedded art.
+    output = track
+    if track and (action.kind == 'Move' or transform(track, plan.options)):
+        output = read(entry)
+        entry.verify()
     return dict(target=action.target, group=action.group, owned=owned, complete=False,
                 library=plan.library_key,
                 src_stamp=fingerprint(action.source, track), source_sha=source_hash,
-                out_stamp=fingerprint(entry, None if action.cover else read(entry)),
+                src_revision=list(action.source.revision), out_revision=list(entry.revision),
+                source_info=track_summary(action.source, track), device_info=track_summary(entry, output),
+                out_stamp=fingerprint(entry, output),
                 sha=out_hash, policy=policy(track, plan.options, action.cover))
 
 
@@ -251,7 +259,8 @@ def _apply(plan, indices, exclusions, control, progress):
     done = 0
 
     def persist():
-        write_state(device.key + '.json', dict(files=state, excluded=sorted(blocked)))
+        if (by_album or state != plan.prior['files'] or sorted(blocked) != plan.prior['excluded']):
+            write_state(device.key + '.json', dict(files=state, excluded=sorted(blocked)))
 
     expected = defaultdict(set)
     for key, track in plan.tracks.items():
@@ -268,43 +277,44 @@ def _apply(plan, indices, exclusions, control, progress):
             estimate = batch_space(actions)
             if estimate:
                 require_space(device.root, plan.minimum, estimate)
-            for a in actions:
-                control.check()
-                device.verify()
-                progress('Batch', done, total, a.target)
-                if a.kind == 'Mirror':
-                    if (opts.mode != 'Mirror' or not state[a.key]['owned']
-                            or state[a.key].get('library') != plan.library_key
-                            or library_identity(plan.library) != plan.library_id
-                            or scan(plan.library) != plan.files):
-                        raise ValueError('The library or mirror selection changed.')
-                    _verified_old(a)
-                    remove(device, a.existing)
-                    del state[a.key]
-                    report.recovered += a.amount
-                elif a.kind in INCOMING:
-                    name = digest(a.key)[:10] + ' - ' + part(Path(a.key).stem) + Path(a.key).suffix.lower()
-                    target = str(Path(batch) / name)
-                    sig, n = transfer(inbox, target, a.source.path, a, 0, control, progress)
-                    report.written += n
-                    report.discovered.setdefault(batch, {})[name] = sig
-                else:
-                    progress('Preparing', 0, 1, a.target)
-                    a.source.verify()
-                    if a.kind == 'Move':
-                        out_hash = _move(device, a)
-                        source_hash = plan.prior['files'].get(a.key, {}).get('source_sha', out_hash)
+            with album_art_cache():
+                for a in actions:
+                    control.check()
+                    device.verify()
+                    progress('Batch', done, total, a.target)
+                    if a.kind == 'Mirror':
+                        if (opts.mode != 'Mirror' or not state[a.key]['owned']
+                                or state[a.key].get('library') != plan.library_key
+                                or library_identity(plan.library) != plan.library_id
+                                or scan(plan.library) != plan.files):
+                            raise ValueError('The library or mirror selection changed.')
+                        _verified_old(a)
+                        remove(device, a.existing)
+                        del state[a.key]
+                        report.recovered += a.amount
+                    elif a.kind in INCOMING:
+                        name = digest(a.key)[:10] + ' - ' + part(Path(a.key).stem) + Path(a.key).suffix.lower()
+                        target = str(Path(batch) / name)
+                        sig, n = transfer(inbox, target, a.source.path, a, 0, control, progress)
+                        report.written += n
+                        report.discovered.setdefault(batch, {})[name] = sig
                     else:
-                        with prepared(plan, a) as path:
-                            out_hash, n = transfer(device, a.target, path, a, plan.minimum, control, progress)
-                            report.written += n
-                            source_hash = out_hash if path == a.source.path else checksum(a.source.path)
-                    a.source.verify()
-                    state[a.key] = _record(plan, a, out_hash, source_hash)
-                    verified.add(a.key)
-                done += 1
-                report.done.append(a.kind + '   ' + a.target)
-                progress('Batch', done, total, a.target)
+                        progress('Preparing', 0, 1, a.target)
+                        a.source.verify()
+                        if a.kind == 'Move':
+                            out_hash = _move(device, a)
+                            source_hash = plan.prior['files'].get(a.key, {}).get('source_sha', out_hash)
+                        else:
+                            with prepared(plan, a) as path:
+                                out_hash, n = transfer(device, a.target, path, a, plan.minimum, control, progress)
+                                report.written += n
+                                source_hash = out_hash if path == a.source.path else checksum(a.source.path)
+                        a.source.verify()
+                        state[a.key] = _record(plan, a, out_hash, source_hash)
+                        verified.add(a.key)
+                    done += 1
+                    report.done.append(a.kind + '   ' + a.target)
+                    progress('Batch', done, total, a.target)
             if expected[group] <= verified:
                 for key in expected[group]:
                     state[key] = dict(state[key], complete=True)

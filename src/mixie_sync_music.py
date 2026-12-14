@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from contextvars import ContextVar
+import hashlib
 from io import BytesIO
 from pathlib import Path
 
@@ -50,6 +53,9 @@ class Track:
     metadata: str
     image_size: int
     disc_tags: bool
+    picture_format: str = ''
+    picture_side: int = 0
+    file_discs: int = 1
 
     @property
     def edition(self):
@@ -72,6 +78,23 @@ class Track:
                 and self.discs == other.discs and bool(self.album and self.title and self.artist))
 
 
+def picture_info(pictures):
+    """Only skip a requested conversion if the real headers and MIME agree."""
+    formats, side = set(), 0
+    for picture in pictures:
+        try:
+            with Image.open(BytesIO(picture.data)) as image:
+                if (image.format not in ('JPEG', 'PNG') or
+                        picture.mime != 'image/' + image.format.lower() or
+                        len(picture.data) > art.MAX_BYTES):
+                    return '', 0
+                formats.add(image.format)
+                side = max(side, *image.size)
+        except (Image.DecompressionBombError, OSError, ValueError):
+            return '', 0
+    return (formats.pop() if len(formats) == 1 else ''), side
+
+
 def read(entry):
     audio = File(entry.path)
     if audio is None or not getattr(audio, 'info', None):
@@ -88,11 +111,13 @@ def read(entry):
         release = str(audio.tags.get('TXXX:MusicBrainz Album Id', ''))
     frames = art.pictures(audio)
     metadata = digest([{k: v for k, v in tags.items() if k != 'path'}, release, art.picture_inventory(audio)])
+    disc_count = max(number(value('disc_total') or discs, 1), number(disc, 1))
     return Track(entry, preferred_credit(value('artist')), preferred_credit(value('album_artist') or value('artist')), value('album'),
                  value('title'), value('genre'), value('date')[:4], release,
-                 number(disc, 1), max(number(value('disc_total') or discs, 1), number(disc, 1)),
+                 number(disc, 1), disc_count,
                  number(track), number(value('track_total') or count), audio.info.length,
-                 metadata, sum(len(p.data) for p in frames), bool(disc or value('disc_total')))
+                 metadata, sum(len(p.data) for p in frames), bool(disc or value('disc_total')),
+                 *picture_info(frames), disc_count)
 
 
 def layout(track, options):
@@ -142,9 +167,29 @@ class ArtworkError(ValueError):
     """A conversion problem confined to one album, before a file is published."""
 
 
-def convert_image(data, fmt, limit):
+_pictures = ContextVar('converted_covers', default=None)
+
+
+@contextmanager
+def album_art_cache():
+    """Share conversions within an album only. Never write art to the inventory."""
+    token = _pictures.set({})
     try:
-        return _convert_image(data, fmt, limit)
+        yield
+    finally:
+        _pictures.reset(token)
+
+
+def convert_image(data, fmt, limit):
+    cache = _pictures.get()
+    key = (hashlib.sha256(data).digest(), fmt, limit)
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        result = _convert_image(data, fmt, limit)
+        if cache is not None and len(cache) < 4 and len(result[0]) <= 4 * 1024**2:
+            cache[key] = result
+        return result
     except (ValueError, OSError, Image.DecompressionBombError) as error:
         # Only BytesIO is involved here. Never swallow a filesystem failure.
         raise ArtworkError(f'Artwork conversion failed: {error}') from error
@@ -172,8 +217,26 @@ def _convert_image(data, fmt, limit):
 
 
 def transform(track, options):
-    return ((track.image_size and (options.artwork != 'Original' or options.resolution))
-            or (options.omit_single_disc and track.discs == 1 and track.disc_tags))
+    if options.omit_single_disc and track.discs == 1 and track.disc_tags:
+        return True
+    if not track.image_size:
+        return False
+    resize = options.resolution and (not track.picture_side or track.picture_side > options.resolution)
+    return bool(resize or options.artwork not in ('Original', track.picture_format))
+
+
+def _unchanged_stream(source, copy, compare):
+    # Native FLAC metadata edits leave STREAMINFO and the encoded frames
+    # intact. Other containers still use the packet comparison.
+    if copy.suffix.lower() == '.flac':
+        from backups.coverage import flac_digest
+        source.verify()
+        with source.path.open('rb') as original, copy.open('rb') as prepared:
+            before, after = flac_digest(original), flac_digest(prepared)
+        source.verify()
+        if before and after:
+            return before == after
+    return compare(source.path, copy)
 
 
 def prepare_copy(path, track, options):
@@ -203,7 +266,7 @@ def prepare_copy(path, track, options):
                 if key in audio.tags:
                     del audio.tags[key]
     audio.save()
-    if not mixie_library_merge.identical_encoded_audio(track.file.path, path):
+    if not _unchanged_stream(track.file, path, mixie_library_merge.identical_encoded_audio):
         raise ValueError('Audio packets differ after applying compatibility settings.')
     out = File(path)
     pictures = art.pictures(out)

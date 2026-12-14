@@ -12,7 +12,7 @@ import constants
 import mixie_config as config
 from mixie_sync_devices import Device, Options, digest, inventory
 from mixie_sync_files import Entry, checksum, folded, relative, roots, scan
-from mixie_sync_music import AUDIO, LOSSLESS, destinations, front_cover, norm, read, transform
+from mixie_sync_music import AUDIO, LOSSLESS, Track, destinations, front_cover, norm, read, transform
 
 WRITES = {'Copy', 'Update', 'Replace', 'Move', 'Mirror', 'Trash', 'Inbox', 'Upgrade'}
 DANGER = {'Mirror', 'Trash', 'Replace', 'Update'}
@@ -138,13 +138,43 @@ def fingerprint(entry, track=None):
     return [entry.size, entry.revision[3], track.metadata if track else '']
 
 
+def track_summary(entry, track):
+    if not track:
+        return None
+    values = {key: value for key, value in vars(track).items() if key != 'file'}
+    # Album-level disc counts are recomputed even if another disc was removed.
+    values['discs'] = track.file_discs
+    return dict(revision=list(entry.revision), tags=values, check=digest([entry.revision, values]))
+
+
+def cached_track(entry, summary):
+    if not isinstance(summary, dict) or summary.get('revision') != list(entry.revision):
+        return None
+    values = summary.get('tags')
+    if not isinstance(values, dict) or summary.get('check') != digest([entry.revision, values]):
+        return None
+    try:
+        return Track(file=entry, **values)
+    except TypeError:
+        return None
+
+
 def collect(files, plan, progress, local=False):
     items = [(k, v) for k, v in files.items() if v.path.suffix.lower() in AUDIO]
     tracks = {}
+    summaries = {}
+    mode = plan.options.verification
+    if mode == 'Quick' or (local and mode == 'Standard'):
+        for name, record in plan.prior['files'].items():
+            if record.get('library') == plan.library_key and not name.startswith('@cover/'):
+                key = name if local else record['target']
+                summaries[key] = record.get('source_info' if local else 'device_info')
     for i, (key, entry) in enumerate(items):
         progress('Reading library' if local else 'Reading device', i + 1, len(items), key)
         try:
-            tracks[key] = read(entry)
+            entry.verify()
+            tracks[key] = cached_track(entry, summaries.get(key)) or read(entry)
+            entry.verify()
         except (OSError, MutagenError, ValueError, TypeError, OverflowError) as ex:
             if local:
                 raise ValueError(f'Cannot safely inventory library file {key}: {ex}') from ex
@@ -270,6 +300,18 @@ def preview(destination, options=None, progress=lambda *_: None):
             entry.verify()
         return hashes[entry]
 
+    deep = options.verification == 'Deep'
+    if deep:
+        for key in plan.tracks:
+            sha(files[key])
+        for key in other:
+            sha(remote[key])
+
+    def unchanged(row, side, entry, signature):
+        # mtime and length alone miss in-place edits with a restored timestamp.
+        return (not deep and row.get(side + '_revision') == list(entry.revision)
+                and row.get(side + '_stamp') == signature)
+
     # A missing complete album stays excluded. Interrupted albums have no complete marker.
     albums = defaultdict(list)
     for key, track in plan.tracks.items():
@@ -344,14 +386,15 @@ def preview(destination, options=None, progress=lambda *_: None):
             continue
         remote_sig = fingerprint(existing, other.get(here))
         known = row and row['target'] == here
-        intact = known and ((not options.full and row['out_stamp'] == remote_sig)
+        intact = known and ((unchanged(row, 'out', existing, remote_sig))
                             or sha(existing) == row['sha'])
         if known and (row.get('library') != library_key or row.get('group') != track.edition):
             plan.add('Conflict', key, here, 'This path belonged to another library or edition. Preserved.',
                      track=track)
             continue
         if known and not intact:
-            if not cover and here in other and other[here].compatible(track) and options.mode != 'Add only':
+            if (not cover and here == target and here in other and other[here].compatible(track)
+                    and options.mode != 'Add only'):
                 offer('Replace', 'Device copy changed. Select to restore the library version.',
                       active=False, proof=sha(existing))
             else:
@@ -372,7 +415,7 @@ def preview(destination, options=None, progress=lambda *_: None):
             intact = not transform(track, options)
         else:
             intact = (row['policy'] == expected and
-                      ((not options.full and row['src_stamp'] == source_sig) or sha(source) == row['source_sha']))
+                      ((unchanged(row, 'src', source, source_sig)) or sha(source) == row['source_sha']))
         if (known and options.mode != 'Add only' and (not intact or here != target)
                 and sha(existing) != row['sha']):
             plan.add('Conflict', key, here, 'Device bytes changed. Preserved.', track=track)
@@ -386,9 +429,12 @@ def preview(destination, options=None, progress=lambda *_: None):
             plan.known[key] = dict(target=here, group=track.edition, policy=expected, library=library_key,
                                    source_sha=row['source_sha'] if known else sha(source),
                                    sha=row['sha'] if known else sha(existing), src_stamp=source_sig,
+                                   src_revision=list(source.revision), out_revision=list(existing.revision),
+                                   source_info=track_summary(source, None if cover else track),
+                                   device_info=track_summary(existing, other.get(here)),
                                    out_stamp=remote_sig, owned=bool(known and row.get('owned')),
                                    complete=bool(known and row.get('complete')))
-            plan.add('Unchanged', key, here, 'Verified' if options.full else 'Current', track=track)
+            plan.add('Unchanged', key, here, 'Verified' if deep else 'Current', track=track)
         else:
             plan.add('Unchanged', key, here, 'Add only. Existing file retained.', track=track)
 

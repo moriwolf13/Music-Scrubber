@@ -12,6 +12,7 @@ import tempfile
 
 import mixie_config as config
 
+VERIFICATION = ('Quick', 'Standard', 'Deep')
 MODES = ('Update', 'Add only', 'Mirror')
 LEVELS = ('Album artist', 'Track artist', 'Album', 'Genre', 'Year', 'None')
 TRASH = re.compile(r'(?i)\.?(?:trash|trashes|trash-\d+)')
@@ -34,14 +35,17 @@ class Options:
     omit_single_disc: bool = True
     reserve: float = 2
     unit: str = 'GiB'
-    full: bool = False
+    full: bool = False  # Compatibility with the original profile format.
+    verification: str = 'Standard'
     discovery: str = 'Copy to Inbox'
     trash: str = ''
     empty_trash: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, 'folders', tuple(self.folders))
-        if (self.mode not in MODES or self.filename not in config.FILENAME_FORMATS
+        if self.full:
+            object.__setattr__(self, 'verification', 'Deep')
+        if (self.verification not in VERIFICATION or self.mode not in MODES or self.filename not in config.FILENAME_FORMATS
                 or not 1 <= len(self.folders) <= 5 or set(self.folders) - set(LEVELS)
                 or self.album_format not in ('Album', 'Artist - Album', 'Year - Album')
                 or self.filename_artist not in LEVELS[:2]
@@ -221,8 +225,13 @@ def preferences():
 
 
 def profile_options(data, name=''):
-    values = dict(data['defaults'])
-    values.update(data['profiles'].get(name, {}).get('overrides', {}))
+    values = {}
+    for settings in (data['defaults'], data['profiles'].get(name, {}).get('overrides', {})):
+        layer = dict(settings)
+        if 'full' in layer:
+            legacy = layer.pop('full')
+            layer.setdefault('verification', 'Deep' if legacy else 'Standard')
+        values.update(layer)
     return Options(**values)
 
 
