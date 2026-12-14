@@ -26,3 +26,9 @@ Run these from the folder containing the launcher.
 | Read results | `.venv/bin/python src/mixie_retest.py --retest-results` |
 
 **Restore legacy retest** is for older installations that parked their previous work. Resolve any outstanding legacy restore before starting another retest or retiring previous backups.
+
+## Reading a result
+
+An old absolute destination can stop matching after the library moves. MIXIE can verify a moved output by a unique checksum from its receipt. It never opens the old path outside the configured library.
+
+**Present without receipt** means the retest input has a single exact copy in the current library, but MIXIE has no import mapping for it. **Ambiguous destination** means more than one file could explain the match. Neither status counts as an import. A track that has no mapping or matching bytes stays **Unaccounted**. A matching title alone is insufficient.

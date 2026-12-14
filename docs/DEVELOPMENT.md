@@ -17,15 +17,35 @@ To run one module, pass its name to the isolated runner. For example, this runs 
 
 The runner prints the path to its detailed log under `.mixie_logs/`. Use the full suite for changes to imports, archives, or source cleanup. For a larger run, set `MIXIE_TEST_TIMEOUT=900` before the command to allow up to 15 minutes. Tests that need an optional local replay skip when the fixture is absent.
 
-## Where the code lives
+## Find the code
 
-| Area | Entry points |
-| --- | --- |
-| Launch and desktop UI | [Launcher](../mixie.py), [Qt workstation](../src/mixie_qt.py), [review screen](../src/mixie_qt_review.py) |
-| Ingest and staging | [Ingest workflow](../src/mixie.py), [Inbox sorting](../src/sort.py), [album grouping](../src/mixie_staging.py) |
-| Sync | [Comparison](../src/mixie_sync.py), [profiles and storage](../src/mixie_sync_devices.py), [paths and checks](../src/mixie_sync_files.py), [tags and covers](../src/mixie_sync_music.py), [transfers](../src/mixie_sync_transfer.py) |
-| Sync controls | [Desktop](../src/mixie_qt_sync.py), [terminal](../src/mixie_sync_cli.py) |
-| Matching and tags | [Audio fingerprints](../src/audio.py), [release lookup](../src/lookup.py), [tag reading and writing](../src/tag.py) |
-| Library and backups | [Library merge](../src/mixie_library_merge.py), [archive and cleanup](../src/mixie_finalizer.py), [library retest](../src/mixie_full_retest.py) |
+Start with the action you want to change. The [launcher](../mixie.py) starts the Qt workstation for `--gui`. [The command handler](../src/mixie.py) owns the application lock and hands work to the feature modules.
 
-Keep music, credentials, run logs, and local recovery records outside commits. Receipts and staging records belong to the running installation and may be needed to finish interrupted work.
+| Action | Start here | Follow the data |
+| --- | --- | --- |
+| Stage an Inbox drop | [Sort](../src/sort.py) | [Album folders](../src/mixie_staging.py), [tag pairing](../src/ingest/pairing.py), [live discovery](../src/ingest/discovery.py) |
+| Ingest an album | [Workflow](../src/ingest/workflow.py) | [Release plan](../src/ingest/plan.py), [verify and publish](../src/ingest/publish.py), [finish staging](../src/ingest/finalize_staging.py) |
+| Contact a provider | [AcoustID](../src/providers/acoustid.py) | [MusicBrainz](../src/providers/musicbrainz.py), [Cover Art Archive](../src/providers/covers.py) |
+| Identify a track | [Audio and fingerprinting](../src/audio.py) | [Catalog lookup](../src/lookup.py), [recording versions](../src/mixie_versions.py), [container checks](../src/media/streams.py) |
+| Decide which copies to keep | [Duplicate checks](../src/ingest/duplicates.py) | [Fingerprint matches](../src/ingest/fingerprints.py), [album and single ownership](../src/ingest/ownership.py) |
+| Read or change tags | [Tag](../src/tag.py) | [Album defaults](../src/mixie_album_defaults.py), [artwork](../src/mixie_artwork.py), [recording credits](../src/mixie_recording_tags.py) |
+| Review a release | [Review](../src/review.py) | [Questions](../src/reviewing/questions.py), [decisions](../src/reviewing/decisions.py), [edition selection](../src/reviewing/edition.py) |
+| Verify backups | [Album ZIP writer](../src/backups/library.py) | [Missing albums](../src/backups/retention.py), [history cleanup](../src/backups/retirement.py), [recording checks](../src/backups/coverage.py) |
+| Finish a delivery | [Finalizer](../src/mixie_finalizer.py) | [Archive paths](../src/archive.py), [earlier cleanup](../src/ingest/cleanup.py), [retest](../src/mixie_full_retest.py) |
+| Sync a device | [Planner](../src/sync/planner.py) | [Profiles](../src/sync/devices.py), [paths](../src/sync/files.py), [music and art](../src/sync/music.py), [transfers](../src/sync/transfer.py) |
+| Change a screen | [Main window](../src/gui/window.py) | [Ingest](../src/gui/ingest.py), [review](../src/gui/review.py), [sync](../src/gui/sync.py), [controls](../src/gui/widgets.py) |
+
+## Trace a problem
+
+For an incorrect track total, start at `complete_disc_sizes` in Tag. Check the local coverage calculation in [the source librarian](../src/mixie_source_librarian.py) and the approved totals in Review. Add an example to [the library tests](../tests/test_library_only.py). A two-disc release with 12 and 6 songs should keep 12 and 6 in the track totals. An incomplete disc needs independent evidence.
+
+For an unexpected Sync replacement, inspect the action and reason in `preview`. The planner compares the two inventories and builds actions. Only `apply` executes the selected actions after rechecking the inputs. The [Sync tests](../tests/test_sync.py) show how to simulate a player in a temporary folder.
+
+## Add a setting
+
+1. Add a default and validation in [configuration](../src/mixie_config.py). Give older settings files a safe default. For device preferences use `Options` in the Sync profiles module.
+2. Connect the control in the appropriate Qt page. Keep the policy in the feature module so command-line runs use the same rules.
+3. Exercise save, reopen, cancel and an older configuration in isolated tests. Add new source paths to `SOURCE_FILES` in [the test runner](../tests/run_isolated.py).
+4. Run the affected module, then the full suite before changing any music.
+
+The legacy Textual and web screens live under [tests/legacy](../tests/legacy). The runner uses them for compatibility checks. The desktop launcher uses only Qt.

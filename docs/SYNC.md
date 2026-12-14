@@ -39,10 +39,24 @@ Uncheck a row to skip it once. Use **Always exclude** to remember an artist, alb
 
 After a successful transfer, MIXIE offers to ingest just the verified discoveries. Decline to leave them in Inbox. The device originals stay in place. This handoff preserves previous review decisions. Starting a regular Auto-Ingest later still rebuilds the review queue from Inbox and staging.
 
+## Choose how to scan
+
+Save a verification level in the device profile or select it for one run. MIXIE walks both folders on every preview. The local Sync inventory holds tag summaries and file identifiers, with no audio or picture data.
+
+| Scan | When to use it | What MIXIE reads |
+| --- | --- | --- |
+| Quick | Frequent transfers on a trusted device | Reuse unchanged library and device tags. Read new and changed files. |
+| Standard | Default for regular use | Reuse unchanged library tags and read device tags and picture metadata again. |
+| Deep | Suspected damage or changes made by another app | Read tags and hash the music on both sides, including files whose reported timestamps did not change. |
+
+Reusing tags requires a matching storage and library identity, path, file revision and summary checksum. Quick can miss an edit if a filesystem reports exactly the same revision. Standard can miss a change to audio alone if both file information and tags stay identical. Choose Deep after an unexpected shutdown or if a player reports unreliable timestamps.
+
+For a preview from the terminal, run `.venv/bin/python mixie.py --sync-preview "/path/to/Music" --verification deep`. To use a profile, insert its name after the path.
+
 ## Storage, verification and recovery
 
 - **Preview** changes no music, Inbox files, inventory or trash. It estimates space before transfer. Converted artwork and filesystem allocation can change the final size. MIXIE checks available space again while writing. Reduce the selection if the reserve would be breached.
-- **Standard verification** checks current tags, artwork, sizes and modification times against the last inventory. **Full** also reads back the contents of existing managed tracks. New copies are flushed and reread before they replace anything.
+- Every new transfer is flushed and read back before publication. Moving, replacing or removing a managed track requires a fresh checksum of the device file. A changed track is left for a decision.
 - **Trash folder** is optional. Pick a dedicated folder such as `.trash` on the same storage. Enabling cleanup adds its entire contents to the preview, including non-music files. Permanent removal requires confirmation. MIXIE leaves the trash directory itself in place. Links, protected system folders and nested mounts block unsafe operations.
 - **Pause** stops at a safe point. **Cancel** offers stopping now or after the current album. After a disconnect, reconnect and use a fresh preview. Recheck any conflict before replacing a file. Successfully verified transfers can be reused. **Eject** unmounts just the selected partition where supported.
 - MIXIE keeps profiles and one current inventory per destination under `.mixie-sync/` in the installation. A filesystem UUID helps identify the same card in another reader. Without a stable identifier, reconnecting can require selecting the folder again. **Workstation** controls device detection and whether busy requests queue a fresh preview. Connections and queued requests never authorize transfers.

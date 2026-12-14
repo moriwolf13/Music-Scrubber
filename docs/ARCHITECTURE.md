@@ -30,6 +30,8 @@ MIXIE checks embedded and packaged artwork first. It can look up a missing cover
 
 MIXIE writes tags on working copies and verifies the files it places in Music Library. It stores one [verified ZIP per finished album](BACKUPS.md) under `.backups/Library/Artist/Album.zip`. Each ZIP includes the disc folders, artwork, and other library files. Download receipts record hashes only. A complete staged album can still be imported and backed up if its original download is gone.
 
+When a repeat purchase contains different audio, Review can offer to keep the existing recording. Choosing that option allows the incoming copy to be discarded after verification. Save it elsewhere first if you want both. Decisions made under the old original-download backup policy require a new choice.
+
 Once the library copy and its backup verify, MIXIE clears the finished album from Review and organized staging. A shared download stays in the Inbox while it still contains unresolved music. Checksums, receipts, and a cleanup journal let MIXIE resume interrupted work.
 
 ## Sync
