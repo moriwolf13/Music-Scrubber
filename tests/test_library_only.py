@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
+from backups import retention
 from unittest.mock import patch
 import zipfile
 
@@ -37,6 +39,105 @@ class LibraryBackups(WorkspaceCase):
         with patch.object(mixie.sys, 'argv', ['mixie.py', '--backup-library']), redirect_stdout(self.output):
             mixie.main()
         return self.output.getvalue()
+
+    def missing(self):
+        extra = self.library / 'Artist' / 'Other'
+        extra.mkdir()
+        (extra / 'Song.flac').write_bytes(b'other')
+        self.run_backup()
+        shutil.rmtree(self.album)
+        output = self.run_backup()
+        self.assertIn('Artist/Album', output)
+        return re.search(r'--resolve-backups ([a-f0-9]+)', output)[1]
+
+    def test_restore_missing_album_and_nested_files(self):
+        expected = sort.file_manifest(self.album)
+        token = self.missing()
+        retention.resolve(token, 'restore')
+        self.assertEqual(sort.file_manifest(self.album), expected)
+        self.assertTrue(self.path.is_file())
+        with self.assertRaises(RuntimeError):
+            retention.resolve(token, 'remove')
+
+    def test_decline_removal_and_keep_the_album(self):
+        token = self.missing()
+        retention.resolve(token, 'retain')
+        self.assertNotIn('--resolve-backups', self.run_backup())
+        self.assertTrue(self.path.is_file())
+
+    def test_missing_album_requires_fresh_decision(self):
+        token = self.missing()
+        with self.assertRaises(RuntimeError):
+            retention.resolve('bad', 'remove')
+        self.assertTrue(self.path.is_file())
+        retention.resolve(token, 'remove')
+        self.assertFalse(self.path.exists())
+        self.assertTrue((self.backup / 'Library/Artist/Other.zip').exists())
+
+    def test_same_album_moved_without_stale_zip(self):
+        self.run_backup()
+        self.album.rename(self.album.with_name('Renamed'))
+        self.run_backup()
+        self.assertFalse(self.path.exists())
+        self.assertTrue(self.path.with_name('Renamed.zip').exists())
+
+    def test_remove_policy_protects_new_root_and_missing_artist(self):
+        for number in range(4):
+            path = self.library / 'More' / str(number)
+            path.mkdir(parents=True)
+            (path / 'other.flac').write_bytes(bytes([number]))
+        self.run_backup()
+        (self.library / 'Artist').rename(self.script / 'unmounted')
+        retention.reconcile(sort.file_manifest(self.library), 'Remove')
+        self.assertTrue(self.path.exists())
+        self.library.rename(self.library.with_name('old-root'))
+        self.library.mkdir()
+        (self.library.with_name('old-root') / 'More').rename(self.library / 'More')
+        (self.library / 'Artist').mkdir()
+        retention.reconcile(sort.file_manifest(self.library), 'Remove')
+        self.assertTrue(self.path.exists())
+
+    def test_remove_only_known_missing_album_after_complete_pass(self):
+        for number in range(4):
+            path = self.album.with_name(str(number))
+            path.mkdir()
+            (path / 'other.flac').write_bytes(bytes([number]))
+        self.run_backup()
+        shutil.rmtree(self.album)
+        retention.reconcile(sort.file_manifest(self.library), 'Remove')
+        self.assertFalse(self.path.exists())
+        self.assertEqual(4, len(list(self.path.parent.glob('*.zip'))))
+
+    def test_unique_recording_in_legacy_zip_is_never_offered(self):
+        self.run_backup()
+        old = self.legacy()
+        self.track.write_bytes(b'a different recording')
+        self.run_backup()
+        with redirect_stdout(StringIO()) as out:
+            retire.retire()
+        self.assertIn('No verified copy', out.getvalue())
+        self.assertNotIn('--discard-history', out.getvalue())
+        self.assertTrue(old.exists())
+
+    def test_retirement_recognizes_retagged_flac_and_rejects_audio_change(self):
+        real = make_audio(self.album / 'real.flac', title='Tune')
+        self.run_backup()
+        old = self.legacy()
+        from mutagen.flac import FLAC
+        tagged = FLAC(real)
+        tagged['title'] = 'Tune, retagged'
+        tagged.save()
+        self.run_backup()
+        token = self.preview()
+        damaged = bytearray(real.read_bytes())
+        damaged[-1] ^= 1
+        real.write_bytes(damaged)
+        self.run_backup()
+        with redirect_stdout(StringIO()) as out:
+            retire.retire()
+        self.assertNotIn('--discard-history', out.getvalue())
+        self.assertTrue(old.exists())
+        self.assertTrue(token)
 
     def test_dirty_mind_numbered_to_title_only_checks_bytes_and_finishes_sweep(self):
         album = self.library / '3OH!3' / 'Dirty Mind (Single)'
@@ -234,7 +335,7 @@ class LibraryBackups(WorkspaceCase):
 
     def test_retire_recognized_original_and_stage_snapshot_only_on_explicit_apply(self):
         self.run_backup()
-        payload = {'old.flac': b'old download'}
+        payload = {'old.flac': self.track.read_bytes()}
         hashes = {k: hashlib.sha256(v).hexdigest() for k, v in payload.items()}
         record = {'import_name': 'source', 'files': hashes}
         folder = self.state / 'source-snapshots' / (hashlib.sha256(b'source').hexdigest()[:12] + '-' + retire._id(record)[:20])

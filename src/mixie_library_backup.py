@@ -217,7 +217,7 @@ def report_retained(root):
     if paths:
         size = sum(p.stat().st_size for p in paths)
         print(f'Kept for comparison: {len(paths)} older ZIP(s), {size / 1024**3:.2f} GiB '
-              f'in {root / RETAINED}. Excluded from cleanup.', flush=True)
+              f'in {root / RETAINED}. Cleanup requires verified recording matches.', flush=True)
 
 
 def backup_library(*, expected=None):

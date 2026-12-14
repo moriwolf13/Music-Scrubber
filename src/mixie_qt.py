@@ -231,7 +231,10 @@ class Window(QMainWindow):
             self.ingest.finish(None)
             if op!='ingest':
                 self.ingest.phase.setText(result['message'])
-                self.show_run()
+                if result.get('missing'):
+                    self.missing_albums(result['missing'])
+                else:
+                    self.show_run()
         def failed(error):
             self.ingest.finish(error)
             self.error(error)
@@ -333,6 +336,27 @@ class Window(QMainWindow):
         self.transcript = result['transcript']
         self.show_run()
 
+    def missing_albums(self, notice):
+        albums = notice['choices']
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle('Missing albums')
+        prompt.setText(f'{len(albums)} albums are missing from the Music Library.')
+        prompt.setTextFormat(Qt.TextFormat.PlainText)
+        prompt.setInformativeText('\n'.join(albums[:8]) +
+                                  ('\nSee details for the full list.' if len(albums) > 8 else ''))
+        prompt.setDetailedText('\n'.join(albums))
+        buttons = {prompt.addButton(title, role): action for title, role, action in (
+            ('Retain ZIPs', QMessageBox.ButtonRole.AcceptRole, 'retain'),
+            ('Restore albums', QMessageBox.ButtonRole.ActionRole, 'restore'),
+            ('Permanently remove ZIPs', QMessageBox.ButtonRole.DestructiveRole, 'remove'))}
+        prompt.setDefaultButton(prompt.addButton(QMessageBox.StandardButton.Cancel))
+        prompt.exec()
+        choice = buttons.get(prompt.clickedButton())
+        if choice:
+            self.ingest.phase.setText('Checking album backups again…')
+            self.job(dict(op='resolve_backups', token=notice['token'], decision=choice),
+                     self.ingest.phase.setText, self.error)
+
     def settings(self):
         state = config.load()
         dlg = QDialog(self)
@@ -372,6 +396,12 @@ class Window(QMainWindow):
         show_filename()
         form.addRow('Track filenames', naming)
         form.addRow('Preview', example)
+        retention = QComboBox()
+        retention.addItems(['Ask', 'Retain', 'Remove'])
+        retention.setCurrentText(state['backup_retention'])
+        retention.setToolTip('How Backup Library handles albums removed since the previous full backup. '
+                             'Remove permanently deletes eligible ZIPs.')
+        form.addRow('Missing album backups', retention)
         timeout = QSpinBox()
         timeout.setRange(5,600)
         timeout.setValue(state['review_timeout_seconds'])
@@ -402,7 +432,7 @@ class Window(QMainWindow):
                           for key,entry in paths.items()}
                 config.save(dict(state,**values,theme=palette,release_region=region.text().upper(),
                     recording_edit=edit.currentText().lower(), review_timeout_seconds=timeout.value(),
-                    filename_format=naming.currentData()))
+                    filename_format=naming.currentData(), backup_retention=retention.currentText()))
             except (ValueError,OSError) as exc:
                 message.setText(str(exc))
                 return

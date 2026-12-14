@@ -7570,7 +7570,7 @@ def _run_main(selection=None, *, allow_source_cleanup=False, discoveries=None):
                        provider_waiting=sum(entry.get('details', {}).get('kind') == 'provider_unavailable'
                                             for entry in review_queue))
         print(f'Needs your review: {pending_count} | Approved to apply: {approved_count} | Awaiting backup: {archive_pending}')
-        print('Completed albums have a verified library backup. Original downloads are archived when available.')
+        print('Completed albums have a verified library backup. Only library albums are backed up.')
         if archive_pending:
             print(f'{archive_pending} import(s) await required album archive verification; no metadata reapproval needed.')
             print('Use Review Manager → Finish / Retry Required Archives, or --finalize-verified.')
@@ -7766,10 +7766,16 @@ def _run_diagnostics():
 def _backup_library():
     import mixie_library_backup
     _prepare_artist_archives()
-    mixie_library_backup.backup_library()
+    return mixie_library_backup.backup_library()
 
 
 def main():
+    if sys.argv[1:2] == ['--resolve-backups']:
+        from backups.retention import resolve
+        if len(sys.argv) != 4:
+            raise SystemExit('Use --resolve-backups TOKEN restore|retain|remove')
+        with ingest_session():
+            return resolve(*sys.argv[2:])
     if sys.argv[1:2] == ['--retire-backups']:
         from mixie_backup_retirement import retire
         args = sys.argv[2:]
@@ -7778,8 +7784,11 @@ def main():
         with ingest_session():
             return retire(args[1] if args else None)
     if sys.argv[1:] == ['--backup-library']:
+        from backups.retention import reconcile
+        import mixie_config
         with ingest_session():
-            return _backup_library()
+            policy = mixie_config.load()['backup_retention']
+            return reconcile(_backup_library(), policy)
     if sys.argv[1:2] == ['--sync-preview']:
         from mixie_sync_cli import dry_run
         return dry_run(sys.modules[__name__], sys.argv[2:])
@@ -7878,6 +7887,6 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
-        if sys.argv[1:2] not in (['--backup-library'], ['--retire-backups']):
+        if sys.argv[1:2] not in (['--backup-library'], ['--retire-backups'], ['--resolve-backups']):
             raise
         raise SystemExit(f'Backup operation incomplete: {error}') from None

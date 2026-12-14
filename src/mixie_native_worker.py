@@ -45,7 +45,10 @@ class Output:
 def run_command(kind, discoveries=None, *, retest=False):
     recorder = RunRecorder(desk.ROOT, kind)
     send('transcript',recorder.text_path.name)
+    choices = {}
     def event(data):
+        if kind == 'backup' and data.get('type') == 'backup_choices':
+            choices.update(data)
         recorder.write_event(data)
         send('event', data)
     env = dict(os.environ, MIXIE_GUI_REVIEW='1', MIXIE_VERBOSE='1', PYTHONUNBUFFERED='1', NO_COLOR='1')
@@ -98,7 +101,10 @@ def run_command(kind, discoveries=None, *, retest=False):
                     event(dict(type='retest_summary', counts=result['counts'], assets=len(result['archived_assets'])))
             if code:
                 raise ValueError(f'MIXIE exited with code {code}. {last_line or "See the run transcript."}')
-            return {'message':'Finished', 'transcript':str(recorder.text_path)}
+            result = {'message':'Finished', 'transcript':str(recorder.text_path)}
+            if choices:
+                result['missing'] = choices
+            return result
     finally:
         recorder.close()
 
@@ -138,6 +144,12 @@ def execute(request):
         if op == 'ingest' and request.get('retest') and not request.get('discoveries'):
             return run_command(op, retest=True)
         return run_command(op, request.get("discoveries")) if "discoveries" in request else run_command(op)
+    if op == 'resolve_backups':
+        import mixie
+        from backups.retention import resolve
+        with mixie.ingest_session(), redirect_stdout(Output()):
+            resolve(request['token'], request['decision'])
+        return 'Backup decisions verified'
     if op == 'queue':
         return queue()
     if op == 'history':

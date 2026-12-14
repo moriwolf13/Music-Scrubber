@@ -68,6 +68,7 @@ def defaults():
         'release_region': 'US',
         'recording_edit': 'explicit',
         'filename_format': 'title',
+        'backup_retention': 'Ask',
     }
 
 
@@ -92,8 +93,10 @@ def _check_path(path, *, allow_missing=False):
 def validate(settings, *, require_paths=True):
     required = {'version', 'inbox', 'music_library', 'theme', 'review_timeout_seconds'}
     if (not isinstance(settings, dict) or settings.get('version') != SCHEMA
-            or not required <= settings.keys() <= required | {'release_region', 'recording_edit', 'filename_format'}):
+            or not required <= settings.keys() <= required | {'release_region', 'recording_edit', 'filename_format', 'backup_retention'}):
         raise ValueError('Invalid MIXIE settings format or version.')
+    if settings.setdefault('backup_retention', 'Ask') not in ('Ask', 'Retain', 'Remove'):
+        raise ValueError('Choose Ask, Retain or Remove for missing albums.')
     style = settings.setdefault('filename_format', 'title')
     if not isinstance(style, str) or style not in FILENAME_FORMATS:
         raise ValueError('Unknown track filename format.')
