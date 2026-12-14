@@ -32,7 +32,7 @@ import archive_history
 
 class SelectiveFinalizationTests(archive_history.SharedDeliveryHistory):
     def delivery(self, *, verified=('First',), zipped=False, unclaimed=False,
-                 album_names=('First', 'Second'), delivery_name='Shared delivery'):
+                 album_names=('First', 'Second'), delivery_name='Shared delivery', matching_audio=False):
         source = self.inbox / delivery_name
         for album in album_names:
             folder = source / album
@@ -67,7 +67,10 @@ class SelectiveFinalizationTests(archive_history.SharedDeliveryHistory):
             folder.mkdir(parents=True)
             music = [folder / f'{number:02d} - Song.flac' for number in (1, 2)]
             for number, path in enumerate(music, 1):
-                path.write_bytes(f'corrected {album} {number}'.encode())
+                if matching_audio:
+                    path.write_bytes(self.original_files[f'{album}/{number:02d}.flac'])
+                else:
+                    path.write_bytes(f'corrected {album} {number}'.encode())
             cover = folder / 'cover.jpg'
             cover.write_bytes(f'verified cover {album}'.encode())
             manifest = mixie.completion_source_manifest(issue)

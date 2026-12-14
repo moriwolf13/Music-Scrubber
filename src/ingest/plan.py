@@ -17,10 +17,16 @@ import sys
 import tag
 
 
-def plan_album(service,
-    album, api_key, reviewed_decision=None, artwork_decision=None,
+def plan_album(
+    service, album, api_key, reviewed_decision=None, artwork_decision=None,
     manual_fields=None, interpretation=None, tag_edits=None, *, auto_mode=False
 ):
+    """Resolve every staged track before any tags can be written.
+
+    An explicit review supplies the interpretation. Otherwise the recording
+    checks and catalog candidates establish a mapping. Both paths end by
+    calculating metadata proposals for the same set of source paths.
+    """
     if auto_mode and album.get("source_extra"):
         raise ValueError("The complete parent sequence is separate. Assign these extra songs to their release: "
                          + ", ".join(str((r.get("title") or [Path(r["path"]).name])[0]) for r in album["tracks"]))

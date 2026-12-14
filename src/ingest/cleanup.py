@@ -293,7 +293,6 @@ def purge_verified_archived_quarantine(service, approved=False):
     """Purge archive-backed staging duplicates with restart recovery."""
     import os
     import shutil
-    import tempfile
     import zipfile
 
     backup = Path(sort.script_folder) / constants.backup_folder_name
@@ -310,29 +309,6 @@ def purge_verified_archived_quarantine(service, approved=False):
 
     if not root.is_dir():
         raise RuntimeError("Invalid quarantine directory.")
-
-    def sync_dir(path):
-        fd = os.open(
-            path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        )
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-    def save_json(path, data):
-        fd, temporary = tempfile.mkstemp(
-            prefix=".mixie-write-", dir=path.parent
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(data, stream, indent=2)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-            sync_dir(path.parent)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
 
     folders = sorted(
         path for path in root.iterdir()
@@ -445,7 +421,7 @@ def purge_verified_archived_quarantine(service, approved=False):
             }
 
             # Persist recovery instructions BEFORE removing any file.
-            save_json(state_path, state)
+            sort._atomic_json(state_path, state)
 
         # Independently verify recoverability from the original ZIP.
         bulk = Path(record["original_archive"])
@@ -537,7 +513,7 @@ def purge_verified_archived_quarantine(service, approved=False):
 
             held.rmdir()
 
-        sync_dir(folder)
+        sort._sync_directory(folder)
 
         # Preserve an audit receipt outside the deleted quarantine.
         receipt_dir = backup / ".cleanup-purge-receipts"
@@ -562,7 +538,7 @@ def purge_verified_archived_quarantine(service, approved=False):
                 if json.load(stream) != receipt:
                     raise RuntimeError("Conflicting purge receipt.")
         else:
-            save_json(receipt_path, receipt)
+            sort._atomic_json(receipt_path, receipt)
 
 
         # Atomically move the completed transaction into the
@@ -582,8 +558,8 @@ def purge_verified_archived_quarantine(service, approved=False):
             )
 
         folder.rename(evidence)
-        sync_dir(root)
-        sync_dir(receipt_dir)
+        sort._sync_directory(root)
+        sort._sync_directory(receipt_dir)
 
 
         completed.append(name)
@@ -681,20 +657,11 @@ def verify_inbox_purge_candidates(service):
         name = record.get("import_name")
         source_name = record.get("source_name")
 
-        def safe_name(value):
-            return (
-                isinstance(value, str)
-                and value not in ("", ".", "..")
-                and Path(value).name == value
-                and "/" not in value
-                and "\\" not in value
-            )
-
         if (
             record.get("version") != 1
             or record.get("kind") != "inbox_cleanup"
-            or not safe_name(name)
-            or not safe_name(source_name)
+            or not sort._safe_name(name)
+            or not sort._safe_name(source_name)
             or type(record.get("source_is_dir")) is not bool
             or not isinstance(record.get("staged_hashes"), dict)
             or not isinstance(record.get("source_hashes"), dict)
@@ -834,7 +801,6 @@ def purge_verified_inbox_quarantine(service, approved=False):
     """Purge verified Inbox/staging duplicates; resume interrupted purges."""
     import os
     import shutil
-    import tempfile
     import zipfile
     import constants
 
@@ -852,38 +818,6 @@ def purge_verified_inbox_quarantine(service, approved=False):
 
     if not root.is_dir():
         raise RuntimeError("Invalid quarantine directory.")
-
-    def sync_dir(path):
-        fd = os.open(
-            path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        )
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-    def save_json(path, value):
-        fd, temporary = tempfile.mkstemp(
-            prefix=".mixie-purge-", dir=path.parent
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(value, stream, indent=2)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-            sync_dir(path.parent)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
-
-    def safe_name(value):
-        return (
-            isinstance(value, str)
-            and value not in ("", ".", "..")
-            and Path(value).name == value
-            and "/" not in value
-            and "\\" not in value
-        )
 
     folders = sorted(
         p for p in root.iterdir()
@@ -904,7 +838,7 @@ def purge_verified_inbox_quarantine(service, approved=False):
         record = json.loads(journal.read_text(encoding="utf-8"))
         name = record.get("import_name")
 
-        if not safe_name(name) or name in seen_names:
+        if not sort._safe_name(name) or name in seen_names:
             raise RuntimeError("Unsafe or duplicate cleanup identity.")
 
         seen_names.add(name)
@@ -958,8 +892,8 @@ def purge_verified_inbox_quarantine(service, approved=False):
         if (
             record.get("version") != 1
             or record.get("kind") != "inbox_cleanup"
-            or not safe_name(name)
-            or not safe_name(source_name)
+            or not sort._safe_name(name)
+            or not sort._safe_name(source_name)
             or type(source_is_dir) is not bool
             or not isinstance(expected_stage, dict)
             or not isinstance(expected_source, dict)
@@ -1188,7 +1122,7 @@ def purge_verified_inbox_quarantine(service, approved=False):
                 raise RuntimeError("Conflicting purge receipt.")
 
         if not resuming:
-            save_json(state_path, state)
+            sort._atomic_json(state_path, state)
 
         def remove_tree(path, expected):
             if not path.exists():
@@ -1229,7 +1163,7 @@ def purge_verified_inbox_quarantine(service, approved=False):
                 directory.rmdir()
 
             path.rmdir()
-            sync_dir(path.parent)
+            sort._sync_directory(path.parent)
 
         # Delete only verified quarantine copies, never live music.
         remove_tree(held_stage, expected_stage)
@@ -1246,7 +1180,7 @@ def purge_verified_inbox_quarantine(service, approved=False):
                 raise RuntimeError("Original download changed.")
 
             held_source.unlink()
-            sync_dir(folder)
+            sort._sync_directory(folder)
 
         if any(
             p.exists() or p.is_symlink()
@@ -1255,12 +1189,12 @@ def purge_verified_inbox_quarantine(service, approved=False):
             raise RuntimeError("Quarantine copies remain.")
 
         if not receipt_path.exists():
-            save_json(receipt_path, receipt)
+            sort._atomic_json(receipt_path, receipt)
 
         # Atomic finalization retains journals for future audits.
         folder.rename(evidence)
-        sync_dir(root)
-        sync_dir(receipt_dir)
+        sort._sync_directory(root)
+        sort._sync_directory(receipt_dir)
 
         purged.append(name)
         service.print(f"INBOX PURGED: {name}")

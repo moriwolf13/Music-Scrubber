@@ -102,7 +102,10 @@ def reconcile(hashes, policy, *, decision=None, token=None):
         live[f'{artist}/{album}'] = dict(manifest=manifest, content=album_id(files),
                                        parent=identity(library / artist))
     if not live:
-        raise RuntimeError('No complete music albums. All prior backups kept.')
+        if decision:
+            raise RuntimeError('No complete music albums. All prior backups kept.')
+        print('No album folders with music. All prior backups kept.')
+        return
     state = final._state()
     if state['active'] or os.path.lexists(layout.state(root) / layout.PENDING):
         raise RuntimeError('Finish pending work before reconciling backups.')
@@ -111,7 +114,8 @@ def reconcile(hashes, policy, *, decision=None, token=None):
     # Only a one-to-one move of all file bytes qualifies as a rename.
     old_counts = Counter(item['content'] for item in previous.values())
     added = Counter(item['content'] for key, item in live.items() if key not in previous)
-    renamed = {key for key in missing if old_counts[previous[key]['content']] == 1
+    renamed = {key for key in missing if not previous[key].get('keep')
+               and old_counts[previous[key]['content']] == 1
                and added[previous[key]['content']] == 1}
     pending = [key for key in missing if key not in renamed and not previous[key].get('keep')]
     preview = signature([location, hashes, pending, {key: missing[key][2] for key in pending}])[:20]

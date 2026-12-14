@@ -51,9 +51,10 @@ class ArchiveRepairTests(archive_history.SharedDeliveryHistory):
             mixie.main()
         return output.getvalue()
 
-    def legacy(self, *, name='Package', zipped=False, loose=False, cleanup=True):
+    def legacy(self, *, name='Package', zipped=False, loose=False, cleanup=True, matching_audio=False):
         names = (name+' First', name+' Second')
-        self.delivery(album_names=names, verified=names, zipped=zipped, delivery_name=name)
+        self.delivery(album_names=names, verified=names, zipped=zipped, delivery_name=name,
+                      matching_audio=matching_audio)
         if loose:
             archive.backup_staged_import(next(iter(self.albums.values())))
         self.assertEqual((2, []), final.finish_verified_albums(mixie, self.albums, allow_source_cleanup=cleanup))
@@ -99,16 +100,28 @@ class ArchiveRepairTests(archive_history.SharedDeliveryHistory):
         restored = sort.file_manifest(self.backup)
         self.assertTrue(all(restored.get(path)==digest for path,digest in old.items()))
 
+    def test_closed_receipt_without_matching_recordings_keeps_the_download(self):
+        from backups import retirement
+        self.legacy(name='Different', loose=True)
+        self.repair()
+        before = sort.file_manifest(self.backup)
+        with redirect_stdout(StringIO()) as out:
+            retirement.retire()
+        self.assertIn('No verified copy', out.getvalue())
+        self.assertNotIn('--discard-history', out.getvalue())
+        self.assertEqual(before, sort.file_manifest(self.backup))
+
     def test_retire_closed_deliveries_preserves_active_receipts_and_current_zips(self):
         import backups.retirement as retirement
         import re
-        self.legacy(name='Finished', loose=True)
-        self.legacy(name='Unfinished', cleanup=False)
+        self.legacy(name='Finished', loose=True, matching_audio=True)
+        self.legacy(name='Unfinished', cleanup=False, matching_audio=True)
         self.repair()
         before = sort.file_manifest(self.library)
         staging = sort.file_manifest(self.stage)
         with redirect_stdout(StringIO()) as out:
             retirement.retire()
+        self.assertIn('--discard-history', out.getvalue(), out.getvalue())
         token = re.search(r'--discard-history ([0-9a-f]{20})', out.getvalue())[1]
         self.assertEqual(2, len(list((self.backup/'Originals').rglob('*.zip'))))
         retirement.retire(token)

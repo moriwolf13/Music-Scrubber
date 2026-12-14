@@ -152,7 +152,8 @@ def report(service):
                      and destination.is_file() and not destination.is_symlink()
                      and sort.file_checksum(destination).hex() == digest)
             reason = 'Failed verification' if inside else 'Outside current library'
-            if bound_output and (not inside or not destination.exists()):
+            if bound_output and (not inside or (not any(p.is_symlink() for p in destination.parents)
+                                                 and not destination.exists())):
                 # A moved library can be recognized by unique, exact content.
                 # Never open the external destination or repair a receipt by name.
                 valid = live_matches(digest) == 1

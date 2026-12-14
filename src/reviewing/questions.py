@@ -136,8 +136,8 @@ def question(service, issue):
                 target, = targets
                 record = purchase.keep_library_record(source,sort.file_checksum(source).hex(),target,sort.file_checksum(target).hex())
                 if not purchase.keep_library_choice(record):
-                    q = {'kind':'purchase','prompt':f'Keep the library recording of {source.stem} and archive the purchased original?',
-                         'evidence':reason, 'record':record, 'options':[{'label':'Keep library copy and archive purchase'}],
+                    q = {'kind':'purchase','prompt':f'Keep the library recording of {source.stem}? After verification the different download will be removed without a backup.',
+                         'evidence':reason, 'record':record, 'options':[{'label':'Keep library and discard download'}],
                          'media':[_option('Play purchase',source,record['purchase_sha256']),
                                   _option('Play library copy',target,record['library_sha256'])]}
     elif ('cover' in reason_key or 'artwork' in reason_key or issue.get('artwork_details')) and not selected_cover(fp):

@@ -154,9 +154,7 @@ def _old_albums(root, albums, pins, coverage, queue):
             files = albums.get((artist, stem))
             if not files:
                 continue
-            scope = Coverage(coverage.library, {p.relative_to(coverage.library).as_posix(): h
-                                                for p, h in files.values()})
-            if scope.archive(path, inventory) and stamp == backup._stamp(path):
+            if coverage.same_album(path, inventory, files) and stamp == backup._stamp(path):
                 queue(path, 'superseded album ZIPs', stamp)
 
 

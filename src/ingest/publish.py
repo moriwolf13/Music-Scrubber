@@ -13,8 +13,46 @@ import sort
 import tag
 
 
-def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_batch_receipts=(),
-                    preserve_staged_backup=True):
+def finish_disc_and_genre_tags(service, plan, album, targets, working_folder):
+    """Respect the approved disc layout. Return writes and tracks assigned Unknown."""
+    writes = 0
+    full_disc_count = (plan.get("release_totals") or {}).get("disc_total")
+    if full_disc_count is None and plan.get("numbering_totals"):
+        counts = {data.get("disc_total") for data in plan["numbering_totals"].values()}
+        full_disc_count = next(iter(counts)) if len(counts) == 1 else None
+    for target in targets:
+        writes += tag.remove_uncertain_genre_on_copy(target, working_folder)
+        if full_disc_count == 1:
+            writes += tag.remove_single_disc_tags_on_copy(target, working_folder)
+    # Fill a missing genre after removing placeholder values.
+    genres = {target: tag.read_track_metadata(target)["genre"] for target in targets}
+    present_genres = [value for row in genres.values() for value in row
+                      if not tag.is_uncertain_genre(value)]
+    source_genre = None
+    if plan.get('provenance') == 'source_consistent':
+        # Coherent album classification may fill individual missing tags.
+        # A mixed-genre album retains all existing classifications.
+        groups = {tag._normalize_label(value) for value in present_genres}
+        if len(groups) == 1 and len(present_genres) >= 2:
+            source_genre = present_genres[0]
+        elif not present_genres:
+            artist_for_genre = (plan.get('_batch_common') or {}).get('album_artist')
+            if artist_for_genre and artist_for_genre != 'Various Artists':
+                source_genre = service._catalog_genre_hint(album, artist_for_genre)
+    unknown_genre_targets = set()
+    for target, values in genres.items():
+        if any(not tag.is_uncertain_genre(value) for value in values):
+            continue
+        if source_genre:
+            writes += tag.replace_reviewed_text_on_copy(target, working_folder,
+                                                       'genre', source_genre)
+        else:
+            writes += tag.set_unknown_genre_on_copy(target, working_folder)
+            unknown_genre_targets.add(target)
+    return writes, unknown_genre_targets
+
+
+def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_batch_receipts=()):
     from shutil import copy2
     from tempfile import TemporaryDirectory
     from media.streams import open_audio as File
@@ -318,43 +356,10 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
         for name in filled:
             terminal.album_stage(f"Filled missing cover: {name}")
 
-        # Disc count is determined by the selected full release or explicit
-        # user-approved local interpretation, never by counting source folders.
-        full_disc_count = (plan.get("release_totals") or {}).get("disc_total")
-        if full_disc_count is None and plan.get("numbering_totals"):
-            counts = {data.get("disc_total") for data in plan["numbering_totals"].values()}
-            full_disc_count = next(iter(counts)) if len(counts) == 1 else None
-        for target in copies.values():
-            writes += tag.remove_uncertain_genre_on_copy(target, working_folder)
-            if full_disc_count == 1:
-                writes += tag.remove_single_disc_tags_on_copy(target, working_folder)
-        # Final classification fallback, only AFTER cleaning legacy unknowns.
-        # An actual genre or catalog consensus always takes precedence.
-        # Unknown is a descriptive label, never identity/release evidence.
-        genres = {target: tag.read_track_metadata(target)["genre"] for target in copies.values()}
-        present_genres = [value for row in genres.values() for value in row
-                          if not tag.is_uncertain_genre(value)]
-        source_genre = None
-        if plan.get('provenance') == 'source_consistent':
-            # Coherent album classification may fill individual missing tags.
-            # A mixed-genre album retains all existing classifications.
-            groups = {tag._normalize_label(value) for value in present_genres}
-            if len(groups) == 1 and len(present_genres) >= 2:
-                source_genre = present_genres[0]
-            elif not present_genres:
-                artist_for_genre = (plan.get('_batch_common') or {}).get('album_artist')
-                if artist_for_genre and artist_for_genre != 'Various Artists':
-                    source_genre = service._catalog_genre_hint(album, artist_for_genre)
-        unknown_genre_targets = set()
-        for target, values in genres.items():
-            if any(not tag.is_uncertain_genre(value) for value in values):
-                continue
-            if source_genre:
-                writes += tag.replace_reviewed_text_on_copy(target, working_folder,
-                                                           'genre', source_genre)
-            else:
-                writes += tag.set_unknown_genre_on_copy(target, working_folder)
-                unknown_genre_targets.add(target)
+        changes, unknown_genre_targets = finish_disc_and_genre_tags(
+            service, plan, album, copies.values(), working_folder
+        )
+        writes += changes
         for source, expected in labels_by_source.items():
             service._verify_recording_tags(copies[source], expected)
         plan['_verified_changes'] = terminal.show_verified_changes(

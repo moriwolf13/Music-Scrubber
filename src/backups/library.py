@@ -80,6 +80,31 @@ def _compare_names(previous, current):
     return renamed, unmatched
 
 
+def _retagged_flacs(archive, previous, files, renamed, unmatched):
+    """Pair new names by identical FLAC frames when a tag edit changed the file hash."""
+    from media.streams import flac_digest
+    candidates = [name for name in unmatched if name.lower().endswith('.flac')]
+    if not candidates:
+        return []
+    used = {target for _, target in renamed}
+    new = defaultdict(deque)
+    for name in sorted(files.keys() - previous.keys() - used):
+        if name.lower().endswith('.flac'):
+            with files[name][0].open('rb') as stream:
+                checksum = flac_digest(stream)
+            if checksum:
+                new[checksum].append(name)
+    pairs = []
+    if new:
+        with zipfile.ZipFile(archive) as saved:
+            for name in candidates:
+                with saved.open(name) as stream:
+                    checksum = flac_digest(stream)
+                if new.get(checksum):
+                    pairs.append((name, new[checksum].popleft()))
+    return pairs
+
+
 def _retain_previous(root, path, previous, before, replacement):
     """Move a conflicting ZIP only after its replacement has passed readback."""
     folder = sort._safe_directory(root / RETAINED / path.parent.name, create=True)
@@ -142,7 +167,7 @@ def publish(root, artist, album, files, *, existing_only=False):
     raw = json.dumps(document, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
     expected = {**hashes, MANIFEST: hashlib.sha256(raw).hexdigest()}
     before = None
-    renamed, unmatched = [], []
+    renamed, unmatched, retagged = [], [], []
     kept = None
     if os.path.lexists(path):
         old, compressed, before = inspect_zip(path)
@@ -153,6 +178,9 @@ def publish(root, artist, album, files, *, existing_only=False):
                 raise RuntimeError('Library ZIP changed during verification.')
             return str(path), digest, expected
         renamed, unmatched = _compare_names(old, expected)
+        retagged = _retagged_flacs(path, old, files, renamed, unmatched)
+        matched = {source for source, _ in retagged}
+        unmatched = [name for name in unmatched if name not in matched]
     if existing_only:
         raise RuntimeError('The verified revision needs a current album backup. Retry backup / cleanup.')
     size = sum(p.stat().st_size for p, _ in files.values())
@@ -189,6 +217,8 @@ def publish(root, artist, album, files, *, existing_only=False):
         temporary.unlink(missing_ok=True)
     for source, target in renamed:
         print(f'  Identical bytes under a new name: {source} -> {target}', flush=True)
+    for source, target in retagged:
+        print(f'  Verified FLAC recording under a new name: {source} -> {target}', flush=True)
     if kept:
         print(f'  Previous ZIP kept for comparison: {kept}', flush=True)
         for name in unmatched:

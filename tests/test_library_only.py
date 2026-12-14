@@ -119,6 +119,31 @@ class LibraryBackups(WorkspaceCase):
         self.assertNotIn('--discard-history', out.getvalue())
         self.assertTrue(old.exists())
 
+    def test_renaming_and_retagging_preserves_one_zip(self):
+        from mutagen.flac import FLAC
+        song = make_audio(self.album / '01.flac', title='Old')
+        self.run_backup()
+        moved = song.rename(self.album / 'Title.flac')
+        handle = FLAC(moved)
+        handle['title'] = 'Title'
+        handle.save()
+        self.assertIn('Verified FLAC recording under a new name', self.run_backup())
+        self.assertEqual(list(self.backup.rglob('*.zip')), [self.path])
+        self.assertEqual(sort.zip_manifest(self.path)['Title.flac'], sort.file_checksum(moved).hex())
+
+    def test_previous_archive_purchase_choice_requires_a_fresh_decision(self):
+        import mixie_album_purchase as purchase
+        record = purchase.keep_library_record(self.stage / 'download.flac', 'a'*64, self.track, 'b'*64)
+        purchase.keep_library_choice(record, save=True)
+        previous = dict(record, version=1, choice='keep_library_archive_purchase')
+        path, = (self.script / '.mixie_state/purchase-choices').glob('*.json')
+        path.write_text(json.dumps(previous))
+        self.assertFalse(purchase.keep_library_choice(record))
+        with self.assertRaises(ValueError):
+            purchase.keep_library_choice(previous, save=True)
+        self.assertTrue(purchase.keep_library_choice(record, save=True))
+        self.assertTrue(purchase.keep_library_choice(record))
+
     def test_retirement_recognizes_retagged_flac_and_rejects_audio_change(self):
         real = make_audio(self.album / 'real.flac', title='Tune')
         self.run_backup()
@@ -195,6 +220,26 @@ class LibraryBackups(WorkspaceCase):
         self.assertEqual(output.count('No exact match in this album'), 1)
         retained, = (self.backup / backup.RETAINED).rglob('*.zip')
         self.assertEqual(len(sort.zip_manifest(retained)), 4)
+        with redirect_stdout(StringIO()) as output:
+            retire.retire()
+        self.assertNotIn('--discard-history', output.getvalue())
+        self.assertTrue(retained.is_file())
+
+    def test_retained_album_offered_only_when_the_same_album_covers_it(self):
+        extra = self.album / 'Second.flac'
+        extra.write_bytes(b'only copy')
+        self.run_backup()
+        extra.unlink()
+        self.run_backup()
+        old, = (self.backup / backup.RETAINED).rglob('*.zip')
+        (self.album / 'Renamed.flac').write_bytes(b'only copy')
+        self.run_backup()
+        token = self.preview()
+        self.assertTrue(old.exists())
+        retire.retire(token)
+        self.assertFalse(old.exists())
+        self.assertEqual(retire._readback(self.backup, self.library), sort.file_manifest(self.library))
+
 
     def test_conflict_preservation_rolls_back_on_failed_publication(self):
         self.run_backup()

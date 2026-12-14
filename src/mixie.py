@@ -1609,8 +1609,7 @@ def is_library_import_verified(issue, entries=None):
 def record_library_only_import(issue, receipt):
     """Persist a successful import immediately, before required album archiving.
 
-    Protected source backup already exists before test_album_plan commits audio;
-    completion here does NOT entitle staging/Inbox cleanup.
+    The staged source stays available until the finished album ZIP verifies.
     """
     if not isinstance(receipt, CommitReceipt) or not receipt:
         raise ValueError('Verified import requires a complete commit receipt.')
@@ -1671,7 +1670,7 @@ def test_album_plan(plan, album, commit=False, auto=False, *, same_batch_receipt
     """Verify a complete working copy and, when requested, publish the tagged album."""
     from ingest.publish import prepare_or_publish
     return prepare_or_publish(sys.modules[__name__], plan, album, commit, auto,
-        same_batch_receipts=same_batch_receipts, preserve_staged_backup=preserve_staged_backup)
+        same_batch_receipts=same_batch_receipts)
 
 # Identify the exact staged files belonging to a review
 class CommitReceipt(dict):
@@ -2360,7 +2359,7 @@ def keep_pending_purchase(album_name, filename, source_sha, library_relative):
         raise ValueError('The two tracks must share the credited title, artist, album and slot.')
     record = purchase.keep_library_record(source,source_sha,target,sort.file_checksum(target).hex())
     purchase.keep_library_choice(record,save=True)
-    print(f'Purchase choice saved for {filename}. Keep the current library audio and archive the purchased original on verified ingest.')
+    print(f'Purchase choice saved for {filename}. Keep the library copy. Verified ingest will remove the incoming copy without a backup.')
     return record
 
 
@@ -3156,9 +3155,11 @@ def _run_diagnostics():
 
 
 def _backup_library():
-    import backups.library as mixie_library_backup
+    from backups import library, retention
+    import mixie_config
+    policy = mixie_config.load()['backup_retention']
     _prepare_artist_archives()
-    return mixie_library_backup.backup_library()
+    retention.reconcile(library.backup_library(), policy)
 
 
 def main():
@@ -3176,11 +3177,8 @@ def main():
         with ingest_session():
             return retire(args[1] if args else None)
     if sys.argv[1:] == ['--backup-library']:
-        from backups.retention import reconcile
-        import mixie_config
         with ingest_session():
-            policy = mixie_config.load()['backup_retention']
-            return reconcile(_backup_library(), policy)
+            return _backup_library()
     if sys.argv[1:2] == ['--sync-preview']:
         from sync.cli import dry_run
         return dry_run(sys.modules[__name__], sys.argv[2:])

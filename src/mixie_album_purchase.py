@@ -113,7 +113,7 @@ def describe_comparison(comparison):
     if comparison['kind'] == 'identical':
         return 'Audio identical'
     if comparison['kind'] == 'owner_kept_library':
-        return 'Different audio. Owner chose the existing library copy and archival of the purchased original'
+        return 'Different audio. Keep the library copy and discard the incoming copy after verification'
     if comparison['kind'] == 'different':
         return 'Audio different'
     rate = comparison['rate']
@@ -384,7 +384,7 @@ def preserved(folder, before, committed, repairs):
 
 def keep_library_record(source, source_sha, target, target_sha):
     """Identify one purchased original and one incumbent library file by path and bytes."""
-    return {'version':1, 'choice':'keep_library_archive_purchase',
+    return {'version':2, 'choice':'keep_library_discard_purchase',
             'purchase':source.relative_to(Path(tag.staging_folder)).as_posix(), 'purchase_sha256':source_sha,
             'library':target.relative_to(Path(sort.music_library_folder)).as_posix(), 'library_sha256':target_sha}
 
@@ -393,16 +393,22 @@ def keep_library_choice(record, *, save=False):
     import json
     directory = sort._safe_directory(Path(tag.script_folder)/'.mixie_state'/'purchase-choices',
                                      create=save, missing_ok=not save)
-    # Repeating the installer command cannot silently authorize a changed library file.
+    # A choice made when MIXIE kept originals cannot authorize discarding one.
+    if record.get('version') != 2 or record.get('choice') != 'keep_library_discard_purchase':
+        raise ValueError('Review this recording again under the library-only backup policy.')
     identity = {k:record[k] for k in ('purchase','purchase_sha256','library')}
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     path = directory/(key+'.json')
     if path.is_symlink() or path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
         raise ValueError('Unsafe purchase-choice record.')
     if path.exists():
-        if json.loads(path.read_bytes()) != record:
+        saved = json.loads(path.read_bytes())
+        if saved == record:
+            return True
+        if saved != dict(record, version=1, choice='keep_library_archive_purchase'):
             raise ValueError('The saved purchase choice or the selected library copy has changed. Review both copies.')
-        return True
+        if not save:
+            return False
     if save:
         sort._atomic_json(path,record)
     return save

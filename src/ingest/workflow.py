@@ -373,13 +373,10 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
             if test_copies or commit or auto_ingest:
                 if auto_ingest:
                     with terminal.compact_operation(f"Verifying and importing {album['album']}", root=tag.script_folder):
-                        import mixie_archive_layout as layout
-                        options = {}
-                        if (service._import_first_enabled() and layout.active(archive.backup_folder)
-                                and (plan.get('source_manifest') or {}).get('provenance')):
-                            options['preserve_staged_backup'] = False
-                        receipt = service.test_album_plan(plan, album, commit=True, auto=True,
-                                                  same_batch_receipts=tuple(completed.values()), **options)
+                        receipt = service.test_album_plan(
+                            plan, album, commit=True, auto=True,
+                            same_batch_receipts=tuple(completed.values()),
+                        )
                 else:
                     receipt = service.test_album_plan(plan, album, commit=commit, auto=False)
 

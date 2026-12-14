@@ -4,14 +4,18 @@ Try whole-file SHA-256 first. For retagged FLACs, compare STREAMINFO and
 the entire encoded audio stream, ignoring only the other metadata blocks.
 No decoding, temporary audio files or title-based matches are involved.
 """
+from collections import Counter
 from pathlib import Path
 import zipfile
 
 import constants
 import sort
-
-
 from media.streams import flac_digest
+
+
+SIDECARS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp',
+            '.txt', '.md5', '.log', '.cue', '.m3u', '.m3u8',
+            '.nfo', '.pdf', '.lrc', '.json', '.ini', '.sfv'}
 
 
 class Coverage:
@@ -57,9 +61,7 @@ class Coverage:
                 tracks += 1
                 if not self._matches(name, digest, open_file):
                     missing.append(name)
-            elif suffix not in {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp',
-                                '.txt', '.md5', '.log', '.cue', '.m3u', '.m3u8',
-                                '.nfo', '.pdf', '.lrc', '.json', '.ini', '.sfv'}:
+            elif suffix not in SIDECARS:
                 # In particular, never silently skip an unsupported audio format
                 # or an archive nested inside a folder of otherwise known music.
                 missing.append(name)
@@ -70,11 +72,62 @@ class Coverage:
             return False
         return True
 
+    def same_album(self, path, inventory, files):
+        """One current copy can account for just one older track in an album."""
+        def audio_names(rows):
+            return [name for name in rows if Path(name).suffix.lower() in constants.music_file_types]
+
+        old, current = audio_names(inventory), audio_names(files)
+        if (not old or len(old) > len(current) or any(
+                name not in old and Path(name).suffix.lower() not in SIDECARS for name in inventory)):
+            return False
+        needed = Counter(inventory[name] for name in old)
+        remaining = []
+        for name in current:
+            source, digest = files[name]
+            if needed[digest]:
+                needed[digest] -= 1
+            else:
+                remaining.append(source)
+        if not any(needed.values()):
+            return True
+        available = Counter()
+        for source in remaining:
+            if source.suffix.lower() == '.flac':
+                with source.open('rb') as stream:
+                    available[flac_digest(stream)] += 1
+        with zipfile.ZipFile(path) as saved:
+            for name in old:
+                digest = inventory[name]
+                if not needed[digest]:
+                    continue
+                if not name.lower().endswith('.flac'):
+                    return False
+                with saved.open(name) as stream:
+                    key = flac_digest(stream)
+                if not key or not available[key]:
+                    print(f'Kept {path.name} · unmatched recording {name}')
+                    return False
+                available[key] -= 1
+                needed[digest] -= 1
+        return True
+
     def archive(self, path, inventory):
         with zipfile.ZipFile(path) as saved:
             return self.covered(path.name, inventory, saved.open)
 
     def directory(self, folder, inventory):
+        if len(inventory) == 1:
+            name, = inventory
+            if name.lower().endswith('.zip'):
+                import mixie_shared_originals as shared
+                try:
+                    with zipfile.ZipFile(folder / name) as saved:
+                        sort._zip_members(saved, enforce_limits=True, case_sensitive=True)
+                        return self.covered(name, shared._zip_hashes(saved), saved.open)
+                except (ValueError, zipfile.BadZipFile, NotImplementedError) as error:
+                    print(f'Kept staging ZIP {name}: {error}')
+                    return False
         return self.covered(folder.parent.name, inventory, lambda name: (folder / name).open('rb'))
 
     def original(self, path, description):
