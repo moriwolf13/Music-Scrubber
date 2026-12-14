@@ -47,6 +47,17 @@ class DesktopSync(WorkspaceCase):
             self.assertFalse(list(self.music.iterdir()))
             dlg.reject()
 
+    def test_h2_preset_and_disabled_device_backup(self):
+        self.window.sync.request()
+        dlg = self.window.sync.dialog
+        dlg.setup.h2()
+        opts = dlg.setup.options()
+        self.assertTrue(opts.replaygain and opts.external_cover)
+        self.assertEqual(opts.artwork, 'JPEG')
+        self.assertEqual(opts.device_backup, 'Disabled')
+        self.assertEqual(opts.backup_keep, 2)
+        dlg.reject()
+
     def test_interactive_selection_and_verified_transfer(self):
         import gui.sync as ui
         self.window.sync.request()

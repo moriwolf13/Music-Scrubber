@@ -21,6 +21,10 @@ PROTECTED = {'.rockbox', 'system volume information', '$recycle.bin', 'lost+foun
 GIB = 1024 ** 3
 
 
+BACKUP_FIELDS = dict(device_backup='Disabled', backup_root='', backup_include='',
+                     backup_exclude='', backup_keep=2)
+
+
 @dataclass(frozen=True)
 class Options:
     mode: str = 'Update'
@@ -38,6 +42,11 @@ class Options:
     full: bool = False  # Compatibility with the original profile format.
     verification: str = 'Standard'
     replaygain: bool = False
+    device_backup: str = 'Disabled'
+    backup_root: str = ''
+    backup_include: str = ''
+    backup_exclude: str = ''
+    backup_keep: int = 2
     discovery: str = 'Copy to Inbox'
     trash: str = ''
     empty_trash: bool = False
@@ -46,7 +55,11 @@ class Options:
         object.__setattr__(self, 'folders', tuple(self.folders))
         if self.full:
             object.__setattr__(self, 'verification', 'Deep')
-        if (self.verification not in VERIFICATION or self.mode not in MODES or self.filename not in config.FILENAME_FORMATS
+        if (self.device_backup not in ('Disabled', 'Manual', 'Automatic')
+                or type(self.backup_keep) is not int or not 2 <= self.backup_keep <= 20
+                or not all(isinstance(v, str) for v in
+                           (self.backup_root, self.backup_include, self.backup_exclude))
+                or self.verification not in VERIFICATION or self.mode not in MODES or self.filename not in config.FILENAME_FORMATS
                 or not 1 <= len(self.folders) <= 5 or set(self.folders) - set(LEVELS)
                 or self.album_format not in ('Album', 'Artist - Album', 'Year - Album')
                 or self.filename_artist not in LEVELS[:2]
@@ -233,7 +246,15 @@ def profile_options(data, name=''):
             legacy = layer.pop('full')
             layer.setdefault('verification', 'Deep' if legacy else 'Standard')
         values.update(layer)
-    return Options(**values)
+    # A global preference must never expand the scan beyond the Music folder.
+    return Options(**{**values, **BACKUP_FIELDS})
+
+
+def card_backup(card, mount):
+    fields = {k: card.get(k, default) for k, default in BACKUP_FIELDS.items()}
+    if fields['backup_root']:
+        fields['backup_root'] = str(mount / Path(fields['backup_root']).relative_to(card['mount']))
+    return fields
 
 
 def remember(data, name, device, options):
@@ -243,11 +264,12 @@ def remember(data, name, device, options):
     item = data['profiles'].setdefault(name, {'cards': {}})
     item['overrides'] = values
     # Trash approval belongs to this volume and folder alone.
-    for k in ('trash', 'empty_trash'):
+    for k in ('trash', 'empty_trash', *BACKUP_FIELDS):
         values.pop(k, None)
-    item['cards'][device.volume] = dict(folder=str(device.root.relative_to(device.mount)),
+    item['cards'][device.volume] = dict(device_key=device.key, folder=str(device.root.relative_to(device.mount)),
                                         mount=str(device.mount), player=device.player,
                                         trash=options.trash, empty_trash=options.empty_trash)
+    item['cards'][device.volume].update({k: getattr(options, k) for k in BACKUP_FIELDS})
     item['last'] = device.volume
     data['ignored'] = [x for x in data['ignored'] if x != device.volume]
 

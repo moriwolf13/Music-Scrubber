@@ -5,12 +5,14 @@ import sys
 
 import mixie_config
 from sync.planner import preview, DANGER, WRITES
-from sync.devices import identify, preferences, profile_options
+from sync.devices import card_backup, identify, preferences, profile_options
 from sync.transfer import apply
 from mixie_terminal import _safe
 
 
 def show(plan, selected):
+    if plan.options.device_backup == 'Automatic':
+        print(_safe(f'Before transferring, back up non-music files under {plan.options.backup_root}'))
     for warning in plan.warnings:
         print(_safe(warning))
     for i, row in enumerate(plan.actions):
@@ -33,7 +35,7 @@ def prepare(service, path, profile='', overrides=None):
         trash = card['trash']
         if trash:
             trash = str(device.mount / Path(trash).relative_to(card['mount']))
-        opts = replace(opts, trash=trash, empty_trash=card['empty_trash'])
+        opts = replace(opts, trash=trash, empty_trash=card['empty_trash'], **card_backup(card, device.mount))
     with service.ingest_session():
         return preview(device.root, replace(opts, **(overrides or {})))
 

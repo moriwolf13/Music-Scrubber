@@ -52,6 +52,7 @@ class Report:
     written: int = 0
     recovered: int = 0
     free: int | None = None
+    backup: str = ""
     conflicts: int = 0
     warnings: list = field(default_factory=list)
 
@@ -64,6 +65,7 @@ class Report:
             f'{sum(len(a) for a in self.discovered.values())} tracks copied to Inbox',
             f'{self.free:,} bytes free' if self.free is not None else 'Device unavailable',
             f'{self.conflicts} conflicts preserved',
+            *([self.backup] if self.backup else []),
             *['Warning   ' + text for text in self.warnings],
             *['Failed   ' + text for text in self.errors], *self.done])
 
@@ -263,6 +265,10 @@ def _apply(plan, indices, exclusions, control, progress):
     gains = Measurements()
     device = plan.device
     opts = plan.options
+    if opts.device_backup == 'Automatic':
+        from sync.snapshots import backup
+        report.backup = backup(device, opts, control.check, progress)
+        _validate(plan, indices, True)
     state = dict(plan.prior['files'])
     state.update(plan.known)
     blocked = plan.excluded | plan.missing if exclusions is None else set(exclusions)

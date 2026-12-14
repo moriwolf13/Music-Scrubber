@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 import mixie_config as config
 import sync.planner as engine
 from sync.planner import DANGER, WRITES
-from sync.devices import (LEVELS, MODES, VERIFICATION, Options, eject, identify, preferences,
+from sync.devices import (BACKUP_FIELDS, card_backup, LEVELS, MODES, VERIFICATION, Options, eject, identify, preferences,
                                 profile_options, remember, removable, write_state)
 from sync.files import roots
 from sync.transfer import Cancelled, Control, apply
@@ -156,6 +156,9 @@ class Setup(QWidget):
         field(storage, 'Trash cleanup', 'empty_trash', QCheckBox('Include emptying the entire folder in preview'))
         storage.addRow(label('Permanent removal requires confirmation. Only the selected Music folder is scanned for tracks.',
                              'muted', True))
+        from gui.cards import Cards
+        self.cards = Cards(parent, self)
+        self.tabs.addTab(scroll(self.cards), 'Device backup')
         work = form('Workstation')
         self.busy = choice(['Ask', 'Queue', 'Block'])
         self.busy.setCurrentText(data['busy'])
@@ -223,7 +226,7 @@ class Setup(QWidget):
             params[key] = value
         params['folders'] = tuple(c.currentText() for c in self.levels if c.currentText() != 'None') or ('None',)
         params['trash'] = self.trash.text().strip()
-        return Options(**params)
+        return Options(**params, **self.cards.values())
 
     def load(self, index=0, device=None):
         name = self.profile.itemText(index) if index else ''
@@ -246,8 +249,9 @@ class Setup(QWidget):
             trash = card['trash']
             if trash and mount != Path(card['mount']):
                 trash = str(mount / Path(trash).relative_to(card['mount']))
-            options = replace(options, trash=trash, empty_trash=card['empty_trash'])
+            options = replace(options, trash=trash, empty_trash=card['empty_trash'], **card_backup(card, mount))
             self.trash.setText(trash)
+        self.cards.load(options)
         for i, control in enumerate(self.levels):
             control.setCurrentText(options.folders[i] if i < len(options.folders) else 'None')
         for key, widget in self.form.items():
@@ -272,9 +276,10 @@ class Setup(QWidget):
             if (volume != dev.volume or card['folder'] != str(dev.root.relative_to(dev.mount))
                     or dev.player != card['player']):
                 if not ask(self, 'Different storage', f'Use these preferences once on {path}? '
-                           'Trash cleanup will be disabled. Save a profile to remember this storage.'):
+                           'Trash cleanup and device backups will be disabled. Save a profile to remember this storage.'):
                     return None
                 self.trash.clear()
+                self.cards.load()
                 self.form['empty_trash'].setChecked(False)
         return dev, self.options()
 
@@ -300,6 +305,9 @@ class Setup(QWidget):
             opts = self.options()
             path = config.parse_dropped_path(self.path.text())
             dev = roots(path, opts)[2]
+            if opts.device_backup != 'Disabled':
+                from sync.snapshots import source
+                source(dev, opts)
             if name in self.data['profiles'] and not ask(self, 'Save profile', f'Update {name} for {dev.root}?'):
                 return
             remember(self.data, name, dev, opts)
@@ -312,7 +320,7 @@ class Setup(QWidget):
 
     def save_defaults(self):
         try:
-            self.data['defaults'] = asdict(replace(self.options(), empty_trash=False, trash=''))
+            self.data['defaults'] = asdict(replace(self.options(), empty_trash=False, trash='', **BACKUP_FIELDS))
             self.save()
             QMessageBox.information(self, 'Sync', 'Saved defaults. Trash approval stays with the device.')
         except (ValueError, OSError) as exc:
@@ -663,13 +671,16 @@ class SyncDialog(QWidget):
         selected = self.review.selection()
         choices = [self.plan.actions[i] for i in selected]
         danger = Counter(a.kind for a in choices if a.kind in DANGER)
+        backup = ''
+        if self.plan.options.device_backup == 'Automatic':
+            backup = f'First back up non-music files from {self.plan.options.backup_root}.\n'
         if danger:
             text = ', '.join(f'{k} × {n}' for k, n in danger.items())
             if 'Trash' in danger:
                 text += f'\nPermanently empty all contents of {self.plan.trash.root}.'
-            if not ask(self, 'Confirm permanent changes', f'{self.plan.device.root}\n{text}\nContinue?'):
+            if not ask(self, 'Confirm permanent changes', backup + f'{self.plan.device.root}\n{text}\nContinue?'):
                 return
-        elif not ask(self, 'Confirm sync', f'Apply {len(choices)} operations and save the inventory for {self.plan.device.root}?'):
+        elif not ask(self, 'Confirm sync', backup + f'Apply {len(choices)} operations and save the inventory for {self.plan.device.root}?'):
             return
         exclusions = set(self.review.blocked)
         self.start(lambda progress: apply(self.plan, selected, confirmed=True, exclusions=exclusions,

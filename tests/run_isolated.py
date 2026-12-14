@@ -21,6 +21,7 @@ SOURCE_FILES = (
     "backups/singles.py",
     "constants.py",
     "gui/__init__.py",
+    "gui/cards.py",
     "gui/ingest.py",
     "gui/progress.py",
     "gui/review.py",
@@ -90,6 +91,7 @@ SOURCE_FILES = (
     "sync/loudness.py",
     "sync/music.py",
     "sync/planner.py",
+    "sync/snapshots.py",
     "sync/transfer.py",
     "tag.py",
 )

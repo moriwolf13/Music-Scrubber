@@ -23,10 +23,12 @@ def protected(name):
     return folded(name) in PROTECTED or TRASH.fullmatch(name) or name.lower().startswith('.mixie')
 
 
-def relative(value, *, trash=False):
+def relative(value, *, trash=False, recovery=False):
     value = Path(value)
     if (value.is_absolute() or not value.parts or '..' in value.parts
-            or any(folded(p) in PROTECTED or (not trash and protected(p)) for p in value.parts)):
+            or any((folded(p) in PROTECTED or (not trash and protected(p)))
+                   and not (recovery and i == 0 and folded(p) == '.rockbox')
+                   for i, p in enumerate(value.parts))):
         raise ValueError(f'Unsafe relative path: {value}')
     return value
 
@@ -124,9 +126,9 @@ def mount_id(fd):
 
 
 @contextmanager
-def parent_fd(device, rel, *, create=False, trash=False, created=None):
+def parent_fd(device, rel, *, create=False, trash=False, created=None, recovery=False):
     """Anchor mutations to the approved directory, even if its pathname is reused."""
-    rel = relative(rel, trash=trash)
+    rel = relative(rel, trash=trash, recovery=recovery)
     device.verify()
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
     fd = os.open(device.root, flags)
