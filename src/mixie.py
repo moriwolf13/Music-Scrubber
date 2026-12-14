@@ -2518,6 +2518,11 @@ def _validate_library_only_entry(entry, issue, manifest):
         if not logical.is_relative_to(library) or '..' in logical.parts:
             raise RuntimeError('Library receipt crosses its root.')
         path = historical(logical)
+        if not os.path.lexists(path) and len(logical.relative_to(library).parts) >= 3:
+            from backups.singles import verified_members
+            album = library.joinpath(*logical.relative_to(library).parts[:2])
+            if verified_members(album).get(logical.relative_to(album).as_posix()) == expected:
+                continue
         # Reject links at any destination component, even if a parent symlink
         # happens to resolve back inside the Music Library tree.
         current_parent = path.parent

@@ -126,6 +126,10 @@ def _old_source(folder, coverage):
 def _old_albums(root, albums, pins, coverage, queue):
     # Legacy versions and retained ZIPs may contain music that is no longer
     # present. Current or missing albums are handled by retention, never here.
+    single_pins = set()
+    for record in layout._files(layout.state(root).parent / 'single-receipts'):
+        if record.suffix == '.json':
+            single_pins.update(layout.read(record)['tracks'])
     for name in ('Library', backup.RETAINED):
         for path in layout._files(root / name):
             if (path.suffix != '.zip' or path.name in pins or
@@ -145,6 +149,8 @@ def _old_albums(root, albums, pins, coverage, queue):
                 inventory, _, stamp = backup.inspect_zip(path, retained=True)
                 with zipfile.ZipFile(path) as saved:
                     stem = json.loads(saved.read(backup.MANIFEST))['album']
+            if inventory[backup.MANIFEST] in single_pins:
+                continue
             files = albums.get((artist, stem))
             if not files:
                 continue
@@ -174,6 +180,12 @@ def retire(token=None):
                 raise ValueError('Archive cleanup overlaps a live music folder.')
     old = _id(state)
     backup.report_retained(root)
+    for tree in (root.parent / '.mixie_state' / 'superseded-singles',
+                 library / '.mixie-pending-superseded-singles'):
+        if tree.exists():
+            held = sum(p.stat().st_size for p in layout._files(tree))
+            print(f'Protected previous single records and files: {tree} ({held / 1024**3:.2f} GiB)')
+
     print('Checking current Music Library and reading back the album ZIPs…', flush=True)
     existing_zips = _files(root / 'Library')
     hashes = _readback(root, library)
@@ -198,6 +210,10 @@ def retire(token=None):
                 continue
             doc = session / 'session.json'
             data = layout.read(doc)
+            parked = session / 'trees'
+            if parked.exists():
+                amount = sum(p.stat().st_size for p in layout._files(parked))
+                print(f'Protected parked retest folders: {parked} ({amount / 1024**3:.2f} GiB)')
             if data.get('library_only'):
                 continue
             if data.get('session') != session.name or data.get('state') not in ('ready', 'restored'):
@@ -254,6 +270,8 @@ def retire(token=None):
         for path in before:
             queue(path, 'staging snapshots', before[path])
     if not stamps:
+        if token:
+            raise RuntimeError('Preview changed. No deletions. Preview again.')
         print('No eligible legacy backups. Active references and unknown files were retained.')
         return
     records = sorted((str(path), stamp) for path, stamp in stamps.items())

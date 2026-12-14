@@ -7,8 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
-import tempfile
+import zipfile
 import subprocess
 import unicodedata
 
@@ -219,11 +218,6 @@ def _track_store(store,relative):
     return store/'tracks'/key
 
 
-def _target_proof(path,owner):
-    return dict(audio=str(path), audio_sha256=sort.file_checksum(path).hex(),
-                owner=str(owner), owner_sha256=sort.file_checksum(owner).hex())
-
-
 def _check_owner(proof,album,held,root):
     audio,owner = Path(proof['audio']),Path(proof['owner'])
     if (not owner.is_relative_to(root) or '..' in owner.parts or owner.is_relative_to(album)
@@ -273,77 +267,6 @@ def historical(path):
     return held/leaf
 
 
-def _retire_tracks(folder,tracks,matched):
-    store = _retirement(folder)
-    sort._safe_directory(store,create=True)
-    # A single with unique B-sides or mixes stays browsable with its artwork.
-    if len(matched)<len(tracks):
-        for path,owner in matched.items():
-            relative = path.relative_to(folder)
-            one = _track_store(store,relative)
-            held = one/'files'/relative
-            sort._safe_directory(held.parent,create=True)
-            if os.path.lexists(held):
-                readback = json.loads((one/'owner.json').read_bytes())
-                if (readback.get('album')==str(folder) and readback.get('tracks')
-                        and readback['tracks'][0].get('audio')==str(path)):
-                    _check_owner(readback['tracks'][0],folder,one/'files',Path(sort.music_library_folder))
-                    if not held.is_symlink() and sort.file_checksum(held)==sort.file_checksum(path) and same_audio(path,owner):
-                        path.unlink()
-                        sort._sync_directory(path.parent)
-                continue
-            proof = _target_proof(path,owner)
-            if not same_audio(path,owner):
-                continue
-            sort._atomic_json(one/'owner.json',dict(album=str(folder),tracks=[proof]))
-            if (sort.file_checksum(path).hex()!=proof['audio_sha256'] or
-                    sort.file_checksum(owner).hex()!=proof['owner_sha256']):
-                continue
-            path.rename(held)
-            sort._sync_directory(path.parent)
-            sort._sync_directory(held.parent)
-            print(f'Kept {owner.relative_to(sort.music_library_folder)}. Removed the duplicate track from {folder.name}.')
-        return
-    held = store/'files'
-    if os.path.lexists(held):
-        record = json.loads((store/'owner.json').read_bytes())
-        if record.get('album')!=str(folder):
-            return
-        for proof in record.get('tracks') or [record]:
-            _check_owner(proof,folder,held,Path(sort.music_library_folder))
-        if sort.file_manifest(folder)==sort.file_manifest(held):
-            # Redelivery of the identical previously parked working folder.
-            # Keep its original receipt and one recoverable copy of every file.
-            temporary = Path(tempfile.mkdtemp(dir=store,prefix='reappeared-'))
-            retired = temporary/'files'
-            folder.rename(retired)
-            try:
-                if sort.file_manifest(retired)!=sort.file_manifest(held):
-                    raise ValueError('Standalone single changed during retirement.')
-            except BaseException:
-                if not os.path.lexists(folder):
-                    retired.rename(folder)
-                raise
-            sort._sync_directory(folder.parent)
-            shutil.rmtree(temporary)
-        return
-    snapshot = sort.file_manifest(folder)
-    expected = {folder/leaf for leaf in snapshot if Path(leaf).suffix.casefold() in constants.music_file_types}
-    if expected!=set(matched):
-        return
-    proofs = [_target_proof(path,owner) for path,owner in matched.items()]
-    if not all(same_audio(path,owner) for path,owner in matched.items()):
-        return
-    sort._atomic_json(store/'owner.json',dict(album=str(folder),tracks=proofs))
-    if (sort.file_manifest(folder)!=snapshot or
-            any(sort.file_checksum(Path(p['owner'])).hex()!=p['owner_sha256'] for p in proofs)):
-        return
-    folder.rename(held)
-    sort._sync_directory(folder.parent)
-    sort._sync_directory(store)
-    print(f'All recordings from {folder.name} are present on albums. Removed the standalone single from the Music Library.')
-
-
 def consolidate_library(active_folders=None):
     if active_folders is not None and not active_folders:
         return
@@ -366,8 +289,9 @@ def consolidate_library(active_folders=None):
                 if candidates:
                     matches[path]=min(candidates)[1]
             if matches:
-                _retire_tracks(folder,tracks,matches)
-        except (ValueError,OSError,RuntimeError,MutagenError) as error:
+                from backups.singles import consolidate
+                consolidate(folder, tracks, matches, same_audio)
+        except (ValueError,OSError,RuntimeError,MutagenError,zipfile.BadZipFile) as error:
             print(f'Single consolidation deferred for {folder.name}: {error}')
 
 

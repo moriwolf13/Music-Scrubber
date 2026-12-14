@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 
 SOURCE_FILES = (
-    "backups/__init__.py", "backups/coverage.py", "backups/retention.py",
+    "backups/__init__.py", "backups/coverage.py", "backups/retention.py", "backups/singles.py",
     "mixie_sync.py", "mixie_sync_devices.py", "mixie_sync_files.py", "mixie_sync_music.py",
     "mixie_sync_transfer.py", "mixie_sync_cli.py", "mixie_qt_sync.py",
     "mixie_live_staging.py",

@@ -63,6 +63,8 @@ def _restore(library, source, inventory, stamp):
 
 def _candidates(root, library, previous, live, state):
     pins = json.dumps(state, ensure_ascii=False)
+    single_albums = {layout.read(p)['album'] for p in
+                     layout._files(layout.state(root).parent / 'single-receipts') if p.suffix == '.json'}
     for path in sorted(layout._files(root / 'Library')):
         artist, album = path.parent.name, path.stem
         key = f'{artist}/{album}'
@@ -70,7 +72,8 @@ def _candidates(root, library, previous, live, state):
                 or key not in previous or key in live or artist == backup.EXTRAS
                 or not all(sort._safe_name(part) for part in (artist, album))):
             continue
-        if os.path.lexists(library / key) or json.dumps(str(path), ensure_ascii=False) in pins:
+        if (str(library / key) in single_albums or os.path.lexists(library / key)
+                or json.dumps(str(path), ensure_ascii=False) in pins):
             print(f'Kept {key} · existing folder or receipt dependency')
             continue
         sort._safe_directory(library / artist, missing_ok=True)

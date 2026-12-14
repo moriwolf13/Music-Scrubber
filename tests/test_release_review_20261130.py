@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+from backups.singles import verified_members
 import mixie
 import mixie_finalizer as final
 import mixie_manual_edition as editions
@@ -67,13 +68,15 @@ class CrossRelease(previous.StagingIngest):
         old=sort.file_manifest(single)
         owners.consolidate_library()
         self.assertFalse(single.exists(),self.log.getvalue())
-        self.assertEqual(sort.file_manifest(owners.historical(single)),old)
-        self.assertTrue(owners.historical(sp).is_file())
+        self.assertEqual(verified_members(single), old)
+        self.assertFalse(list((self.script / '.mixie_state').rglob('*.flac')))
+        self.assertFalse(list((self.library / '.mixie-pending-superseded-singles').rglob('*')))
+        self.assertTrue((self.backup / 'Library/Artist/Tune (Single).zip').is_file())
         self.assertTrue(ap.is_file())
         owners.consolidate_library()
         ap.unlink()
         with self.assertRaises(ValueError):
-            owners.historical(sp)
+            verified_members(single)
 
     def test_single_first_then_album_preserves_old_archive_verification(self):
         self.release('s','Tune (Single)','Artist',['Tune'])
@@ -129,6 +132,7 @@ class CrossRelease(previous.StagingIngest):
         first, = final._state()['finalized'].values()
         single_folder = next((self.library/'Artist').iterdir())
         old_tracks = list(single_folder.glob('*.flac'))
+        prior = {p: p.read_bytes() for p in old_tracks}
         self.assertEqual(2,len(old_tracks), self.log.getvalue())
         self.release('album','Full','Artist',['Tune','Second'])
         self.song('LP','album-a.flac','Full','Artist','Tune','album-1','1/2')
@@ -140,9 +144,9 @@ class CrossRelease(previous.StagingIngest):
         for row in final._state()['finalized'].values():
             final._validate_archives(row)
         a = next(p for p in old_tracks if not p.exists())
-        preserved = owners.historical(a)
-        self.assertTrue(preserved.is_file())
-        a.write_bytes(preserved.read_bytes())
+        self.assertIn(a.name, verified_members(single_folder))
+        self.assertFalse(list((self.script / '.mixie_state').rglob('*.flac')))
+        a.write_bytes(prior[a])
         owners.consolidate_library()
         self.assertFalse(a.exists())
         final._validate_archives(first)

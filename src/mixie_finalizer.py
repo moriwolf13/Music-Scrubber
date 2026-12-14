@@ -126,7 +126,7 @@ def _proof_path(path):
     return historical(live_path(path))
 
 
-def _relative_output(receipt):
+def _relative_output(receipt, retired=None):
     """Find the exact Artist/Album root from receipt audio, not download names."""
     root = sort._safe_directory(sort.music_library_folder)
     tracks = []
@@ -135,7 +135,8 @@ def _relative_output(receipt):
         if not isinstance(target, str):
             raise RuntimeError('Incomplete verified import mapping.')
         path = Path(target).absolute()
-        if _proof_path(path).is_symlink() or not _proof_path(path).is_file() or not path.is_relative_to(root):
+        if (_proof_path(path).is_symlink() or not path.is_relative_to(root)
+                or (not _proof_path(path).is_file() and path not in (retired or {}))):
             raise RuntimeError('Verified import is no longer present under Music Library.')
         rel = path.relative_to(root)
         if len(rel.parts) < 3 or not all(_safe_filename(value) for value in rel.parts[:2]):
@@ -144,7 +145,7 @@ def _relative_output(receipt):
     if not tracks or len(set(tracks)) != 1:
         raise RuntimeError('Import receipt has inconsistent Artist/Album destinations.')
     artist, album = tracks[0]
-    album_root = sort._safe_directory(_proof_path(root / artist / album))
+    album_root = sort._safe_directory(_proof_path(root / artist / album), missing_ok=bool(retired))
     for target in receipt['receipt']:
         path = Path(target).absolute()
         if not path.is_relative_to(root / artist / album) or _proof_path(path).is_symlink():
@@ -501,6 +502,11 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
         shared = isinstance(originals, dict) and 'format' in originals
         if shared:
             _validate_shared_originals(row, batch)
+        from backups.singles import verified_members
+        retired = {}
+        if row.get('library_root'):
+            album = live_path(row['library_root'])
+            retired = {album / name: digest for name, digest in verified_members(album).items()}
         refreshed = None
         accepted = {}
         archives = (('library', 'Library'),) if shared else (
@@ -533,6 +539,8 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
                 inventory, compressed, _ = mixie_library_backup.inspect_zip(path)
                 accepted = _verified_revisions(row)
                 effective = {**row['library_hashes'], **accepted}
+                if retired:
+                    effective = {n: h for n, h in effective.items() if retired.get(album / n) != h}
                 if (not compressed or
                         {k: v for k, v in record['entries'].items() if k != MANIFEST_NAME} != row['library_hashes']
                         or not effective.items() <= inventory.items()):
@@ -541,8 +549,10 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
         revised_files = {}
         if row.get('library_root') is not None:
             original_root = live_path(row['library_root'])
-            library_root = sort._safe_directory(_proof_path(row['library_root']))
-            current = sort.file_manifest(library_root)
+            library_root = sort._safe_directory(_proof_path(row['library_root']), missing_ok=bool(retired))
+            current = sort.file_manifest(library_root) if library_root.exists() else {}
+            current.update({p.relative_to(album).as_posix(): h for p, h in retired.items()
+                            if p.relative_to(album).as_posix() in row['library_hashes']})
             for name in row['library_hashes'].keys()-current.keys():
                 leaf = Path(name)
                 if leaf.is_absolute() or '..' in leaf.parts:
@@ -572,6 +582,8 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
                     refreshed = {**row['library'], 'entries': _zip_inventory(Path(row['library']['path']))}
         for target, digest in row['receipt'].items():
             path = _proof_path(target)
+            if path in retired and retired[path] == digest:
+                continue
             sort._safe_directory(path.parent)
             if (not path.is_absolute() or '..' in path.parts
                     or not Path(target).is_relative_to(sort._safe_directory(sort.music_library_folder))
@@ -582,9 +594,11 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
                 raise RuntimeError('Finalized import mapping differs from its archive receipt.')
             if row['library'].get('scope') != 'library_snapshot':
                 library_desc = _archive_descriptor(refreshed or row['library'], 'corrected_library')
-                artist, album, library_root = _relative_output(row['import_receipt'])
+                artist, album, library_root = _relative_output(row['import_receipt'], retired)
+                covered = {p.relative_to(library_root).as_posix(): h for p, h in retired.items()}
+                covered.update(library_desc['sha256'])
                 if (library_root != _proof_path(row['library_root'])
-                        or not {**row['library_hashes'], **accepted}.items() <= library_desc['sha256'].items()
+                        or not {**row['library_hashes'], **accepted}.items() <= covered.items()
                         or library_desc.get('artist') != artist or library_desc.get('album') != album):
                     raise RuntimeError('Finalized Library ZIP differs from its import receipt.')
             if not shared:
