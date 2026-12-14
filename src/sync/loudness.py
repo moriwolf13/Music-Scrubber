@@ -75,7 +75,7 @@ class Measurements:
         if not (isinstance(result, list) and len(result) == 2 and
                 all(isinstance(n, (int, float)) and math.isfinite(n) for n in result)
                 and -150 <= result[0] <= 60 and 0 <= result[1] <= 100):
-            progress('Measuring loudness', 0, 1, path.name)
+            progress('Measuring loudness', 0, 0, path.name)
             result = list(measure(path, control.check))
             self.entries[sha] = result
             self.dirty += 1

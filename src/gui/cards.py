@@ -22,7 +22,7 @@ class Cards(QWidget):
         self.keep = QSpinBox()
         self.keep.setRange(2, 20)
         form.addRow('Device backup', row(self.mode, button('Back up now', self.backup), None))
-        form.addRow('Backup folder on card', row(self.root, button('Browse…', lambda: setup.browse(self.root))))
+        form.addRow('Card folder to back up', row(self.root, button('Browse…', lambda: setup.browse(self.root))))
         form.addRow('Backups to keep', self.keep)
         form.addRow(label('Automatic runs before Sync writes. Choose paths relative to the card, one per line. '
                           'Music and trash are skipped. Save the profile to remember this card.', 'muted', True))

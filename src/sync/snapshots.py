@@ -70,11 +70,12 @@ def ignored(name, music):
     path = Path(name)
     if any(folded(k) in JUNK for k in path.parts) or path.suffix.lower() in {'.tmp', '.part'}:
         return True
-    # Rockbox voice prompts, themes and icons are part of the player installation.
-    if folded(path.parts[0]) == '.rockbox':
-        return False
-    return (path.suffix.lower() in MUSIC or
-            (path.is_relative_to(music) and folded(path.name) == 'cover.jpg'))
+    # Keep Rockbox voice prompts, themes and icons. A music file stays
+    # outside the snapshot even when someone placed it under .rockbox.
+    if path.suffix.lower() in MUSIC:
+        return True
+    return (folded(path.parts[0]) != '.rockbox' and path.is_relative_to(music)
+            and folded(path.name) == 'cover.jpg')
 
 
 def inventory(device, music, options, check):

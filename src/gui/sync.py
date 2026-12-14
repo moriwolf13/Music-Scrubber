@@ -72,7 +72,7 @@ class Task(QThread):
 
     def progress(self, phase, index, total, text):
         now = time.monotonic()
-        if phase == 'Batch' or index == total or now - self.last > .055:
+        if phase in ('Batch', 'Measuring loudness') or index == total or now - self.last > .055:
             self.update.emit(phase, index, total, text)
             self.last = now
 
@@ -689,6 +689,8 @@ class SyncDialog(QWidget):
     def completed(self, report):
         self.heading.setText('Sync report · ' + report.text().splitlines()[0])
         self.report = report
+        if report.backup:
+            self.setup.cards.refresh()
         self.stack.setCurrentIndex(3)
         self.status.setText(str(self.plan.device.root))
         extra = [f'{a.kind}   {a.target}   {a.reason}' for a in self.plan.actions if a.kind not in WRITES]

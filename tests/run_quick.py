@@ -5,7 +5,8 @@ import sys
 
 # High-signal tests from distinct subsystems. Full suite remains unchanged.
 QUICK_MODULES = (
-    "test_sync", "test_sync_desktop",
+    "test_sync", "test_sync_desktop", "test_sync_upgrade", "test_device_backup",
+    "test_backup_migration",
     "test_offline_staging", "test_archive_repair",
     "test_auto_ingest_finish",
     "test_delivery_organization",

@@ -22,6 +22,7 @@ class CardBackup(WorkspaceCase):
         (self.music/'cover.jpg').write_bytes(b'cover')
         (self.music/'set.m3u8').write_text('song.flac')
         (self.card/'.trash/old').write_bytes(b'trash')
+        (self.card/'.rockbox/accidental.mp3').write_bytes(b'music')
         self.cfg = self.card/'.rockbox/config.cfg'
         self.cfg.write_bytes(b'settings')
 
