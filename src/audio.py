@@ -6,8 +6,8 @@ import lookup
 import tag
 import json
 import os
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from providers import acoustid
+from urllib.request import urlopen
 from urllib.error import URLError
 import sys
 import time
@@ -135,20 +135,7 @@ def inspect_audio(path):
 @mixie_events.provider_activity('AcoustID')
 def identify_audio(fingerprint, api_key):
     fingerprint = _validated_fingerprint(fingerprint)
-    if not isinstance(api_key, str) or not api_key.strip():
-        raise ValueError("An AcoustID application key is required.")
-    data = urlencode({
-        "client": api_key,
-        "duration": round(fingerprint["duration"]),
-        "fingerprint": fingerprint["fingerprint"],
-        "meta": "recordings",
-        "format": "json"
-    }).encode("utf-8")
-    request = Request(
-        "https://api.acoustid.org/v2/lookup",
-        data=data,
-        headers={"User-Agent": "MIXIE/0.1"}
-    )
+    request = acoustid.request_for(fingerprint, api_key)
     global _last_acoustid_request
     with _acoustid_lock:
         now = time.monotonic()
@@ -157,17 +144,8 @@ def identify_audio(fingerprint, api_key):
             if delay:
                 time.sleep(delay)
         _last_acoustid_request = time.monotonic()
-    with urlopen(request, timeout=LOOKUP_TIMEOUT) as response:
-        data = response.read(MAX_PROVIDER_BYTES + 1)
-    if len(data) > MAX_PROVIDER_BYTES:
-        raise ValueError("AcoustID response exceeds 2 MB.")
-    results = json.loads(data)
-    if not isinstance(results, dict) or results.get("status") != "ok":
-        raise ValueError("AcoustID lookup failed or returned malformed data.")
-    matches = results.get("results", [])
-    if not isinstance(matches, list):
-        raise ValueError("AcoustID results must be a list.")
-    return matches
+    return acoustid.results(request, urlopen, LOOKUP_TIMEOUT, MAX_PROVIDER_BYTES)
+
 
 def _evidence_error(stage, error, *, recording_id=None, code="provider_error"):
     return lookup.provider_error_evidence(stage, error, recording_id=recording_id, code=code)

@@ -1,3 +1,4 @@
+from providers import musicbrainz, covers
 import mixie_versions
 import musicbrainzngs
 import mixie_events
@@ -5,7 +6,7 @@ import re
 import tag
 from collections import Counter, defaultdict
 import json
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 from urllib.error import HTTPError, URLError
 from functools import lru_cache, wraps
 from copy import deepcopy
@@ -14,14 +15,11 @@ from threading import RLock
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
-from http.client import HTTPException
 from itertools import count
 import math
 import os
 import sys
 import time
-from xml.parsers.expat import ExpatError
 
 # Identify MIXIE when contacting MusicBrainz
 musicbrainzngs.set_useragent("MIXIE", "0.1")
@@ -104,80 +102,6 @@ def musicbrainz_album():
         _album_requests.reset(token)
 
 
-def _musicbrainz_category(provider, options):
-    name = getattr(provider, "__name__", "")
-    fixed = {"get_recording_by_id": "recording_hydration", "browse_releases": "membership_browse",
-             "search_recordings": "recording_search", "search_releases": "release_search"}
-    if name in fixed:
-        return fixed[name]
-    if name == "get_release_by_id":
-        includes = options.get("includes", [])
-        if "recordings" in includes:
-            return "release_tracklist"
-        return "release_metadata" if "artists" in includes else "release_type"
-    return "other"
-
-
-def _exception_chain(error):
-    pending, seen, result = [error], set(), []
-    while pending:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        result.append(current)
-        for name in ("cause", "__cause__", "reason"):
-            nested = getattr(current, name, None)
-            if isinstance(nested, BaseException):
-                pending.append(nested)
-    return result
-
-
-def _retry_after(error):
-    for current in _exception_chain(error):
-        headers = getattr(current, "headers", None)
-        value = headers.get("Retry-After") if isinstance(current, HTTPError) and headers is not None else None
-        if not isinstance(value, str):
-            continue
-        try:
-            delay = float(value)
-        except (ValueError, OverflowError):
-            try:
-                date = parsedate_to_datetime(value)
-                if date.tzinfo is None:
-                    date = date.replace(tzinfo=timezone.utc)
-                delay = date.timestamp() - time.time()
-            except (ValueError, TypeError, OverflowError):
-                continue
-        if math.isfinite(delay) and delay >= 0:
-            return delay
-    return None
-
-
-def _musicbrainz_failure(error):
-    chain = _exception_chain(error)
-    status = next((current.code for current in chain if isinstance(current, HTTPError)
-                   and type(current.code) is int), None)
-    if status is None:
-        status = next((current.http_status for current in chain
-                       if type(getattr(current, "http_status", None)) is int), None)
-    if isinstance(error, (ValueError, TypeError, KeyError, ExpatError)):
-        kind, retryable = "malformed_data", False
-    elif status is not None:
-        kind = f"http_{status}" if status in (408, 429, 503) else "http_5xx" if 500 <= status <= 599 else "http_error"
-        retryable = status in (408, 429) or 500 <= status <= 599
-    elif any(isinstance(current, TimeoutError) for current in chain):
-        kind, retryable = "timeout", True
-    elif any(isinstance(current, (URLError, ConnectionError, HTTPException, musicbrainzngs.NetworkError))
-             for current in chain):
-        kind, retryable = "transport", True
-    elif any(isinstance(current, (ValueError, TypeError, KeyError, ExpatError)) for current in chain):
-        kind, retryable = "malformed_data", False
-    else:
-        kind, retryable = "provider_error", False
-    return {"failure_kind": kind, "http_status": status, "retryable": retryable}
-
-
 class MusicBrainzCooldown(musicbrainzngs.NetworkError):
     def __init__(self, status):
         self.http_status = status
@@ -206,7 +130,7 @@ def _musicbrainz_call(provider, *args, **kwargs):
     """
     global _musicbrainz_cooldown_until, _musicbrainz_cooldown_status
     policy = _musicbrainz_policy()
-    category = _musicbrainz_category(provider, kwargs)
+    category = musicbrainz.category(provider, kwargs)
     stats = _album_requests.get()
     if stats is not None:
         stats["logical_requests"] += 1
@@ -271,14 +195,14 @@ def _musicbrainz_call(provider, *args, **kwargs):
                 try:
                     return provider(*args, **kwargs)
                 except Exception as error:
-                    evidence = _musicbrainz_failure(error)
+                    evidence = musicbrainz.failure(error)
                     failure = evidence["failure_kind"]
                     state["http_status"] = evidence["http_status"] or state["http_status"]
                     if stats is not None and "wire_start" in state:
                         stats["failed_attempts"] += 1
                         stats["http_failures"] += evidence["http_status"] is not None and evidence["http_status"] >= 400
                         stats["failures"][failure] = stats["failures"].get(failure, 0) + 1
-                    server_delay = _retry_after(error)
+                    server_delay = musicbrainz.retry_after(error)
                     if server_delay is not None and "wire_start" in state:
                         _musicbrainz_cooldown_until = max(_musicbrainz_cooldown_until, time.monotonic() + server_delay)
                         _musicbrainz_cooldown_status = evidence["http_status"]
@@ -304,7 +228,7 @@ def _musicbrainz_call(provider, *args, **kwargs):
                             failure_kind=failure, interval_seconds=policy["interval_seconds"],
                             duration_seconds=round(max(0.0, state.get("wire_end", time.monotonic()) - state["wire_start"]), 6),
                             pacing_seconds=round(max(0.0, state["wire_start"] - state["started"]), 6))
-                    for error in _exception_chain(state["wire_error"]) if "wire_error" in state else ():
+                    for error in musicbrainz.exception_chain(state["wire_error"]) if "wire_error" in state else ():
                         if isinstance(error, HTTPError):
                             error.close()
                 _musicbrainz_diagnostic("retry_wait", policy, category=category, retry_number=attempt,
@@ -830,91 +754,18 @@ def common_release_metadata(release_ids):
                 common["date"] = original_date
     return common
 
-# Find approved front-cover artwork for a release
 def get_release_front_art(release_id):
-    url = f"https://coverartarchive.org/release/{release_id}"
-    request = Request(url, headers={
-        "User-Agent": "MIXIE/0.1",
-        "Accept": "application/json"
-    })
-    try:
-        with urlopen(request, timeout=20) as response:
-            payload = response.read(MAX_MUSICBRAINZ_BYTES + 1)
-        if len(payload) > MAX_MUSICBRAINZ_BYTES:
-            raise ValueError("Cover metadata response exceeds 2 MB.")
-        data = json.loads(payload)
-        if not isinstance(data, dict) or not isinstance(data.get("images", []), list):
-            raise ValueError("Malformed cover metadata response.")
-    except HTTPError as error:
-        if error.code == 404:
-            return None
-        raise
-    for artwork in data.get("images", []):
-        if not isinstance(artwork, dict):
-            raise ValueError("Malformed cover image metadata.")
-        if artwork.get("front") is True and artwork.get("approved") is True:
-            image = artwork.get("image")
-            thumbnails = artwork.get("thumbnails", {})
-            if not isinstance(image, str) or not image or not isinstance(thumbnails, dict):
-                raise ValueError("Malformed approved cover image URL.")
-            preview = thumbnails.get("500")
-            if preview is not None and not isinstance(preview, str):
-                raise ValueError("Malformed cover preview URL.")
-            return {"release_id": release_id, "image": image, "preview": preview}
-    return None
+    return covers.front_art("release", release_id, urlopen, MAX_MUSICBRAINZ_BYTES)
+
 
 def get_release_group_front_art(group_id):
-    """Query only Cover Art Archive release-group front artwork."""
     if not isinstance(group_id, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", group_id):
         return None
-    url = f"https://coverartarchive.org/release-group/{group_id}"
-    request = Request(url, headers={"User-Agent": "MIXIE/0.1", "Accept": "application/json"})
-    try:
-        with urlopen(request, timeout=20) as response:
-            payload = response.read(MAX_MUSICBRAINZ_BYTES + 1)
-        if len(payload) > MAX_MUSICBRAINZ_BYTES:
-            raise ValueError("Cover metadata response exceeds 2 MB.")
-        result = json.loads(payload)
-        if not isinstance(result, dict) or not isinstance(result.get("images", []), list):
-            raise ValueError("Invalid release-group cover metadata.")
-    except HTTPError as error:
-        if error.code == 404:
-            return None
-        raise
-    for image in result.get("images", []):
-        if not isinstance(image, dict):
-            raise ValueError("Malformed release-group image metadata.")
-        if image.get("front") is True and image.get("approved") is True:
-            original = image.get("image")
-            thumb = image.get("thumbnails", {})
-            if not isinstance(original, str) or not isinstance(thumb, dict):
-                raise ValueError("Invalid release-group image URL.")
-            preview = thumb.get("500")
-            if preview is not None and not isinstance(preview, str):
-                raise ValueError("Invalid cover preview URL.")
-            return {"release_id": group_id, "image": original, "preview": preview}
-    return None
+    return covers.front_art("release-group", group_id, urlopen, MAX_MUSICBRAINZ_BYTES)
 
 
 def _fetch_cover_image(artwork, preview):
-    if artwork is None:
-        return None
-    url = artwork["preview"] if preview and artwork.get("preview") else artwork["image"]
-    url = url.replace("http://coverartarchive.org/", "https://coverartarchive.org/", 1)
-    # Cover Art Archive directs image downloads to the Internet Archive.
-    from urllib.parse import urlsplit
-    target = urlsplit(url)
-    if target.scheme != "https" or target.hostname not in ("coverartarchive.org", "archive.org") or target.username or target.password:
-        raise ValueError("Cover image URL is not a trusted artwork host.")
-    request = Request(url, headers={"User-Agent": "MIXIE/0.1"})
-    with urlopen(request, timeout=8 if preview else 30) as response:
-        mime = response.headers.get_content_type()
-        data = response.read(20_000_001)
-    if mime not in ("image/jpeg", "image/png"):
-        raise ValueError("Unsupported cover image format.")
-    if not data or len(data) > 20_000_000:
-        raise ValueError("Cover artwork size is invalid.")
-    return {"mime": mime, "data": data}
+    return covers.fetch_image(artwork, preview, urlopen)
 
 
 def download_release_group_art(group_id, preview=False):
