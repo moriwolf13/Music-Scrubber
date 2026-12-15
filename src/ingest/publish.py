@@ -160,6 +160,7 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
                 service.album_asset_root(album),
                 **({'selected_cover':service._review_artwork_snapshot(choice)} if choice else {}),
                 allow_preliminary=plan.get('_source_after_catalog') is True,
+                **({'match_recordings':True} if plan['source_confidence'].get('recording_sequence') else {}),
                 edition_ids=plan.get('_label_edition_ids', ()),
                 search_singles=lambda artist, title: service._nominate_named_album_releases(title, artist, plan['audits']))
             if rechecked is None or any(rechecked[field] != plan.get(field) for field in (

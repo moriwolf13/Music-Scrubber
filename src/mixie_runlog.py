@@ -1,8 +1,4 @@
-"""Private append-only GUI run transcripts and structured event records.
-
-Read-only relative to the music pipeline: files are created only under
-Scrubber/.mixie_logs/gui-runs. No retention or source cleanup is performed.
-"""
+"""Private, bounded run reports. Music operations never replay these files."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -120,6 +116,28 @@ class RunRecorder(ReviewTranscript):
                     stream.close()
                 except OSError as exc:
                     self.text_error = str(exc)
-        from reviewing.session import prune
-        prune(self.text_path.parent,r'(MIXIE_\w+_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{8})\.(?:txt|events\.jsonl)',pairs=True)
+        from reviewing.session import prune_runs
+        prune_runs(self.text_path.parent)
+
+
+def save_report(root, operation, lines):
+    """Keep a plain text report for the existing run collector, including after exit."""
+    from reviewing.session import prune_runs
+    if operation not in ('sync', 'migration'):
+        raise ValueError('Unknown report type.')
+    try:
+        directory = _directory(Path(root).absolute() / '.mixie_logs' / 'gui-runs')
+        when = datetime.now(timezone.utc)
+        stamp = when.strftime('%Y%m%dT%H%M%SZ')
+        path = directory / f'MIXIE_{operation}_{stamp}_{uuid.uuid4().hex[:8]}.txt'
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8', errors='replace') as output:
+            print(operation.capitalize(), when.isoformat(timespec='seconds'), file=output)
+            for line in lines:
+                print(str(line).replace(str(Path.home()) + '/', '~/'), file=output)
+        prune_runs(directory)
+        return path
+    except (OSError, ValueError):
+        # An unavailable log folder must not turn a successful transfer into a retry.
+        return None
 

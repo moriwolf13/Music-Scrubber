@@ -29,6 +29,12 @@ Mirror checks the file contents again and requires confirmation. A missing, unre
 
 A changed device file stays in place unless you select and confirm a proposed replacement. A conflict stays untouched. For ambiguous copies with matching tags, MIXIE can compare their encoded audio packets. It also checks the packets when it changes artwork or disc tags. It does no audio fingerprinting or transcoding.
 
+## Rename existing tracks
+
+Choose **Update**, set the filename format to **Title**, and select **Preview sync**. Look for **Move** next to the tracks you want to rename. A move verifies the bytes before and after the rename. Changing artwork or playback settings at the same time may also require an **Update**.
+
+MIXIE recognizes a unique saved path even if the card reports a different capitalization. When two files match that spelling, it leaves both in place and reports a conflict. Renaming a file you put on the card yourself gives Mirror no permission to remove it later.
+
 ## Level playback on the H2
 
 1. Select the music folder and the H2 profile. Under **Compatibility**, choose **Use H2 settings**. To keep your existing artwork preferences, just enable **Track ReplayGain**. Choose **Save profile**.

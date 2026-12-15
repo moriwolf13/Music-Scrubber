@@ -134,6 +134,30 @@ class AlbumDeliveryTests(_ProviderCase):
         with patch.object(sys,'argv',['mixie.py']):
             mixie._main('1')
 
+    def test_matching_album_excludes_off_artist_hits_and_rechecks_before_commit(self):
+        titles = ['Opening Song', 'Second Song', 'Finale']
+        self.release('studio', 'Greatest Hits: Example, Volume Two', 'Band', titles)
+        for number, title in enumerate(titles, 1):
+            token = f'studio-{number}'
+            track = self.releases['studio']['medium-list'][0]['track-list'][number - 1]
+            track['artist-credit-phrase'] = 'Band'
+            other = f'other-{number}'
+            self.recordings[other] = recording(other, 'Another Song', 'Other Band', **{
+                'release-count': 19, 'release-list': [
+                    {'id': f'other-album-{i}', 'title': 'Other Album'} for i in range(19)]})
+            self.alternatives[token] = [other, token]
+            self.song('Collection', f'file-{number}.flac', 'Example Volume 2: Greatest Hits',
+                      'Band', title, token, f'{number}/3')
+        with patch.object(lookup, 'evaluate_release_candidate', side_effect=AssertionError('broad search')):
+            album, plan = self.preview()
+        self.assertTrue(plan['source_confidence']['recording_sequence'])
+        self.assertEqual(['studio'], plan['_label_edition_ids'])
+        self.assertEqual(3, len(plan['matched']))
+        receipt = mixie.test_album_plan(plan, album, commit=True, auto=True, preserve_staged_backup=False)
+        self.assertEqual(3, len(receipt.input_map))
+        self.assertEqual(set(titles), {File(p, easy=True)['title'][0] for p in self.library.rglob('*.flac')})
+        self.assertTrue(all(File(p, easy=True)['artist'] == ['Band'] for p in self.library.rglob('*.flac')))
+
     def test_compilation_of_38_songs_avoids_1489_other_release_downloads(self):
         titles=[f'Field Song {i}' for i in range(1,39)]
         album='The Singles (The First Fifty Years)'

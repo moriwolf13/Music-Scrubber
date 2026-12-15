@@ -43,6 +43,10 @@ For a read-only comparison from the terminal, replace the path with your destina
 .venv/bin/python mixie.py --sync-preview "/path/to/Music"
 ```
 
+## Find a past run
+
+After closing MIXIE, look in `.mixie_logs/gui-runs/`. The two latest Sync runs and two latest backup migration reports are kept separately from the scan transcripts. Sync reports show the selected and skipped actions, old and new paths for moves, and any failures. Migration reports include reasons for keeping older files. Previewing a Sync alone leaves no report.
+
 ## Guides
 
 - [How MIXIE matches, tags, and archives albums](docs/ARCHITECTURE.md)

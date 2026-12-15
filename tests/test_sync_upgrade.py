@@ -6,6 +6,7 @@ import subprocess
 from mutagen import File
 from mutagen.flac import Picture
 
+from mixie_runlog import ReviewTranscript, RunRecorder, save_report
 from support import WorkspaceCase, make_audio, make_cover
 from sync import devices, loudness, music, planner, transfer
 from sync.files import checksum
@@ -33,6 +34,80 @@ class SyncUpgrade(WorkspaceCase):
                         '-metadata', 'artist=Band', '-metadata', 'album=Record',
                         '-metadata', f'title={path.stem}', '-metadata', 'track=1',
                         '-n', str(path)], check=True, timeout=20)
+
+    def test_album_prefixes_on_existing_card_with_different_folder_case(self):
+        import shutil
+        folder = self.player / 'Various Artists' / 'Soundtrack'
+        folder.mkdir(parents=True)
+        for number in range(1, 24):
+            title = f'Song {number}'
+            source = self.path.with_name(title + '.flac')
+            make_audio(source, artist=f'Artist {number}', albumartist='VARIOUS ARTISTS',
+                       album='Soundtrack', title=title, tracknumber=str(number))
+            shutil.copyfile(source, folder / ('Soundtrack - ' + source.name))
+        self.assertFalse(self.sync(filename='album_title').done)
+        # FAT reports the original parent spelling even after a change in capitalization.
+        folder.parent.rename(self.player / 'VARIOUS ARTISTS')
+        old = self.player / 'VARIOUS ARTISTS/Soundtrack'
+        direct = planner.preview(self.player, self.options)
+        self.assertEqual(['Move'] * 23, [a.kind for a in direct.actions])
+        self.assertFalse(self.sync(mode='Add only').done)
+        self.assertEqual(23, len(list(old.glob('*.flac'))))
+        plan = planner.preview(self.player, self.options)
+        self.assertEqual(['Move'] * 23, [a.kind for a in plan.actions])
+        before = {f.name.removeprefix('Soundtrack - '):checksum(f) for f in old.glob('*.flac')}
+        result = transfer.apply(plan, confirmed=True)
+        self.assertEqual((23, 0, []), (len(result.done), result.written, result.errors))
+        reports = (self.script / '.mixie_logs/gui-runs').glob('MIXIE_sync_*.txt')
+        self.assertTrue(any('Soundtrack - Song 1.flac → Various Artists/Soundtrack/Song 1.flac'
+                            in path.read_text() for path in reports))
+        self.assertEqual(before, {f.name:checksum(f) for f in self.player.rglob('*.flac')})
+        inventory = devices.inventory(devices.identify(self.player))
+        self.assertTrue(all(not r['owned'] for r in inventory['files'].values()))
+        self.assertFalse(self.sync().done)
+
+    def test_changed_or_ambiguous_prior_spelling_never_renamed(self):
+        import shutil
+        make_audio(self.path, artist='Band', album='Record', title='Song', tracknumber='1')
+        self.sync(filename='album_title')
+        old = self.player / 'BAND/Record/Record - Song.flac'
+        (self.player / 'Band').rename(old.parents[1])
+        old.write_bytes(old.read_bytes() + b'changed')
+        self.assertFalse(planner.preview(self.player, self.options).selection())
+        shutil.copyfile(old, old.with_name('record - song.flac'))
+        report = self.sync()
+        self.assertEqual((1, []), (report.conflicts, report.done))
+        self.assertEqual(2, len(list(self.player.rglob('*.flac'))))
+
+    def test_reports_keep_selected_and_skipped_actions_separate(self):
+        make_audio(self.path, artist='Band', album='Record', title='Song', tracknumber='1')
+        transfer.apply(planner.preview(self.player, self.options), selection=[])
+        report, = (self.script / '.mixie_logs/gui-runs').glob('MIXIE_sync_*.txt')
+        self.assertIn('Skipped · Copy · Band/Record/Song.flac', report.read_text())
+        self.assertFalse(list(self.player.rglob('*.flac')))
+
+    def test_stale_plan_reports_the_failure_and_does_not_retry(self):
+        make_audio(self.path, artist='Band', album='Record', title='Song', tracknumber='1')
+        plan = planner.preview(self.player, self.options)
+        self.path.unlink()
+        with self.assertRaisesRegex(ValueError, 'changed since preview'):
+            transfer.apply(plan)
+        report, = (self.script / '.mixie_logs/gui-runs').glob('MIXIE_sync_*.txt')
+        self.assertIn('Sync stopped · ValueError', report.read_text())
+        self.assertIn('0 operations completed, 1 failed', report.read_text())
+        self.assertFalse(list(self.player.rglob('*.flac')))
+
+    def test_two_private_reports_per_operation_preserve_ingest_history(self):
+        scan = RunRecorder(self.script, 'ingest')
+        scan.close()
+        for number in range(3):
+            for operation in ('sync', 'migration'):
+                path = save_report(self.script, operation, [f'Run {number}'])
+                self.assertEqual(0o600, path.stat().st_mode & 0o777)
+        for operation in ('sync', 'migration'):
+            self.assertEqual(2, len(list(path.parent.glob(f'MIXIE_{operation}_*.txt'))))
+        self.assertEqual(scan.text_path, ReviewTranscript.for_review(self.script).text_path)
+        self.assertTrue(scan.text_path.with_suffix('.events.jsonl').is_file())
 
     def test_measure_existing_library_then_reuse_across_layouts_and_cards(self):
         second = self.path.with_name('Loud.mp3')

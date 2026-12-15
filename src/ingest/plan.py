@@ -117,7 +117,7 @@ def plan_album(
                 source_root_cache.append(service.album_asset_root(album))
             return source_root_cache[0]
         reported_held_labels = False
-        def source_first_plan(*, after_catalog=False, single_only=False, edition_only=False):
+        def source_first_plan(*, after_catalog=False, single_only=False, edition_only=False, match_recordings=False):
             nonlocal reported_held_labels
             if (not auto_mode or reviewed_decision is not None or artwork_decision is not None
                     or manual_fields or tag_edits):
@@ -129,10 +129,13 @@ def plan_album(
             source_plan = mixie_source_librarian.propose_source_album(
                 album, audits, source_manifest, fingerprint, local_asset_root(),
                 allow_preliminary=after_catalog, reasons=source_reasons,
+                **({'match_recordings': True} if match_recordings else {}),
                 **({'selected_cover':saved_cover} if saved_cover else {}),
                 edition_ids=[e['release_id'] for e in evaluations if e.get('release_id') and getattr(e.get('tracklist'), 'complete', True)
                              and (len(paths) == 1 or len(e.get('tracklist') or ()) == len(paths))] if after_catalog else None,
                 search_singles=lambda artist, title: service._nominate_named_album_releases(title, artist, audits))
+            if match_recordings and not source_plan:
+                return None
             if edition_only and not (source_plan or {}).get('_label_edition_ids'):
                 return None
             if single_only and not ((source_plan or {}).get('source_confidence') or {}).get('single_release_id'):
@@ -153,7 +156,10 @@ def plan_album(
                 else:
                     terminal.album_stage('Organizing supplied album tags and cover')
                 confidence = source_plan['source_confidence']
-                if confidence.get('tag_tracklist'):
+                if confidence.get('recording_sequence'):
+                    terminal.album_stage(f"All {len(paths)} tracks fit one recording sequence across "
+                                         f"{len(source_plan['_label_edition_ids'])} matching edition(s).")
+                elif confidence.get('tag_tracklist'):
                     terminal.album_stage('Matched the supplied titles and artists one-to-one to a complete release tracklist.')
                 elif confidence.get('whole_delivery_timing'):
                     terminal.album_stage(f"Matched all {len(paths)} supplied tracks to distinct positions on the named edition using timing and album context.")
@@ -207,6 +213,12 @@ def plan_album(
         number_reasons = {f"{prefix}{field}{suffix}" for prefix in ("local_", "invalid_local_")
                           for field in tag._NUMBERING_FIELDS for suffix in (("_conflict",) if prefix == "local_" else ("",))}
         terminal.pass_status(2, "Album context and release comparison")
+        if (standard_album_preference and len(paths) >= 3 and source_manifest.get('provenance')
+                and any(a.get('status') == 'needs_review' for a in audits)):
+            terminal.album_stage("Checking the named album against all supplied fingerprints")
+            sequence = source_first_plan(after_catalog=True, match_recordings=True)
+            if sequence is not None:
+                return sequence
         terminal.album_stage("Looking up album release editions...")
         candidate_ids = lookup.discover_release_candidates(
             audits, local_album=album["album"],

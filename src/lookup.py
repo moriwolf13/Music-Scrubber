@@ -1306,6 +1306,13 @@ def _whole_album_fingerprint_cohort(audits, paths, remote, by_recording):
         if not positions:
             return {}
         edges[path] = positions
+    assignment = unique_track_assignment(edges)
+    return {path: remote[position]["recording_id"] for path, position in assignment.items()}
+
+
+def unique_track_assignment(edges):
+    """Assign forced slots only. The caller checks that all album slots are covered."""
+    edges = dict(edges)
     assigned = {}
     while edges:
         forced = {path: next(iter(options)) for path, options in edges.items() if len(options) == 1}
@@ -1316,7 +1323,7 @@ def _whole_album_fingerprint_cohort(audits, paths, remote, by_recording):
         edges = {path: options - consumed for path, options in edges.items() if path not in forced}
         if any(not options for options in edges.values()):
             return {}
-    return {path: remote[position]["recording_id"] for path, position in assigned.items()}
+    return assigned
 
 
 

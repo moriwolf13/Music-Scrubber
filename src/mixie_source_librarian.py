@@ -430,7 +430,7 @@ def _sequence_coverage(rows, cues, *, authority):
     return matched, False, {'disc_total':discs,'album_total':len(rows),'track_totals':sizes}, proposals
 
 
-def propose_source_album(album, audits, source_manifest, fingerprint, asset_root, *, allow_preliminary=False, reasons=None, search_singles=None, edition_ids=None, selected_cover=None):
+def propose_source_album(album, audits, source_manifest, fingerprint, asset_root, *, allow_preliminary=False, reasons=None, search_singles=None, edition_ids=None, selected_cover=None, match_recordings=False):
     """Return a source-bound plan, or provide a specific reason for manual review."""
     try:
         rows = album.get('tracks') or []
@@ -475,8 +475,16 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
                 supported_pairs.add(path)
         spellings = versions.verified_spellings(audits)
         heard = confirmed_cue_tracks(cues, by_path, source_manifest)
-        aliases, editions = mixie_delivery_context.complete_album(album, by_path, edition_ids, cues, heard)
-        complete_delivery = bool(aliases)
+        if match_recordings:
+            from ingest import album_match
+            if cues or pairs or not allow_preliminary:
+                return None
+            aliases, editions = album_match.resolve(album, by_path)
+            if not aliases:
+                return None
+        else:
+            aliases, editions = mixie_delivery_context.complete_album(album, by_path, edition_ids, cues, heard)
+        complete_delivery = bool(aliases) and not match_recordings
         if not aliases:
             aliases, editions = mixie_edition_labels.edition_labels(album, by_path, edition_ids)
         local_sequence, sequence_date = False, None
@@ -648,6 +656,7 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
                               **({'tag_tracklist':True} if local_sequence else {}),
                               **({'paired_masters':len(supported_pairs)} if supported_pairs else {}),
                               **({'whole_delivery_timing':True} if complete_delivery else {}),
+                              **({'recording_sequence':True} if match_recordings else {}),
                               **({'purchased_track_edition':purchased[2]} if purchased else {}),
                               **({'listening_confirmations':[heard[p] for p in sorted(heard)]} if heard else {}),
                               'independent_anchors': sum(check[0] for check in checks),

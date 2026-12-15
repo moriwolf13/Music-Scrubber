@@ -25,6 +25,8 @@ Start with the action you want to change. The [launcher](../mixie.py) starts the
 | --- | --- | --- |
 | Stage an Inbox drop | [Sort](../src/sort.py) | [Album folders](../src/mixie_staging.py), [tag pairing](../src/ingest/pairing.py), [live discovery](../src/ingest/discovery.py) |
 | Ingest an album | [Workflow](../src/ingest/workflow.py) | [Release plan](../src/ingest/plan.py), [verify and publish](../src/ingest/publish.py), [finish staging](../src/ingest/finalize_staging.py) |
+| Resolve tied recordings | [Whole album comparison](../src/ingest/album_match.py) | [Release tracklists](../src/mixie_delivery_context.py), [source tags](../src/mixie_source_librarian.py), [matching tests](../tests/test_album_match.py) |
+| Inspect a past run | [Run reports](../src/mixie_runlog.py) | [History limits](../src/reviewing/session.py), [Sync](../src/sync/transfer.py), [migration](../src/backups/migration.py) |
 | Contact a provider | [AcoustID](../src/providers/acoustid.py) | [MusicBrainz](../src/providers/musicbrainz.py), [Cover Art Archive](../src/providers/covers.py) |
 | Identify a track | [Audio and fingerprinting](../src/audio.py) | [Catalog lookup](../src/lookup.py), [recording versions](../src/mixie_versions.py), [container checks](../src/media/streams.py) |
 | Decide which copies to keep | [Duplicate checks](../src/ingest/duplicates.py) | [Fingerprint matches](../src/ingest/fingerprints.py), [album and single ownership](../src/ingest/ownership.py) |

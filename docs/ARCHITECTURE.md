@@ -10,6 +10,12 @@ A fresh checkout stages downloads in their original folder layout. Installations
 
 MIXIE fingerprints tracks with Chromaprint, looks up recordings through AcoustID, and compares the album against MusicBrainz tracklists. A compatible release maps each supplied track to a distinct disc and track position. Among otherwise compatible editions, MIXIE prefers the selected region and falls back to worldwide releases. The defaults are US and explicit.
 
+When fingerprints return conflicting results on a named album, MIXIE first checks which official editions appear in the candidates for every file. For example, “Volume Two” and “Vol. 2” can point to the same album. A hit from another band on one song cannot pull that band's entire catalog into this comparison.
+
+The files must fill all positions in a unique order using recording IDs and timing. The printed lengths must fit within one second, and at least two thirds of the tracks must pass the general recording check. A remaining track can qualify only if its sole problem is a general duration discrepancy of at most ten seconds. These allowances apply only to the complete album check. The duplicate check keeps its own timing rules.
+
+MIXIE checks the artist credits and version labels before using this order. It keeps a supported local title, and can restore a truncated title when the recording and printed title agree. Equivalent regional editions can support the same tracklist without assigning a specific pressing. A disagreement sends the album through the regular release comparison and, if needed, Review.
+
 Confirmed duplicate copies can share one review. Distinct editions can coexist in the library. A live take, remix, or remaster that could match more than one track goes to Review.
 
 When the catalog cannot settle the edition, MIXIE can organize a consistently tagged album from its own tracklist and cover. It records that the information came from the files. Conflicting recording evidence or an unexplained gap in the tracklist can still require a decision.

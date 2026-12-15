@@ -13,6 +13,8 @@ import tempfile
 import threading
 import uuid
 
+import mixie_config
+from mixie_runlog import save_report
 from sync.loudness import Measurements
 from sync.planner import DANGER, INCOMING, WRITES, batch_space, fingerprint, library_identity, policy, track_summary
 from sync.devices import digest, identify, inventory, write_state
@@ -253,14 +255,40 @@ def apply(plan, selection=None, *, confirmed=False, exclusions=None, control=Non
     import mixie
     control = control or Control()
     indices = set(plan.selection() if selection is None else selection)
-    with mixie.ingest_session():
-        _validate(plan, indices, confirmed)
-        return _apply(plan, indices, exclusions, control, progress)
-
-
-def _apply(plan, indices, exclusions, control, progress):
-    report = Report(conflicts=sum(a.kind == 'Conflict' for a in plan.actions),
+    result = Report(conflicts=sum(a.kind == 'Conflict' for a in plan.actions),
                     warnings=list(plan.warnings))
+    try:
+        with mixie.ingest_session():
+            _validate(plan, indices, confirmed)
+            _apply(plan, indices, exclusions, control, progress, result)
+    except Exception as error:
+        result.errors.append(f'Sync stopped · {type(error).__name__} · {error}')
+        raise
+    finally:
+        if not save_report(mixie_config.ROOT, 'sync', report_lines(plan, indices, result)):
+            result.warnings.append('Could not save Sync history. Copy this report before closing.')
+    return result
+
+
+def report_lines(plan, indices, result):
+    """Record what was selected separately from what actually finished."""
+    opts = plan.options
+    yield f'{opts.mode} · filenames {opts.filename} · verification {opts.verification}'
+    skipped = sum(a.kind in WRITES and i not in indices for i, a in enumerate(plan.actions))
+    yield f'{len(indices)} selected, {skipped} skipped of {len(plan.actions)} preview rows'
+    yield result.text()
+    yield 'Preview decisions'
+    for index, action in enumerate(plan.actions):
+        decision = ('Selected' if index in indices else 'Skipped') if action.kind in WRITES else 'Kept'
+        target = action.target
+        if action.kind in ('Move', 'Update') and action.existing:
+            old = action.existing.path.relative_to(plan.device.root).as_posix()
+            if old != target:
+                target = f'{old} → {target}'
+        yield f'{decision} · {action.kind} · {target} · {action.reason}'
+
+
+def _apply(plan, indices, exclusions, control, progress, report):
     created = dict(plan.prior.get('created', {}))
     gains = Measurements()
     device = plan.device
@@ -375,4 +403,3 @@ def _apply(plan, indices, exclusions, control, progress):
         report.free = shutil.disk_usage(device.root).free
     except (OSError, ValueError):
         report.errors.append('Storage disconnected. Reconnect and preview to continue.')
-    return report

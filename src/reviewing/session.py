@@ -38,6 +38,12 @@ def prune(directory, pattern, *, pairs=False):
             path.unlink(missing_ok=True)
 
 
+def prune_runs(folder):
+    """Keep two Sync reports and two migration reports apart from the regular runs."""
+    for kind in ('sync', 'migration', r'(?!(?:sync|migration)_)\w+'):
+        prune(folder, rf'(MIXIE_{kind}_[0-9]{{8}}T[0-9]{{6}}Z_[a-f0-9]{{8}})\.(?:txt|events\.jsonl)', pairs=True)
+
+
 class Tee:
     def __init__(self, terminal, stream):
         self.terminal, self.stream = terminal, stream
@@ -77,7 +83,7 @@ def session(root):
                 prune(path,r'MIXIE_ingest_[0-9]{8}T[0-9]{6}Z_[a-z0-9_]+\.log')
                 prune(path,r'operation-[a-z0-9_]+\.log')
                 prune(path,r'regression-[0-9_-]+\.log')
-                prune(path/'gui-runs',r'(MIXIE_\w+_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{8})\.(?:txt|events\.jsonl)',pairs=True)
+                prune_runs(path / 'gui-runs')
     finally:
         if log_token is not None:
             logfile.reset(log_token)

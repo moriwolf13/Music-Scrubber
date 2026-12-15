@@ -288,12 +288,29 @@ def preview(destination, options=None, progress=lambda *_: None):
     if any(row.get('library') != library_key for row in previous.values()):
         plan.warnings.append('The library location changed. Copies from the other library are protected.')
     managed = {}
+    # FAT can keep the spelling of a directory created by an earlier sync.
+    # Connect the saved target to the spelling returned by this scan. The
+    # inventory stays immutable, and any move still requires a byte check.
+    scanned_targets = {}
+    ambiguous = set()
     for key, row in previous.items():
         rel = str(relative(row['target']))
-        if rel in managed or not isinstance(row.get('sha'), str) or len(row['sha']) != 64:
+        paths = by_name.get(folded(rel), [])
+        if (any(p in managed for p in paths or [rel])
+                or not isinstance(row.get('sha'), str) or len(row['sha']) != 64):
             raise ValueError('Duplicate or invalid path in sync inventory.')
+        if len(paths) > 1:
+            ambiguous.add(key)
+            for path in paths:
+                managed[path] = key
+            continue
+        if paths:
+            rel, = paths
         managed[rel] = key
-    consumed = set()
+        scanned_targets[key] = rel
+    consumed = {path for path, key in managed.items() if key in ambiguous}
+    for key in sorted(ambiguous):
+        plan.add('Conflict', key, previous[key]['target'], 'Multiple device files match the saved path. Preserved.')
     seen = set()
     hashes = {}
     streams = {}
@@ -346,13 +363,15 @@ def preview(destination, options=None, progress=lambda *_: None):
     if options.external_cover:
         wanted.extend((*item, True) for item in _album_covers(plan, outputs))
     for idx, (key, target, source, track, cover) in enumerate(wanted):
+        if key in ambiguous:
+            continue
         progress('Comparing', idx + 1, len(wanted), target)
         expected = policy(track, options, cover)
         row = previous.get(key)
         block = {'artist:' + norm(track.credit), 'album:' + track.edition, 'track:' + key}
         excluded = bool(block & (plan.excluded | plan.missing))
         source_sig = fingerprint(source, None if cover else track)
-        old = row and row['target']
+        old = scanned_targets.get(key)
         names = by_name.get(folded(target), [])
         here = old if old in remote else None
         if len(names) > 1 or (names and names[0] != here and
@@ -388,6 +407,11 @@ def preview(destination, options=None, progress=lambda *_: None):
         existing = remote.get(here)
         if existing:
             consumed.add(here)
+            # On a case-insensitive volume both paths may already be the
+            # same file. A no-clobber rename onto itself would fail.
+            if here != target and folded(here) == folded(target) and (device.root / target).exists():
+                if existing.path.samefile(device.root / target):
+                    target = here
         seen.add(key)
         off = excluded or (row and not existing and not cover)
         def offer(kind, reason, *, active=True, proof=''):
@@ -402,7 +426,7 @@ def preview(destination, options=None, progress=lambda *_: None):
             offer('Copy', 'New cover' if cover else 'New track')
             continue
         remote_sig = fingerprint(existing, other.get(here))
-        known = row and row['target'] == here
+        known = row and old == here
         intact = known and ((unchanged(row, 'out', existing, remote_sig))
                             or sha(existing) == row['sha'])
         alias = known and row.get('group') != track.edition
@@ -477,6 +501,8 @@ def preview(destination, options=None, progress=lambda *_: None):
             plan.add('Unchanged', key, here, 'Add only. Existing file retained.', track=track)
 
     for key, row in previous.items():
+        if key in ambiguous:
+            continue
         rel = row['target']
         if (key in seen or key in outputs or rel in consumed or rel not in remote):
             continue

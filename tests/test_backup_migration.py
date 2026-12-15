@@ -72,6 +72,10 @@ class ArchiveMigration(WorkspaceCase):
         plan = self.run_cmd('--migrate-backups')
         self.assertTrue(archive.exists())
         self.assertGreater(plan.eligible, 0)
+        history, = (self.script / '.mixie_logs/gui-runs').glob('MIXIE_migration_*.txt')
+        self.assertIn('Action · preview', history.read_text())
+        self.assertIn('provenance/sample.bin · no verified replacement', history.read_text())
+        self.assertNotIn(plan.token, history.read_text())
         (self.parked/'new.flac').write_bytes(b'unique music')
         with self.assertRaisesRegex(RuntimeError, 'preview changed'):
             self.run_cmd('--migrate-backups', '--finish', plan.token)

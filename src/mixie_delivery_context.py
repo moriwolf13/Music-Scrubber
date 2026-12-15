@@ -27,16 +27,22 @@ def _album_matches(source, meta):
     return symbolic(source) is not None and symbolic(source) == symbolic(name)
 
 
-def _references(identifiers):
-    if not identifiers or len(set(identifiers)) > edition.MAX_EDITIONS:
+def _references(identifiers, *, limit=edition.MAX_EDITIONS, expected_size=None):
+    if not identifiers or len(set(identifiers)) > limit:
         return
     for rid in sorted(set(identifiers)):
         try:
+            tracks = None
+            if expected_size is not None:
+                tracks = lookup.get_release_tracklist(rid)
+                if not getattr(tracks, 'complete', False) or len(tracks) != expected_size:
+                    continue
             meta = lookup.get_release_metadata(rid)
             if (meta.get('release_id') != rid or meta.get('status') != 'Official'
                     or not edition._label(meta.get('album')) or not edition._label(meta.get('album_artist'))):
                 continue
-            tracks = lookup.get_release_tracklist(rid)
+            if tracks is None:
+                tracks = lookup.get_release_tracklist(rid)
         except (OSError, ValueError, lookup.musicbrainzngs.MusicBrainzError):
             continue
         if not getattr(tracks, 'complete', False) or not tracks:

@@ -96,6 +96,7 @@ class Migration:
         self.parked = {}
         self.folders = []
         self.summary = ''
+        self.preview_summary = ''
         self.eligible = 0
         self.inbox = Path(sort.inbox_folder)
         self.changed_receipts = 0
@@ -150,6 +151,8 @@ class Migration:
                 short = path.relative_to(tree).as_posix()
                 self.event(f'Checking previous {section} · {i}/{len(entries)} · {path.name}')
                 if stamp[0] != device or str(path) in pins:
+                    reason = 'different filesystem' if stamp[0] != device else 'active receipt dependency'
+                    self.protected.append(f'{section}/{short} · {reason}')
                     continue
                 suffix = path.suffix.lower()
                 if section == 'library' and suffix == '.zip':
@@ -181,6 +184,8 @@ class Migration:
                 if ok:
                     queue(path, f'previous retest {section}', stamp)
                     self.parked[doc] = data
+                else:
+                    self.protected.append(f'{section}/{short} · no verified replacement')
 
     def review(self, base, totals, changes):
         self.tracks = sorted(self.candidates.values(), key=lambda t: (t.name.casefold(), t.sha))
@@ -198,6 +203,7 @@ class Migration:
             if len(self.protected) > 12:
                 summary.append(f'And {len(self.protected)-12} further protected items.')
         self.summary = '\n'.join(summary)
+        self.preview_summary = self.summary
         print(self.summary)
         if self.operation == 'preview':
             self.token = check
@@ -226,11 +232,30 @@ class Migration:
 
     def run(self):
         import archive
+        from mixie_runlog import save_report
         root = Path(archive.backup_folder)
-        if os.path.lexists(root.parent / '.mixie-retest-in-progress.json'):
-            raise ValueError('Finish the interrupted retest first.')
-        self.event('Verifying the current library and album ZIPs')
-        retirement.retire(migration=self)
+        outcome = [f'Action · {self.operation}']
+        try:
+            if os.path.lexists(root.parent / '.mixie-retest-in-progress.json'):
+                raise ValueError('Finish the interrupted retest first.')
+            self.event('Verifying the current library and album ZIPs')
+            retirement.retire(migration=self)
+        except Exception as error:
+            outcome.append(f'Stopped · {type(error).__name__} · {error}')
+            raise
+        finally:
+            # No confirmation token, recovery command or executable state.
+            if self.preview_summary and self.preview_summary != self.summary:
+                outcome.append(self.preview_summary)
+            outcome.append(self.summary)
+            shown = 12 if self.preview_summary else 0
+            outcome.extend('Protected · ' + _safe_text(p) for p in self.protected[shown:])
+            outcome.extend(f'[{i}] {_safe_text(t.name)} · {t.size:,} bytes'
+                           for i, t in enumerate(self.tracks, 1))
+            if self.operation == 'recover':
+                outcome.append('Selected rows · ' + ', '.join(map(str, self.numbers)))
+            if not save_report(root.parent, 'migration', outcome):
+                self.summary += '\nCould not save migration history. Copy these results before closing.'
         return self
 
 

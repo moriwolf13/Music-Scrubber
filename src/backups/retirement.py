@@ -129,13 +129,20 @@ def _old_albums(root, albums, pins, coverage, queue):
     # Legacy versions and retained ZIPs may contain music that is no longer
     # present. Current or missing albums are handled by retention, never here.
     single_pins = set()
+
+    def retained(path, reason):
+        if coverage.recovery:
+            coverage.recovery.protected.append(f'{path.relative_to(root)} · {reason}')
+
     for record in layout._files(layout.state(root).parent / 'single-receipts'):
         if record.suffix == '.json':
             single_pins.update(layout.read(record)['tracks'])
     for name in ('Library', backup.RETAINED):
         for path in layout._files(root / name):
-            if (path.suffix != '.zip' or path.name in pins or
-                    len(path.relative_to(root / name).parts) != 2):
+            if path.suffix != '.zip' or len(path.relative_to(root / name).parts) != 2:
+                continue
+            if path.name in pins:
+                retained(path, 'active receipt dependency')
                 continue
             artist = path.parent.name
             if name == 'Library':
@@ -143,23 +150,29 @@ def _old_albums(root, albums, pins, coverage, queue):
                     continue
                 stem, _, suffix = path.stem.rpartition('--')
                 if not re.fullmatch('[0-9a-f]{12,24}', suffix) or (artist, stem) not in albums:
+                    retained(path, 'no matching current album for history cleanup')
                     continue
                 inventory, _, stamp = backup.inspect_zip(path, album=stem)
                 if not inventory[backup.MANIFEST].startswith(suffix):
+                    retained(path, 'archive identifier mismatch')
                     continue
             else:
                 inventory, _, stamp = backup.inspect_zip(path, retained=True)
                 with zipfile.ZipFile(path) as saved:
                     stem = json.loads(saved.read(backup.MANIFEST))['album']
             if inventory[backup.MANIFEST] in single_pins:
+                retained(path, 'single receipt dependency')
                 continue
             files = albums.get((artist, stem))
             if not files or not coverage.same_album(path, inventory, files):
+                retained(path, 'incomplete verified library coverage')
                 if coverage.recovery:
                     coverage.archive(path, inventory)
                 continue
             if stamp == backup._stamp(path):
                 queue(path, 'superseded album ZIPs', stamp)
+            else:
+                retained(path, 'file changed')
 
 
 def retire(token=None, *, migration=None):
@@ -238,7 +251,8 @@ def retire(token=None, *, migration=None):
         pinned = path.name in pins or path.name in protected
         if not match or pinned:
             if migration:
-                migration.protected.append(path.name)
+                reason = 'active restore or receipt dependency' if pinned else 'unknown snapshot layout'
+                migration.protected.append(f'{path.name} · {reason}')
                 if match:
                     coverage.archive(path, sort.zip_manifest(path))
             print('Retained snapshot:', path.name)
@@ -251,6 +265,8 @@ def retire(token=None, *, migration=None):
             raise ValueError(f'Unexpected legacy snapshot inventory: {path}')
         if coverage.archive(path, inventory):
             queue(path, 'prior library ZIPs', before)
+        elif migration:
+            migration.protected.append(f'{path.name} · incomplete verified library coverage')
     changes = {doc: data for doc, data in changes.items()
                if work / 'library-snapshots' / Path(data['snapshot']).name in stamps}
     if migration:
@@ -267,12 +283,15 @@ def retire(token=None, *, migration=None):
                 ident = _original(path, coverage)
             except (ValueError, zipfile.BadZipFile, NotImplementedError, KeyError) as error:
                 if migration:
-                    migration.protected.append(path.name)
+                    migration.protected.append(f'{path.name} · verification failed · {error}')
                 print(f'Kept unverified original {path.name}: {error}')
                 continue
             if not ident or ident in pins or path.name in pins or before != backup._stamp(path):
                 if migration:
-                    migration.protected.append(path.name)
+                    reason = ('incomplete verified coverage' if not ident
+                              else 'active receipt dependency' if ident in pins or path.name in pins
+                              else 'file changed')
+                    migration.protected.append(f'{path.name} · {reason}')
                 print('Retained original:', path.name)
                 continue
             queue(path, 'original delivery ZIPs', before)
@@ -285,7 +304,8 @@ def retire(token=None, *, migration=None):
         print('Checking old staging snapshot', folder.name, flush=True)
         if not _old_source(folder, coverage) or folder.name in pins:
             if migration:
-                migration.protected.append(folder.name)
+                reason = 'active receipt dependency' if folder.name in pins else 'incomplete verified coverage'
+                migration.protected.append(f'{folder.name} · {reason}')
             continue
         if _files(folder) != before:
             raise RuntimeError('Legacy staging snapshot changed.')
