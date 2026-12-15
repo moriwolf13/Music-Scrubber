@@ -80,6 +80,7 @@ class Ingest(QWidget):
         tint(self.phase,'accent')
         self.albums, self.tracks, self.done = {}, {}, set()
         self.total, self.current, self.summary = 0, None, ''
+        self.retry_label = ''
         self.cover.set_art(None)
         self.byline.clear()
         self.detail.clear()
@@ -154,6 +155,14 @@ class Ingest(QWidget):
         self.last_event = monotonic()
         if kind == 'run_workload':
             self.total = ev.get('total',0)
+        elif kind == 'provider_retry':
+            key = ev['album_id']
+            self.current = None
+            self.retry_label = f"Retrying online verification {ev['index']} / {ev['total']}"
+            self.overall.setText(self.retry_label)
+            if key in self.albums:
+                self.paint(self.albums[key], 'Retrying provider', 'accent')
+                self.albums[key].setText(2, '')
         elif kind == 'album_start':
             key = ev['album_id']
             if key in self.done:
@@ -223,6 +232,8 @@ class Ingest(QWidget):
                     'previously_archived':('Already archived','success'),
                     'completed':('Verified & archived','success'),'archived':('Verified & archived','success'),
                     'library_verified':('Library verified · checking backup','warning'),'needs_review':('Needs review','warning'),
+                    'provider_deferred':('Retry queued','gold'),
+                    'provider_unavailable':('Awaiting provider','warning'),
                     'awaiting_apply':('Ready to verify','gold'),'error':('Error','error'),
                     'archive_pending':('Library verified · backup pending','warning'),'cleanup_pending':('Cleanup pending','warning')
                     }.get(status,(status.replace('_',' ').capitalize(),'warning'))
@@ -234,22 +245,29 @@ class Ingest(QWidget):
                     elif item.text(1)=='Waiting':
                         self.paint(item,title,tone)
                 node.setExpanded(False)
-                self.done.add(key)
+                if status != 'provider_deferred':
+                    self.done.add(key)
                 if self.total and len(self.done)>=self.total and not self.in_backup:
                     self.backup_event({})
         elif kind == 'run_summary':
-            self.problems = bool(ev.get('errors'))
+            self.problems = bool(ev.get('errors') or ev.get('provider_waiting'))
             self.summary = (f"{ev.get('newly_archived',0)} verified   ·   {ev.get('needs_review',0)} in review"
                             f"   ·   {ev.get('errors',0)} errors")
+            if ev.get('provider_retried'):
+                self.summary += f"   ·   {ev.get('provider_recovered',0)}/{ev['provider_retried']} retries verified"
+            if ev.get('provider_waiting'):
+                self.summary += f"   ·   {ev['provider_waiting']} awaiting provider"
             self.overall.setText(self.summary)
         elif kind == 'retest_summary':
             self.problems |= bool(ev['counts'].get('Unaccounted') or ev['counts'].get('Failed verification'))
             self.retest_summary = '   ·   '.join(f'{n} {s.lower()}' for s,n in ev['counts'].items())
             self.overall.setText(self.retest_summary)
+        if kind == 'album_result':
+            self.retry_label = ''
         if kind in ('run_workload','album_result','album_start') and self.total:
             self.totalbar.setRange(0,self.total)
             self.totalbar.setValue(len(self.done))
-            self.overall.setText(f'{len(self.done)} / {self.total} albums processed')
+            self.overall.setText(self.retry_label or f'{len(self.done)} / {self.total} albums processed')
 
     def finish(self, error):
         self.timer.stop()

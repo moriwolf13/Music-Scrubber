@@ -17,7 +17,7 @@ from PIL import Image, ImageOps
 import constants
 import mixie_artwork as art
 import mixie_config as config
-from mixie_versions import preferred_credit
+from mixie_versions import compilation_changes, preferred_credit
 from sync.devices import digest
 from sync.files import Entry, folded, relative
 from sort import safe_path_part
@@ -56,6 +56,7 @@ class Track:
     picture_format: str = ''
     picture_side: int = 0
     file_discs: int = 1
+    compilation_fix: bool = False
 
     @property
     def edition(self):
@@ -117,7 +118,7 @@ def read(entry):
                  number(disc, 1), disc_count,
                  number(track), number(value('track_total') or count), audio.info.length,
                  metadata, sum(len(p.data) for p in frames), bool(disc or value('disc_total')),
-                 *picture_info(frames), disc_count)
+                 *picture_info(frames), disc_count, bool(compilation_changes(tags)))
 
 
 def layout(track, options):
@@ -137,11 +138,38 @@ def layout(track, options):
     return relative(Path(*folders) / (part(stem) + track.file.path.suffix.lower()))
 
 
+def _album_folders(tracks):
+    """Keep the plain album title unless two editions would share a cover."""
+    albums = defaultdict(dict)
+    for key in sorted(tracks):
+        track = tracks[key]
+        albums[folded(part(track.album))].setdefault(track.edition, track)
+    taken = set(albums)
+    result = {}
+    for editions in albums.values():
+        for edition, track in sorted(editions.items()):
+            name = part(track.album)
+            if len(editions) > 1:
+                name = part(f'{track.credit} - {track.album}')
+                if folded(name) in taken:
+                    name = part(f'{name} [{digest(edition)[:8]}]')
+                if folded(name) in taken:
+                    raise ValueError('Cannot distinguish albums: ' + name)
+                taken.add(folded(name))
+            result[edition] = name
+    return result
+
+
 def destinations(tracks, options):
     """Reserve every plain name before allocating suffixes, including on FAT."""
     groups = defaultdict(list)
+    albums = {}
+    if options.folders == ('Album',) and options.album_format == 'Album' and options.discs == 'Combined':
+        albums = _album_folders(tracks)
     for key, track in tracks.items():
         path = layout(track, options)
+        if albums:
+            path = relative(Path(albums[track.edition]) / path.name)
         groups[folded(path)].append((key, path))
     taken = set(groups)
     for group in groups.values():
@@ -217,7 +245,7 @@ def _convert_image(data, fmt, limit):
 
 
 def transform(track, options):
-    if options.replaygain:
+    if options.replaygain or track.compilation_fix:
         return True
     if options.omit_single_disc and track.discs == 1 and track.disc_tags:
         return True
@@ -245,6 +273,12 @@ def prepare_copy(path, track, options, gain=None):
     """Modify only the disposable host copy. Check the encoded audio before publishing."""
     import mixie_library_merge
     audio = File(path)
+    credits = compilation_changes(_metadata_from_audio(path, audio))
+    for field, value in credits.items():
+        if isinstance(audio.tags, ID3):
+            audio.tags['TPE1' if field == 'artist' else 'TPE2'].text = [value]
+        else:
+            audio.tags['artist' if field == 'artist' else 'albumartist'] = [value]
     frames = art.pictures(audio)
     if frames and (options.artwork != 'Original' or options.resolution):
         if options.artwork == 'Remove':
@@ -274,6 +308,10 @@ def prepare_copy(path, track, options, gain=None):
     if not _unchanged_stream(track.file, path, mixie_library_merge.identical_encoded_audio):
         raise ValueError('Audio packets differ after applying compatibility settings.')
     out = File(path)
+    if credits:
+        saved = _metadata_from_audio(path, out)
+        if any(saved[field] != (value,) for field, value in credits.items()):
+            raise ValueError('Compilation credit verification failed.')
     if gain:
         loudness.verify(out, gain)
     pictures = art.pictures(out)

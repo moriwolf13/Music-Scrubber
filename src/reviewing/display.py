@@ -12,6 +12,7 @@ from rich.text import Text
 import mixie_artwork as art
 import reviewing.edition as editions
 import mixie_recording_tags as labels
+from mixie_versions import compilation_credit
 import reviewing.decisions as ui
 import review
 import tag
@@ -121,6 +122,7 @@ def model(service, issue):
         remote=ui._release_disc_structure(issue,mapping)
     source={p:{k:text_value(r,k) for k,_ in (*ALBUM,*TRACK)} for p,r in mapping.items()}
     album={k:'' if summary[k] in ABSENT else str(summary[k]) for k,_ in ALBUM}
+    album['album_artist'] = compilation_credit(album['album_artist'])
     album['genre']=album['genre'] or 'Unknown'
     if layout=='single':
         album['disc_total']='1'
@@ -133,6 +135,7 @@ def model(service, issue):
     for path in sorted(mapping,key=order):
         row=evidence.get(path) or {}
         values={k:edits['tracks'].get(path,{}).get(k) or source[path][k] for k,_ in TRACK}
+        values['artist'] = compilation_credit(values['artist'])
         if remote:
             pos=remote[0].get(path)
             if pos:

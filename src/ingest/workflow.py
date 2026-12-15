@@ -1,5 +1,6 @@
 """Run a single ingest pass, from Inbox discovery to final backup and review."""
 from copy import deepcopy
+from itertools import chain
 from pathlib import Path
 import archive
 import lookup
@@ -10,6 +11,26 @@ import sort
 import sys
 import tag
 import zipfile
+
+
+def _waiting(issue):
+    return (issue.get('details') or {}).get('kind') == 'provider_unavailable'
+
+
+def _same_sources(issue, other):
+    return (issue['import_name'] == other['import_name']
+            and set(issue['tracks']) == set(other['tracks']))
+
+
+def _check_retry(service, issue, album):
+    """Do not replay a lookup against replacement files or over someone's edits."""
+    if any(service._pending_retry_has_user_choices(row) for row in service.load_review_queue()
+           if _same_sources(issue, row)):
+        raise ValueError('Online retry skipped because saved review choices changed.')
+    current = service._album_issue(album)
+    if (not _same_sources(issue, current) or not issue.get('source_fingerprint')
+            or service.review_fingerprint(current) != issue['source_fingerprint']):
+        raise ValueError('Online retry skipped because the staged files changed.')
 
 
 def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None):
@@ -33,12 +54,8 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
 
         if choice == "1":
             auto_ingest = True
-            # Auto-Ingest explicitly includes archive-backed source retirement.
-            # The finalizer is the only destructive authority: it requires
-            # verified original-delivery and corrected-library ZIPs, complete
-            # physical source coverage, durable receipts and resumable
-            # quarantine before removing anything. Unresolved shared delivery
-            # siblings remain untouched, even if other albums are finalized.
+            # Only the finalizer retires sources. A shared download stays
+            # until every album it supplied has a verified library backup.
             allow_source_cleanup = True
             service.print("\nAutomatically ingesting verified music...")
             service.print("  Archive-backed cleanup enabled for fully completed deliveries.")
@@ -254,8 +271,25 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                 return
     rescanned = set()
     unique_index = 0
-    for album_index, (key, album) in enumerate(ordered_albums):
-        if auto_ingest:
+    # Only the first pass can add work. Keep the original album object and
+    # its revision-checked audio cache until the end of this run.
+    retries = {}
+    retry_attempts = recovered = 0
+    def retry_albums():
+        for key in retries:
+            yield key, albums[key]
+
+    for album_index, (key, album) in enumerate(chain(ordered_albums, retry_albums())):
+        inspection_cache = {}
+        retrying = album_index >= len(ordered_albums)
+        if retrying:
+            pending, inspection_cache = retries[key]
+            owner = None
+            position = album_index - len(ordered_albums) + 1
+            service.print(f"Retrying online verification {position}/{len(retries)} · {album['album']}")
+            terminal.mixie_events.emit('provider_retry', album_id=terminal.mixie_events.album_key(album),
+                                       index=position, total=len(retries), album=album['album'])
+        elif auto_ingest:
             owner = duplicate_index.source(key) if duplicate_index else None
             if owner is None:
                 unique_index += 1
@@ -279,11 +313,20 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
             continue
 
         evidence_fingerprint = None
+        scanning = False
         if auto_ingest:
             if terminal.mixie_events.enabled():
                 album['_event_album_id'] = terminal.mixie_events.album_key(album)
             terminal.publish_album_snapshot(album)
         try:
+            if retrying:
+                _check_retry(service, pending, album)
+                # The previous diagnostic stays in the on-disk checkpoint until
+                # a new result replaces it or a verified receipt supersedes it.
+                review_queue.remove(pending)
+                for entry in inspection_cache.values():
+                    entry['retry_missing'] = True
+                album['_fingerprint_cache'] = inspection_cache
             if auto_ingest:
                 source_issue = {
                     "import_name": key[0],
@@ -332,7 +375,7 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                         terminal.publish_album_result(album, "awaiting_apply", reason="Approval saved in Review")
                         review_queue.append(deepcopy(saved_issue))
                         continue
-            if auto_ingest and album.get('organized'):
+            if auto_ingest and not retrying and album.get('organized'):
                 prior_issue = service._album_issue(album)
                 cache = mixie_fingerprint_copies.prepare(
                     album, pinned_folders, [i for i in service.load_review_queue() if i.get('import_name') == key[0]])
@@ -349,7 +392,7 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                         review_queue.append(retained)
                         terminal.publish_album_result(album, 'needs_review', reason=reason)
                         continue
-            if auto_ingest and service._import_first_enabled() and not matched_pending:
+            if auto_ingest and not retrying and service._import_first_enabled() and not matched_pending:
                 import ingest.ownership as ownership
                 owned=ownership.owned_receipt(service,album)
                 if owned is not None:
@@ -365,10 +408,18 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
             # Bind diagnostics to the payload present BEFORE provider work.
             # A later error cannot authorize evidence for changed source bytes.
             evidence_fingerprint = service.review_fingerprint(service._album_issue(album))
+            if retrying and evidence_fingerprint != pending['source_fingerprint']:
+                raise ValueError('Staged files changed before the provider retry.')
             # Automatic rechecks never replay human choices. Reconciliation keeps
             # unapproved drafts on failure; approved work is applied only by Review.
+            if auto_ingest:
+                inspection_cache = album.setdefault('_fingerprint_cache', {})
+            if retrying:
+                retry_attempts += 1
+            scanning = True
             plan = service.preview_album(album, api_key, reviewed_decision=None, artwork_decision=None,
-                                 manual_fields=None, interpretation=None, auto_mode=auto_ingest)
+                                         manual_fields=None, interpretation=None, auto_mode=auto_ingest)
+            scanning = False
 
             if test_copies or commit or auto_ingest:
                 if auto_ingest:
@@ -398,8 +449,14 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                                                     album=album['album'],
                                                     artist=(plan.get('_batch_common') or {}).get('album_artist'))
                     completed[key] = receipt
+                    if retrying:
+                        recovered += 1
+                        service.print(f"Online verification recovered: {album['album']}")
                     terminal.publish_album_result(album, 'library_verified',
                                                   reason='Archive verification follows')
+                elif retrying:
+                    review_queue.append(pending)
+                    terminal.publish_album_result(album, 'provider_unavailable', reason='Retry produced no verified import.')
 
         except (Exception, KeyboardInterrupt) as error:
             if auto_ingest and album.get('organized') and os.path.lexists(
@@ -407,13 +464,6 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                 service.print("Album regrouping was interrupted. Run Ingest Music again to resume it.")
                 return
             interrupted = isinstance(error, KeyboardInterrupt)
-            service.print(f"\nNeeds review: {album['album']}")
-            service.print("Reason: User interrupted; saving progress for a later retry."
-                  if interrupted else f"Reason: {error}")
-            review.show_track_problems(getattr(error, "details", None))
-            terminal.publish_album_result(album, 'needs_review',
-                reason='User interrupted; retry later.' if interrupted else str(error))
-
             details = {"kind": "interrupted"} if interrupted else {}
 
             if isinstance(error, (review.AlbumReviewRequired, review.LibraryFileConflict, service.ProviderUnavailable)):
@@ -446,7 +496,7 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                     "kind": "required_metadata",
                     "fields": error.fields
                 }
-            elif not interrupted:
+            elif scanning and not interrupted:
                 provider_error = lookup.provider_error_evidence("musicbrainz", error)
                 if provider_error["retryable"]:
                     details = {"kind": "provider_unavailable", "retryable": True,
@@ -467,7 +517,7 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                 details.setdefault('source_fingerprint', evidence_fingerprint)
             else:
                 details['source_fingerprint'] = None
-            review_queue.append({
+            issue = {
                 "import_name": key[0],
                 "details": details,
                 "album": album["album"],
@@ -482,10 +532,30 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                 ],
                 **({'source_fingerprint': details['source_fingerprint']}
                    if details.get('source_fingerprint') else {})
-            })
+            }
+            if retrying and pending in review_queue:
+                review_queue.remove(pending)
+            review_queue.append(issue)
+            # An exception during publication might follow a write. Only
+            # retry provider failures during the read-only planning phase.
+            deferred = (auto_ingest and scanning and not retrying and _waiting(issue)
+                        and details.get('retryable') is True and stable
+                        and details.get('source_fingerprint') == evidence_fingerprint
+                        and not any(service._pending_retry_has_user_choices(row) for row in matched_pending))
+            if deferred:
+                retries[key] = issue, inspection_cache
+            title = 'Awaiting provider' if _waiting(issue) else 'Needs review'
+            service.print(f"\n{title}: {album['album']}")
+            service.print(f"Reason: {issue['reason']}")
+            if deferred:
+                service.print("Will retry after the remaining albums.")
+            elif not _waiting(issue):
+                review.show_track_problems(getattr(error, "details", None))
+            terminal.publish_album_result(album, 'provider_deferred' if deferred else issue['status'],
+                                          reason=issue['reason'])
         # Checkpoint pending reviews before beginning the next album. The last
         # album is immediately followed by the existing batch-end atomic save.
-        if auto_ingest and review_queue and (interrupted or album_index < len(ordered_albums) - 1):
+        if auto_ingest and review_queue and (interrupted or album_index < len(ordered_albums) + len(retries) - 1):
             token = service._review_checkpoint.set(True)
             try:
                 # Save pending recovery data without repetitive full archive checks.
@@ -497,9 +567,10 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
             service.print("Ingestion interrupted. Completed review decisions remain saved.")
             break
 
-    # Import-first plus mandatory verified ZIP archives and crash-safe source
-    # cleanup. Never delete on a bare import-only receipt; the finalizer
-    # verifies both ZIPs, their payloads, and the live library first.
+    if retries:
+        service.print(f"Provider retries: {retry_attempts} attempted, {recovered} verified.")
+
+    # The finalizer verifies the live library against its album ZIP before cleanup.
     if auto_ingest and service._import_first_enabled():
         import mixie_finalizer
         def _archive_progress(message):
@@ -575,27 +646,30 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
             service.print(f'Archive layout needs attention: {error}')
         approved_count = sum(entry.get('review_status') == 'reviewed' and not service._archive_pending(entry)
                              for entry in review_queue)
-        pending_count = len(review_queue) - archive_pending - approved_count
+        provider_waiting = sum(_waiting(entry) and entry.get('review_status') != 'reviewed'
+                               and not service._archive_pending(entry) for entry in review_queue)
+        pending_count = len(review_queue) - archive_pending - approved_count - provider_waiting
         terminal.mixie_events.emit('run_summary', newly_archived=archived_count,
             previously_imported=len(previous_keys), library_only=recorded_count-finalized_new,
             purged=len(set(purged)), quarantined=len(set(cleaned)), awaiting_cleanup=awaiting_cleanup,
             library_snapshots=sorted(proofs.get('library_snapshots', ())), cleanup_problems=list(finalization_errors), needs_review=pending_count,
             approved=approved_count, archive_pending=archive_pending, errors=error_count, inbox_deferred=inbox_problems,
+            provider_waiting=provider_waiting, provider_retried=retry_attempts, provider_recovered=recovered,
             **archive_summary)
         service._ingest_report(archived_count, already_verified,
                        pending_count,
                        error_count, set(cleaned), set(purged), awaiting_cleanup=awaiting_cleanup,
                        verified_library=archive_pending,
                        inbox_problems=inbox_problems,
-                       provider_waiting=sum(entry.get('details', {}).get('kind') == 'provider_unavailable'
-                                            for entry in review_queue))
+                       provider_waiting=provider_waiting)
         service.print(f'Needs your review: {pending_count} | Approved to apply: {approved_count} | Awaiting backup: {archive_pending}')
         service.print('Completed albums have a verified library backup. Only library albums are backed up.')
         if archive_pending:
             service.print(f'{archive_pending} import(s) await required album archive verification; no metadata reapproval needed.')
             service.print('Use Review Manager → Finish / Retry Required Archives, or --finalize-verified.')
         to_review = [entry for entry in review_queue
-                     if entry.get('review_status') != 'reviewed' and not service._archive_pending(entry)]
+                     if entry.get('review_status') != 'reviewed' and not service._archive_pending(entry)
+                     and not _waiting(entry)]
         if to_review and os.environ.get("MIXIE_GUI_REVIEW") != "1":
             service.print(f"\nMIXIE: {len(to_review)} album(s) genuinely need your attention.")
             try:
@@ -612,7 +686,10 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
         service.print("\nFinalizing ingestion archives...")
 
         try:
-            review_queue = service.reconcile_review_queue(review_queue)
+            if retries:
+                review_queue = service.reconcile_review_queue(review_queue, rescanned=rescanned)
+            else:
+                review_queue = service.reconcile_review_queue(review_queue)
             review_path = service.save_review_queue(review_queue)
             service.print(
                 f"\nReview queue saved: "
@@ -706,7 +783,7 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                     else:review_queue.append({**issue,**latest})
             service.save_review_queue(review_queue)
         service._ingest_report(recorded_count, already_verified,
-                       sum(not service._archive_pending(entry) for entry in review_queue), error_count, cleaned, purged,
+                       sum(not service._archive_pending(entry) and not _waiting(entry) for entry in review_queue), error_count, cleaned, purged,
                        awaiting_cleanup=len(set(cleaned) - set(latest_purged)),
                        verified_library=len([key for key in completed if key not in recorded_keys]),
                        provider_waiting=sum(issue.get("details", {}).get("kind") == "provider_unavailable" for issue in review_queue))
@@ -714,7 +791,7 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
         # A deliberately reviewed batch is not another request for manual work.
         needing_attention = [entry for entry in review_queue
                              if entry.get("review_status") != "reviewed"
-                             and not service._archive_pending(entry)]
+                             and not service._archive_pending(entry) and not _waiting(entry)]
         archive_pending_count = sum(service._archive_pending(entry) for entry in review_queue)
         if archive_pending_count:
             service.print(f"\nMIXIE: {archive_pending_count} album(s) imported but awaiting source archive verification; no metadata review needed.")

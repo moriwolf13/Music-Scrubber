@@ -17,6 +17,22 @@ The terminal has an interactive Sync command in menu option 3. For a comparison 
 .venv/bin/python mixie.py --sync-preview "/path/to/Music"
 ```
 
+## One folder per album
+
+Select **Folders & files → Music + Cover Only** to put all discs together and name each track by title. For example, the folder `For One Night Only/` can contain `Authority.flac`, `Chaos Control.flac` and `cover.jpg`. MIXIE looks for front artwork in the album and disc folders, then checks embedded pictures. If there is no artwork it still copies the music. Booklets, cue sheets, lyrics and other extras stay in the library.
+
+The preset selects **Update** and turns off trash cleanup. Player compatibility, device backup, discovery and free space settings stay as you set them. You can change any field before previewing. **Save profile** remembers the layout for this player. For tracks alone, clear **Compatibility → Include cover.jpg**.
+
+- Two different albums with the same title get artist names in their folder names. If the artist is also the same, a short edition identifier distinguishes them. Repeated track names get a disc or track number when needed.
+- MIXIE spells the compilation credit **Various Artists** consistently on exported copies. Individual performers keep their names. The first sync after upgrading may show **Update** for copies with all-caps credits. The library files stay untouched.
+- A verified cover MIXIE created can move with its album. A custom image, an ambiguous old set of covers or an unrelated file stays where it is. Changing layouts never requests a blanket cleanup of the card.
+
+To preview this layout from the terminal, substitute the mounted music folder. Add your saved profile name in quotes after the folder to include that player's compatibility settings.
+
+```sh
+.venv/bin/python mixie.py --sync-preview "/path/to/Music" --music-and-cover
+```
+
 ## What each mode can do
 
 | Mode | Behavior |

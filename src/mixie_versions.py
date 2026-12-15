@@ -119,6 +119,25 @@ def preferred_credit(value):
     return _PREFERRED.get(key, value)
 
 
+def compilation_credit(value):
+    """Normalize the compilation placeholder without interpreting artist names."""
+    if isinstance(value, str) and ' '.join(value.casefold().split()) == 'various artists':
+        return 'Various Artists'
+    return value
+
+
+def compilation_changes(tags):
+    """Only replace a whole credit. Never collapse a list of performers."""
+    changes = {}
+    for field in ('artist', 'album_artist'):
+        values = tags.get(field) or ()
+        if len(values) == 1:
+            credit = compilation_credit(values[0])
+            if credit != values[0]:
+                changes[field] = credit
+    return changes
+
+
 def credit_key(value):
     return ' '.join(unicodedata.normalize('NFKC', preferred_credit(value) or '').translate(str.maketrans({'’':"'", '‘':"'", '–':'-', '‑':'-'})).casefold().split())
 

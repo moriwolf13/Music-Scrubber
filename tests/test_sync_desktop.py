@@ -58,6 +58,31 @@ class DesktopSync(WorkspaceCase):
         self.assertEqual(opts.backup_keep, 2)
         dlg.reject()
 
+    def test_music_and_cover_preserves_player_settings_and_previews_in_place(self):
+        from PySide6.QtWidgets import QPushButton
+        self.window.sync.request()
+        dlg = self.window.sync.dialog
+        setup = dlg.setup
+        setup.path.setText(str(self.music))
+        setup.h2()
+        setup.form['reserve'].setValue(.03)
+        setup.form['mode'].setCurrentText('Mirror')
+        setup.form['empty_trash'].setChecked(True)
+        button, = [b for b in setup.findChildren(QPushButton) if b.text() == 'Music + Cover Only']
+        button.click()
+        opts = setup.options()
+        self.assertEqual((opts.mode, opts.empty_trash), ('Update', False))
+        self.assertEqual((opts.reserve, opts.artwork), (.03, 'JPEG'))
+        self.assertTrue(opts.external_cover and opts.replaygain and opts.omit_single_disc)
+        self.assertEqual(opts.folders, ('Album',))
+        self.assertEqual(opts.discs, 'Combined')
+        self.assertEqual(setup.example.text(), 'Panic/Dramophone.flac')
+        dlg.preview_btn.click()
+        self.wait(dlg)
+        self.assertEqual(dlg.stack.currentIndex(), 1, dlg.status.text())
+        self.assertFalse(list(self.music.iterdir()))
+        dlg.reject()
+
     def test_interactive_selection_and_verified_transfer(self):
         import gui.sync as ui
         self.window.sync.request()

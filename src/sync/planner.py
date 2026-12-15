@@ -1,11 +1,12 @@
 """Read-only Sync planning. No provider, fingerprint or library write operations."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 import shutil
 import hashlib
+import re
 
 from mixie_versions import preferred_credit
 
@@ -135,6 +136,8 @@ def policy(track, options, cover=False):
     if cover:
         return digest(['cover', options.resolution])
     fields = [options.artwork, options.resolution, options.omit_single_disc, track.discs]
+    if track.compilation_fix:
+        fields.append('Various Artists')
     if options.replaygain:
         from sync.loudness import VERSION
         fields.append(VERSION)
@@ -171,6 +174,9 @@ def cached_track(entry, summary):
         return None
     try:
         t = Track(file=entry, **values)
+        if 'compilation_fix' not in values and 'Various Artists' in (t.artist, t.credit):
+            # Old inventories kept the display spelling, not the actual tag.
+            return None
         return replace(t, credit=preferred_credit(t.credit), artist=preferred_credit(t.artist))
     except TypeError:
         return None
@@ -223,12 +229,17 @@ def _album_covers(plan, outputs):
             plan.warnings.append(f'Multiple albums in {folder}. Skipping shared cover.jpg.')
             continue
         image = None
-        for key in keys:
-            for name in ('cover.jpg', 'cover.jpeg', 'cover.png', 'folder.jpg', 'front.jpg', 'cover.webp'):
-                image = indexed.get(folded(Path(key).parent / name))
+        parents = sorted({Path(k).parent for k in keys})
+        album_roots = sorted({p.parent for p in parents if p.parent != Path('.')
+                              and re.fullmatch(r'(?:disc|disk|cd)[ ._-]*\d+(?:\s+of\s+\d+)?', p.name, re.I)})
+        for parent in dict.fromkeys(album_roots + parents):
+            for name in ('cover.jpg', 'cover.jpeg', 'cover.png', 'folder.jpg', 'folder.png',
+                         'front.jpg', 'front.png', 'cover.webp'):
+                image = indexed.get(folded(parent / name))
                 if image:
                     break
             if image:
+                key = keys[0]
                 break
         if not image:
             key = next((k for k in keys if plan.tracks[k].image_size), None)
@@ -237,6 +248,24 @@ def _album_covers(plan, outputs):
             image = plan.tracks[key].file
         target = str(folder / 'cover.jpg')
         yield '@cover/' + target, target, image, plan.tracks[key]
+
+
+def _cover_jobs(plan, outputs):
+    """Let one verified, managed cover follow its album during a layout change."""
+    covers = list(_album_covers(plan, outputs))
+    counts = Counter(track.edition for _, _, _, track in covers)
+    wanted = {key for key, _, _, _ in covers}
+    old = defaultdict(list)
+    for key, row in plan.prior['files'].items():
+        if (key.startswith('@cover/') and key not in wanted and row.get('owned')
+                and row.get('library') == plan.library_key
+                and Path(row['target']).name.casefold() == 'cover.jpg'):
+            old[row.get('group')].append(key)
+    for key, target, source, track in covers:
+        candidates = old[track.edition]
+        if len(candidates) == counts[track.edition] == 1 and key not in plan.prior['files']:
+            key = candidates[0]
+        yield key, target, source, track, True
 
 
 def _pending(plan):
@@ -361,7 +390,7 @@ def preview(destination, options=None, progress=lambda *_: None):
     outputs = dict(destinations(plan.tracks, options))
     wanted = [(key, target, files[key], plan.tracks[key], False) for key, target in outputs.items()]
     if options.external_cover:
-        wanted.extend((*item, True) for item in _album_covers(plan, outputs))
+        wanted.extend(_cover_jobs(plan, outputs))
     for idx, (key, target, source, track, cover) in enumerate(wanted):
         if key in ambiguous:
             continue

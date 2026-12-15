@@ -20,6 +20,7 @@ from mutagen import MutagenError
 
 import constants
 import ingest.pairing as pairing
+from mixie_versions import compilation_credit
 import sort
 import tag
 
@@ -127,8 +128,8 @@ def _inventory(sources):
             # A real title such as "Music" can be supplied as an album tag.
             provisional = normalize(album) in ('', 'unknown', 'unknown album')
             album = (folder or 'Unknown Album') if provisional else album
-            artist = _field(metadata, 'artist')
-            album_artist = _field(metadata, 'album_artist')
+            artist = compilation_credit(_field(metadata, 'artist'))
+            album_artist = compilation_credit(_field(metadata, 'album_artist'))
             if provisional and ' - ' in album:
                 prefix, candidate = album.split(' - ', 1)
                 if normalize(prefix) in {normalize(v) for v in (artist, album_artist) if v} and candidate.strip():

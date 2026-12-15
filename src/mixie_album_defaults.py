@@ -3,6 +3,7 @@ from collections import Counter
 import re
 
 import tag
+from mixie_versions import compilation_credit
 
 
 def _votes(rows, field):
@@ -22,6 +23,8 @@ def _votes(rows, field):
                     continue
             if field == 'artist':
                 value = re.split(r'\s+(?:feat\.?|ft\.?|featuring)\s+', value, maxsplit=1, flags=re.I)[0].strip()
+            if field in ('artist', 'album_artist'):
+                value = compilation_credit(value)
             key = tag._normalize_label(value)
             if key:
                 spelling.setdefault(key, value)

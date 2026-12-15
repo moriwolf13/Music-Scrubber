@@ -32,6 +32,7 @@ MAX_PROVIDER_BYTES = 2_000_000
 MAX_FINGERPRINT_BYTES = 1_000_000
 _acoustid_lock = Lock()
 _last_acoustid_request = None
+_acoustid_cooldown_until = 0.0
 
 
 def _finite_number(value, *, positive=False, maximum=None):
@@ -136,15 +137,25 @@ def inspect_audio(path):
 def identify_audio(fingerprint, api_key):
     fingerprint = _validated_fingerprint(fingerprint)
     request = acoustid.request_for(fingerprint, api_key)
-    global _last_acoustid_request
+    global _last_acoustid_request, _acoustid_cooldown_until
     with _acoustid_lock:
         now = time.monotonic()
+        delay = max(0.0, _acoustid_cooldown_until - now)
+        if delay > LOOKUP_TIMEOUT:
+            raise URLError("AcoustID requested a longer cooldown. Try again later.")
         if _last_acoustid_request is not None:
-            delay = max(0, 1.0 - (now - _last_acoustid_request))
-            if delay:
-                time.sleep(delay)
+            delay = max(delay, 1.0 - (now - _last_acoustid_request))
+        if delay:
+            time.sleep(delay)
         _last_acoustid_request = time.monotonic()
-    return acoustid.results(request, urlopen, LOOKUP_TIMEOUT, MAX_PROVIDER_BYTES)
+        try:
+            return acoustid.results(request, urlopen, LOOKUP_TIMEOUT, MAX_PROVIDER_BYTES)
+        except URLError as error:
+            from providers.musicbrainz import retry_after
+            wait = retry_after(error)
+            if wait and lookup.provider_error_evidence('acoustid', error)['retryable']:
+                _acoustid_cooldown_until = time.monotonic() + wait
+            raise
 
 
 def _evidence_error(stage, error, *, recording_id=None, code="provider_error"):
@@ -182,7 +193,7 @@ def collect_recording_candidates(matches):
     return _parse_candidates(matches)[0]
 
 
-def collect_recording_evidence(fingerprint, api_key, *, max_candidates=MAX_RECORDING_LOOKUPS):
+def collect_recording_evidence(fingerprint, api_key, *, max_candidates=MAX_RECORDING_LOOKUPS, partial=None):
     """Collect bounded provider snapshots, including errors and unhydrated IDs.
 
     Returns fingerprint, matches (raw AcoustID response rows), candidates (ID to
@@ -204,8 +215,13 @@ def collect_recording_evidence(fingerprint, api_key, *, max_candidates=MAX_RECOR
     evidence = {"fingerprint": fingerprint, "matches": [], "candidates": {},
                 "recordings": {}, "hydration_skips": {}, "errors": [],
                 "complete": False, "lookup_state": "unavailable", "retryable": False}
+    # During a single run an interrupted MusicBrainz lookup need not repeat
+    # a successful AcoustID lookup. Parse the original scores again.
+    reuse = (partial and partial.get('fingerprint') == fingerprint and partial.get('lookup_state') == 'partial'
+             and partial.get('errors') and all(e.get('stage') == 'musicbrainz' and e.get('retryable')
+                                               for e in partial['errors']))
     try:
-        evidence["matches"] = deepcopy(identify_audio(fingerprint, api_key))
+        evidence["matches"] = deepcopy(partial['matches'] if reuse else identify_audio(fingerprint, api_key))
     except Exception as error:
         if isinstance(error, AssertionError):
             raise
@@ -225,7 +241,9 @@ def collect_recording_evidence(fingerprint, api_key, *, max_candidates=MAX_RECOR
             to_hydrate.append(identifier)
     for identifier in to_hydrate[:max_candidates]:
         try:
-            details = lookup.get_recording_details(identifier)
+            details = partial['recordings'].get(identifier) if reuse else None
+            if details is None:
+                details = lookup.get_recording_details(identifier)
             if not isinstance(details, dict) or details.get("id") != identifier:
                 raise ValueError("MusicBrainz returned a missing or mismatched recording ID.")
             evidence["recordings"][identifier] = deepcopy(details)
@@ -406,7 +424,8 @@ def _audit_track_result(path, api_key, release_id=None, cache=None):
                 cache[path] = entry
         evidence = entry.get("evidence")
         if evidence is None or not evidence["complete"]:
-            evidence = collect_recording_evidence(entry["fingerprint"], api_key)
+            retry = {'partial': evidence} if entry.pop('retry_missing', False) else {}
+            evidence = collect_recording_evidence(entry["fingerprint"], api_key, **retry)
             entry["evidence"] = deepcopy(evidence)
         if _file_revision(path) != revision:
             if cache is not None:

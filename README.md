@@ -21,6 +21,8 @@ Open the desktop app with `.venv/bin/python mixie.py --gui` or the terminal menu
 2. Put your downloads in the Inbox. In **Auto-Ingest**, select **Scan inbox & staging**. The track list shows what MIXIE is scanning and which albums need a decision. **View transcript** opens the run log.
 3. Open **Review** for any albums that need attention. A new Auto-Ingest rebuilds this list from the current Inbox and staging folders, so apply any review decisions you want to keep before starting another scan.
 
+If AcoustID or MusicBrainz drops out, MIXIE finishes the other albums and retries the interrupted checks once. Albums still waiting for a service stay in staging. You can see them in **Review → Awaiting provider** and try again with the next scan.
+
 To stage downloads offline, run `.venv/bin/python mixie.py --stage-only`. To see which albums are waiting for review or verification, run `.venv/bin/python mixie.py --queue-status`.
 
 ## Review an album
@@ -36,7 +38,9 @@ Older installation with a large backup folder? After checking the library, use *
 
 ## Sync a player
 
-Open **Sync** in the desktop app and choose a mounted music folder. Set the folder order, filenames, artwork and free space to keep. Choose **Preview sync** to compare tracks without changing either collection. Expand the list to adjust individual albums or tracks before you start. Choose **Compatibility → Use H2 settings** for JPEG artwork and Track ReplayGain on the player copies. **Device backup** can save Rockbox settings and playlists separately. It starts disabled for each card. The [Sync guide](docs/SYNC.md) covers device profiles, copying new music into Inbox and the rules for removing files.
+Open **Sync** and choose a mounted music folder. **Folders & files → Music + Cover Only** puts the tracks from each album together with one `cover.jpg` when artwork is available. You can also choose your own layout. **Compatibility → Use H2 settings** enables embedded JPEG artwork and Track ReplayGain on the player copies.
+
+Choose **Preview sync** to compare tracks without changing either collection. Expand the list to select individual albums or tracks. **Device backup** can save Rockbox settings and playlists separately. It starts disabled for each card. The [Sync guide](docs/SYNC.md) covers profiles, copying new music into Inbox and the rules for removing files.
 
 For a read-only comparison from the terminal, replace the path with your destination.
 

@@ -31,7 +31,7 @@ class Review(QWidget):
         header, line = box(True)
         self.scope = QComboBox()
         self.scope.setAccessibleName('Review list')
-        self.scope.addItems(['Needs review', 'Apply All queue'])
+        self.scope.addItems(['Needs review', 'Apply All queue', 'Awaiting provider'])
         self.scope.activated.connect(self.select_scope)
         line.addWidget(self.scope)
         self.picker = QComboBox()
@@ -179,7 +179,7 @@ class Review(QWidget):
         if self.edits:
             # Keep the current list on screen if saving the current draft fails.
             with QSignalBlocker(self.scope):
-                self.scope.setCurrentIndex(int(self.row['ready']))
+                self.scope.setCurrentIndex(self.scope_for(self.row))
             def switch():
                 self.scope.setCurrentIndex(index)
                 self.populate(self.rows)
@@ -187,22 +187,29 @@ class Review(QWidget):
         else:
             self.populate(self.rows)
 
+    @staticmethod
+    def scope_for(row):
+        return 2 if row.get('provider_waiting') else int(row['ready'])
+
     def populate(self, rows, preferred=None, track=None, notice=None, *, advance=False):
         old_index = max(0,self.picker.currentIndex())
         self.rows = rows
         self.disarm()
         n = sum(r['ready'] for r in rows)
-        self.scope.setItemText(0, f'Needs review ({len(rows)-n})')
+        waiting = sum(self.scope_for(r) == 2 for r in rows)
+        self.scope.setItemText(0, f'Needs review ({len(rows)-n-waiting})')
         self.scope.setItemText(1, f'Apply All queue ({n})')
+        self.scope.setItemText(2, f'Awaiting provider ({waiting})')
         target = next((r for r in rows if preferred in (r['id'],r['folder'])), None)
         if target:
-            self.scope.setCurrentIndex(int(target['ready']))
+            self.scope.setCurrentIndex(self.scope_for(target))
         queued = self.scope.currentIndex() == 1
-        visible = [r for r in rows if r['ready'] == queued]
+        visible = [r for r in rows if self.scope_for(r) == self.scope.currentIndex()]
         with QSignalBlocker(self.picker):
             self.picker.clear()
             for row in visible:
-                prefix = ('Cleanup pending' if row.get('cleanup') else 'Backup pending' if row['backup'] else 'Needs attention' if row['blocked']
+                prefix = ('Awaiting provider' if row.get('provider_waiting') else
+                          'Cleanup pending' if row.get('cleanup') else 'Backup pending' if row['backup'] else 'Needs attention' if row['blocked']
                           else '✓ Reviewed' if row['ready'] else '1 choice' if row['choices']==1
                           else f"{row['choices']} choices" if row['choices'] else 'Review')
                 self.picker.addItem(f"{prefix}   ·   {row['name']}", row['id'])
@@ -220,6 +227,10 @@ class Review(QWidget):
             self.backup.reset()
             if not rows:
                 self.empty.setText('Review queue clear.')
+            elif self.scope.currentIndex() == 2:
+                self.empty.setText('No albums are waiting for online verification.')
+            elif not queued and waiting and len(rows) == waiting + n:
+                self.empty.setText('No manual decisions needed. See Awaiting provider for interrupted lookups.')
             elif queued:
                 self.empty.setText('Your Apply All queue is empty. Mark an album reviewed to add it here.')
             else:
@@ -494,7 +505,7 @@ class Review(QWidget):
             row = self.row
             start = self.rows.index(row) + 1
             order = self.rows[start:] + self.rows[:start-1]
-            next_id = next((r['id'] for r in order if not r['ready'] and not r['backup']), None)
+            next_id = next((r['id'] for r in order if self.scope_for(r) == 0 and not r['backup']), None)
             def added(_):
                 self.scope.setCurrentIndex(0)
                 self.load(next_id, notice=f"✓ {row['name']} added to Apply All.")

@@ -18,8 +18,9 @@ from PySide6.QtWidgets import (
 import mixie_config as config
 import sync.planner as engine
 from sync.planner import DANGER, WRITES
-from sync.devices import (BACKUP_FIELDS, card_backup, LEVELS, MODES, VERIFICATION, Options, eject, identify, preferences,
-                                profile_options, remember, removable, write_state)
+from sync.devices import (BACKUP_FIELDS, card_backup, LEVELS, MODES, MUSIC_AND_COVER, VERIFICATION,
+                          Options, eject, identify, preferences, profile_options, remember,
+                          removable, write_state)
 from sync.files import roots
 from sync.transfer import Cancelled, Control, apply
 from gui.widgets import box, button, label, scroll
@@ -117,6 +118,9 @@ class Setup(QWidget):
             form.addRow(title, control)
 
         files = form('Folders && files')
+        files.addRow(row(button('Music + Cover Only', self.music_and_cover),
+                         label('One folder per album with all tracks and cover.jpg. '
+                               'Uses Update and leaves trash alone.', 'muted', True)))
         field(files, 'Sync mode', 'mode', choice(MODES))
         self.levels = [choice(LEVELS) for _ in range(4)]
         files.addRow('Folder order', row(*self.levels))
@@ -170,6 +174,9 @@ class Setup(QWidget):
                         button('Save workstation preferences', self.save_workstation), None))
         work.addRow(label('Queue prepares a new preview only. Transfers always wait for your approval.', 'muted', True))
         self.load()
+
+    def music_and_cover(self):
+        self.set_fields(MUSIC_AND_COVER)
 
     def h2(self):
         self.form['artwork'].setCurrentText('JPEG')
@@ -252,10 +259,16 @@ class Setup(QWidget):
             options = replace(options, trash=trash, empty_trash=card['empty_trash'], **card_backup(card, mount))
             self.trash.setText(trash)
         self.cards.load(options)
+        self.set_fields(asdict(options))
+
+    def set_fields(self, values):
+        folders = values['folders']
         for i, control in enumerate(self.levels):
-            control.setCurrentText(options.folders[i] if i < len(options.folders) else 'None')
+            control.setCurrentText(folders[i] if i < len(folders) else 'None')
         for key, widget in self.form.items():
-            value = getattr(options, key)
+            if key not in values:
+                continue
+            value = values[key]
             if isinstance(widget, QCheckBox):
                 widget.setChecked(value)
             elif isinstance(widget, QDoubleSpinBox):

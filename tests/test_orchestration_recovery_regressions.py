@@ -62,7 +62,7 @@ class IngestFailureEvidenceTests(WorkspaceCase):
             details['source_fingerprint'] = pin
         return exception(details)
 
-    def ingest_failure(self, error, *, change_source=None):
+    def ingest_failure(self, error, *, change_source=None, attempts=1):
         for path, data in self.payload.items():
             path.write_bytes(data)
         mixie.save_review_queue([])
@@ -85,9 +85,9 @@ class IngestFailureEvidenceTests(WorkspaceCase):
              patch('builtins.input', return_value='n'), redirect_stdout(StringIO()):
             mixie._main('1')
         stage.assert_called_once_with()
-        preview.assert_called_once()
+        self.assertEqual(attempts, preview.call_count)
         commit.assert_not_called()
-        self.assertEqual([error.details], raised, 'Failure capture must not mutate the exception snapshot')
+        self.assertEqual([error.details] * attempts, raised, 'Failure capture must not mutate the exception snapshot')
         pending = mixie.load_review_queue()
         self.assertEqual(1, len(pending))
         saved = pending[0]
@@ -125,7 +125,9 @@ class IngestFailureEvidenceTests(WorkspaceCase):
             with self.subTest(exception=exception.__name__):
                 error = self.failure(exception)
                 self.assertNotIn('source_fingerprint', error.details)
-                saved = self.ingest_failure(error)
+                # Only a fresh, source-bound service interruption gets a second attempt.
+                attempts = 2 if exception is mixie.ProviderUnavailable else 1
+                saved = self.ingest_failure(error, attempts=attempts)
                 self.assertEqual(self.fingerprint, saved['source_fingerprint'])
                 self.assertEqual(self.fingerprint, saved['details']['source_fingerprint'])
                 self.assertTrue(ui._fresh_release_evidence(saved))

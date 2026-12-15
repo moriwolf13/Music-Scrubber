@@ -45,6 +45,12 @@ class SyncUpgrade(WorkspaceCase):
             make_audio(source, artist=f'Artist {number}', albumartist='VARIOUS ARTISTS',
                        album='Soundtrack', title=title, tracknumber=str(number))
             shutil.copyfile(source, folder / ('Soundtrack - ' + source.name))
+        # These exact copies predate compilation tag normalization. Refresh
+        # them once, then changing the layout should still cost zero writes.
+        initial = self.sync(filename='album_title')
+        self.assertEqual(23, len(initial.done))
+        self.assertTrue(all(item.startswith('Update') for item in initial.done))
+        self.assertTrue(all(File(f)['albumartist'] == ['Various Artists'] for f in folder.glob('*.flac')))
         self.assertFalse(self.sync(filename='album_title').done)
         # FAT reports the original parent spelling even after a change in capitalization.
         folder.parent.rename(self.player / 'VARIOUS ARTISTS')

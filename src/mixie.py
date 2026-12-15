@@ -3224,7 +3224,9 @@ def main():
         for row in load_review_queue():
             path = Path(tag.staging_folder) / row['import_name']
             state = ('archive pending' if _archive_pending(row) else
-                     'approved, awaiting Apply' if row.get('review_status') == 'reviewed' else 'needs review')
+                     'approved, awaiting Apply' if row.get('review_status') == 'reviewed' else
+                     'awaiting provider' if (row.get('details') or {}).get('kind') == 'provider_unavailable'
+                     else 'needs review')
             print(f"{state} | {row.get('album','Unknown album')} | {len(row.get('tracks',()))} tracks | "
                   + ('staged' if path.is_dir() and not path.is_symlink() else 'source absent'))
         return

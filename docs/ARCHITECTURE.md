@@ -24,11 +24,17 @@ Confirmed duplicate copies can share one review. Distinct editions can coexist i
 
 When the catalog cannot settle the edition, MIXIE can organize a consistently tagged album from its own tracklist and cover. It records that the information came from the files. Conflicting recording evidence or an unexplained gap in the tracklist can still require a decision.
 
+## Interrupted lookups
+
+Auto-Ingest keeps a list of temporary identification failures during the scan. After the other albums finish, it retries each eligible album once before starting backups. It checks that the staged files still match and that no saved decision needs attention. Unchanged files can reuse fingerprints and successful recording lookups from this run. A service cooldown can postpone further requests until a later run.
+
+An unresolved outage appears under **Awaiting provider**. A recording or edition that needs a decision appears under **Needs review**. A successful retry follows the usual verification, library backup and cleanup steps. The retry pass never repeats a failed write.
+
 ## Tags and artwork
 
 | Field | How MIXIE fills it |
 | --- | --- |
-| Album artist | Use a consistent album credit or a clear majority lead artist. Individual tracks keep their own credits. |
+| Album artist | Use a consistent album credit or a clear majority lead artist. Normalize the whole credit `Various Artists` while preserving individual performers. |
 | Track total | Use the matched disc's tracklist. A complete, consistently numbered local disc can supply its own count. |
 | Disc number and total | Omit both tags on a verified single-disc album for Rockbox. Keep disc numbering on multi-disc albums. |
 | Genre | Use the most common usable genre on the album. If none is available, use `Unknown`. |

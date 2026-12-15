@@ -5,6 +5,7 @@ import archive
 import audio
 import constants
 import mixie_recording_tags as recording_tags
+from mixie_versions import compilation_changes, compilation_credit
 import mixie_terminal as terminal
 import os
 import re
@@ -14,7 +15,7 @@ import tag
 
 
 def finish_disc_and_genre_tags(service, plan, album, targets, working_folder):
-    """Respect the approved disc layout. Return writes and tracks assigned Unknown."""
+    """Finish the working copies. Return writes and tracks assigned Unknown."""
     writes = 0
     full_disc_count = (plan.get("release_totals") or {}).get("disc_total")
     if full_disc_count is None and plan.get("numbering_totals"):
@@ -24,8 +25,15 @@ def finish_disc_and_genre_tags(service, plan, album, targets, working_folder):
         writes += tag.remove_uncertain_genre_on_copy(target, working_folder)
         if full_disc_count == 1:
             writes += tag.remove_single_disc_tags_on_copy(target, working_folder)
+    genres = {}
+    for target in targets:
+        metadata = tag.read_track_metadata(target)
+        genres[target] = metadata['genre']
+        for field, value in compilation_changes(metadata).items():
+            writes += tag.replace_reviewed_text_on_copy(target, working_folder, field, value)
+            if tag.read_track_metadata(target)[field] != (value,):
+                raise RuntimeError(f'Compilation credit verification failed on {target.name}.')
     # Fill a missing genre after removing placeholder values.
-    genres = {target: tag.read_track_metadata(target)["genre"] for target in targets}
     present_genres = [value for row in genres.values() for value in row
                       if not tag.is_uncertain_genre(value)]
     source_genre = None
@@ -362,6 +370,9 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
         )
         writes += changes
         for source, expected in labels_by_source.items():
+            for field in ('artist', 'album_artist'):
+                if field in expected:
+                    expected[field] = compilation_credit(expected[field])
             service._verify_recording_tags(copies[source], expected)
         plan['_verified_changes'] = terminal.show_verified_changes(
             album['tracks'], copies, tag_service=tag)

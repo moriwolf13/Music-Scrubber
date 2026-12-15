@@ -15,6 +15,10 @@ import mixie_config as config
 VERIFICATION = ('Quick', 'Standard', 'Deep')
 MODES = ('Update', 'Add only', 'Mirror')
 LEVELS = ('Album artist', 'Track artist', 'Album', 'Genre', 'Year', 'None')
+# These are ordinary profile fields. Keep the player's compatibility,
+# discovery, backup and free-space settings when changing the layout.
+MUSIC_AND_COVER = dict(folders=('Album',), album_format='Album', discs='Combined',
+                       filename='title', external_cover=True, mode='Update', empty_trash=False)
 TRASH = re.compile(r'(?i)\.?(?:trash|trashes|trash-\d+)')
 PROTECTED = {'.rockbox', 'system volume information', '$recycle.bin', 'lost+found',
              'android', 'firmware', '.android_secure', '.spotlight-v100', '.fseventsd'}
