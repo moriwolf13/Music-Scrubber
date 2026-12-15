@@ -1239,7 +1239,7 @@ def _review_track(issue, row, state, save):
 
 def _review_release(issue, details, state, save):
     import reviewing.edition as editions
-    options = editions.candidates({**issue, "details": details, "album": issue.get("album", "")})
+    options, full = editions.options({**issue, "details": details, "album": issue.get("album", "")})
     print("\nChoose the album release/edition, not just a similar album title.")
     page = 0
     page_size = 8
@@ -1250,7 +1250,8 @@ def _review_release(issue, details, state, save):
         print(f"\nRelease suggestions: {len(options)} — page {page + 1}/{total_pages}")
         for index in range(start, min(len(options), start + page_size)):
             option = options[index]
-            print(f"  {index + 1}. {_release_label(option)}")
+            name = editions.label(option) if option.get("edition_count", 1) > 1 else _release_label(option)
+            print(f"  {index + 1}. {name}")
             print(f"     {len(option.get('tracklist') or [])} listed tracks; "
                   f"{len(option.get('missing') or [])} unmatched; "
                   f"status: {_label(option.get('status'), 'not assessed')}")
@@ -1266,7 +1267,12 @@ def _review_release(issue, details, state, save):
             print(f"{number}. {label}")
         print("0. Postpone album — save draft")
         print("Recommended: 0 if the edition is uncertain; manual/offline is only for choices you can supply yourself.")
+        if len(full) > len(options):
+            print(f"  all. Show all {len(full)} editions")
         choice = _ask("Choose album release action").strip()
+        if choice.casefold() == "all" and len(full) > len(options):
+            options, page = full, 0
+            continue
         if choice.casefold() in ("n", "next"):
             page = min(total_pages - 1, page + 1)
             continue
@@ -1293,7 +1299,7 @@ def _review_release(issue, details, state, save):
                 results = lookup.search_album(artist, album)
                 if not isinstance(results, list) or any(not isinstance(item, dict) for item in results):
                     raise ValueError("Malformed release search results.")
-                options = results
+                options, full = results, results
             except AssertionError:
                 raise
             except Exception as error:

@@ -3,7 +3,7 @@ import base64
 import json
 from pathlib import Path
 from PySide6.QtCore import Qt, QSignalBlocker, QTimer
-from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QMessageBox, QProgressBar, QVBoxLayout, QWidget)
 
 from PySide6.QtGui import QColor
@@ -653,12 +653,20 @@ class Review(QWidget):
         layout = QVBoxLayout(dlg)
         layout.addWidget(label('Release matches','section'))
         release = QComboBox()
-        release.addItem('Select a release','')
-        for name,identifier in self.model['editions']:
-            release.addItem(name,identifier)
-        at = release.findData(self.model['chosen'])
-        release.setCurrentIndex(max(0,at))
+        full = self.model.get('all_editions')
+        def populate(show_all=False):
+            selected = release.currentData() if release.count() else self.model['chosen']
+            release.clear()
+            release.addItem('Select a release','')
+            for name, identifier in (full if show_all else self.model['editions']):
+                release.addItem(name, identifier)
+            release.setCurrentIndex(max(0, release.findData(selected)))
+        populate()
         layout.addWidget(release)
+        if full:
+            expand = QCheckBox(f'Show all {len(full)} editions')
+            expand.toggled.connect(populate)
+            layout.addWidget(expand)
         typed = QLineEdit()
         typed.setPlaceholderText('MusicBrainz release ID or URL')
         layout.addWidget(typed)

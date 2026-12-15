@@ -12,6 +12,7 @@ import mixie_delivery_context as delivery
 import mixie_recording_tags as labels
 import review
 import tag
+from ingest import edition_match as match
 
 
 def identifier(raw):
@@ -23,6 +24,12 @@ def identifier(raw):
         raise ValueError('Enter a MusicBrainz release ID or release URL.') from error
 
 
+def _named(album, row):
+    name = row.get('title') or row.get('album') or ''
+    return (match.same_album(match.album_key(album), match.album_key(name))
+            or delivery._album_matches(album, {'album': name, 'disambiguation': row.get('disambiguation')}))
+
+
 def candidates(issue):
     details = issue.get('details') or {}
     items = {r['release_id']:dict(r) for r in details.get('releases', ()) if r.get('release_id')}
@@ -31,6 +38,8 @@ def candidates(issue):
             for label in (rec or {}).get('release-list') or ():
                 key = label.get('id')
                 if key in items:
+                    if label.get('status'):
+                        items[key]['catalog_status'] = label['status']
                     countries = set(mixie_config.release_countries(items[key])) | set(mixie_config.release_countries(label))
                     if countries:
                         items[key]['countries'] = sorted(countries)
@@ -41,16 +50,100 @@ def candidates(issue):
     def priority(row):
         title = tag._normalize_label(row.get('title') or '')
         wanted = tag._normalize_label(issue['album'])
-        named = delivery._album_matches(issue['album'], {'album': row.get('title') or '',
-                                                         'disambiguation': row.get('disambiguation')})
+        named = _named(issue['album'], row)
         return (not (named or title and (wanted == title or wanted.startswith(title+' (') or wanted.startswith(title+' ['))),
                 -len(row.get('matched') or {}), mixie_config.region_rank(row, preferred),
                 title, row.get('date') or '', row['release_id'])
     return sorted(items.values(), key=priority)
 
 
+def _listing(row, records, album):
+    """Combine only complete lists with the same recordings in the same slots."""
+    title = match.album_key(row.get('title') or row.get('album'))
+    if (not title[0] or row.get('errors') or row.get('tracklist_complete') is not True
+            or not row.get('tracklist') or row.get('catalog_status') not in (None, 'Official')):
+        return None
+    tracks, lengths, ratings = {}, {}, set()
+    for track in row['tracklist']:
+        pos = tuple(lookup._positive_integer(track.get(k)) for k in ('disc', 'number'))
+        rid = track.get('recording_id')
+        length = lookup._positive_integer(track.get('length'))
+        credit = review._credit(track)
+        if (None in pos or pos in tracks or not rid or not length or not credit or not track.get('title')):
+            return None
+        record = records.get(rid) or {}
+        printed = dict(track, disambiguation=track.get('recording_disambiguation') or '')
+        version = match.version_key(printed)
+        ratings.update((version[0] | match.version_key(record)[0]) & match.RATINGS)
+        tracks[pos] = (rid, match.printed_key(track['title'], record.get('title') or track.get('recording_title')),
+                       match.credit_key(credit, review._credit(record)), version)
+        lengths[pos] = length
+    mapped = tuple(sorted((str(k), str(v)) for k, v in (row.get('matched') or {}).items()))
+    key = (album if match.same_album(title, album) else title, labels.name_key(review._credit(row)),
+           match.edition_key(row, ratings), tuple(sorted(tracks.items())), mapped)
+    return key, lengths
+
+
+def _shortlist(issue, choices):
+    """Hide sparse appearances on other albums only with a complete named alternative."""
+    tracks = (issue.get('details') or {}).get('tracks', ())
+    if len(choices) <= 8 or len(tracks) < 3:
+        return choices
+    hits = [set((t.get('evidence') or {}).get('recordings') or {}) for t in tracks]
+    if not all(hits):
+        return choices
+
+    def support(row):
+        ids = {t.get('recording_id') for t in row.get('tracklist') or ()}
+        return max(len(row.get('matched') or {}), sum(bool(ids & heard) for heard in hits))
+
+    if not any(_named(issue['album'], row) and row.get('tracklist_complete') and not row.get('errors')
+               and support(row) == len(hits) for row in choices):
+        return choices
+    return [row for row in choices
+            if _named(issue['album'], row) or row['release_id'] == issue.get('chosen_edition')
+            or not row.get('title') or not row.get('tracklist_complete') or row.get('errors')
+            or 2 * support(row) >= len(hits)]
+
+
+def options(issue):
+    """Present a short list but keep every exact ID available for manual selection."""
+    rows = candidates(issue)
+    records = {}
+    for track in (issue.get('details') or {}).get('tracks', ()):
+        records.update((track.get('evidence') or {}).get('recordings') or {})
+    album = match.album_key(issue['album'])
+    groups, by_key = [], {}
+    for row in rows:
+        listing = _listing(row, records, album)
+        if not listing:
+            groups.append([row])
+            continue
+        key, lengths = listing
+        for members, low, high in by_key.setdefault(key, []):
+            # Compare with both extremes so a string of rounding differences
+            # cannot turn into a substantially different song length.
+            if all(high[p] - match.ROUNDING_MS <= t <= low[p] + match.ROUNDING_MS for p, t in lengths.items()):
+                members.append(row)
+                for p, t in lengths.items():
+                    low[p], high[p] = min(low[p], t), max(high[p], t)
+                break
+        else:
+            members = [row]
+            by_key[key].append((members, lengths.copy(), lengths.copy()))
+            groups.append(members)
+    selected = issue.get('chosen_edition')
+    compact = []
+    for members in groups:
+        first = next((r for r in members if r['release_id'] == selected), members[0])
+        compact.append(dict(first, edition_count=len(members)))
+    return _shortlist(issue, compact), rows
+
+
 def label(row):
-    return (f"{review._release_label(row)} · {len(row.get('tracklist') or [])} tracks · "
+    count = row.get('edition_count', 1)
+    prefix = f'{count} editions · ' if count > 1 else ''
+    return (f"{prefix}{review._release_label(row)} · {len(row.get('tracklist') or [])} tracks · "
             f"{len(row.get('matched') or {})} mapped · {row['release_id'][:8]}")
 
 
@@ -231,16 +324,22 @@ def choose(service, issue, issues, selected, *, relative=None, position=None):
 
 
 def terminal(service, issue, issues):
-    options = candidates(issue)
-    for n,r in enumerate(options,1):
-        print(f'{n}. {label(r)}')
-    value=input('Release number, MusicBrainz release ID or URL (Enter to return): ').strip()
+    choices, full = options(issue)
+    while True:
+        for n, row in enumerate(choices, 1):
+            print(f'{n}. {label(row)}')
+        if len(choices) < len(full):
+            print(f'Type all to show all {len(full)} editions.')
+        value = input('Release number, MusicBrainz release ID or URL (Enter to return): ').strip()
+        if value.casefold() != 'all':
+            break
+        choices = full
     if not value:
         return
     if value.isdecimal():
-        if not 1 <= int(value) <= len(options):
+        if not 1 <= int(value) <= len(choices):
             raise ValueError('Select one of the listed releases.')
-        value=options[int(value)-1]['release_id']
+        value=choices[int(value)-1]['release_id']
     print(choose(service,issue,issues,value))
     while True:
         draft=issue['interpretation']

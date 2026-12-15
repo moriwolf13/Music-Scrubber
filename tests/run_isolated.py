@@ -36,6 +36,7 @@ SOURCE_FILES = (
     "ingest/cleanup.py",
     "ingest/discovery.py",
     "ingest/duplicates.py",
+    "ingest/edition_match.py",
     "ingest/finalize_staging.py",
     "ingest/fingerprints.py",
     "ingest/ownership.py",

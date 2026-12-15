@@ -15,6 +15,7 @@ import re
 import review
 import sys
 import tag
+from ingest import album_match
 
 
 def plan_album(
@@ -214,7 +215,7 @@ def plan_album(
                           for field in tag._NUMBERING_FIELDS for suffix in (("_conflict",) if prefix == "local_" else ("",))}
         terminal.pass_status(2, "Album context and release comparison")
         if (standard_album_preference and len(paths) >= 3 and source_manifest.get('provenance')
-                and any(a.get('status') == 'needs_review' for a in audits)):
+                and album_match.worth_checking(audits)):
             terminal.album_stage("Checking the named album against all supplied fingerprints")
             sequence = source_first_plan(after_catalog=True, match_recordings=True)
             if sequence is not None:

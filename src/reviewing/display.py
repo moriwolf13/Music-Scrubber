@@ -184,8 +184,10 @@ def model(service, issue):
             disc = values['disc_number'] or '1'
             positions.setdefault((disc, int(number)), []).append(path)
     collisions = [dict(disc=d, number=n, paths=paths) for (d,n),paths in positions.items() if len(paths)>1]
+    compact, full = editions.options(issue)
     return dict(album=album,tracks=tracks,source=source,originals=originals, collisions=collisions, cover_data=(cover or {}).get('data'),
                 cover_name=Path((cover or {}).get('source') or 'Cover missing').name,
-                editions=[(editions.label(r),r['release_id']) for r in editions.candidates(issue)],
+                editions=[(editions.label(r),r['release_id']) for r in compact],
+                all_editions=[(editions.label(r),r['release_id']) for r in full] if len(compact) < len(full) else [],
                 chosen=issue.get('chosen_edition'), mapped=draft.get('tracks',{}),
                 slots=[(f"{d}.{n}  {t['title']}",(d,n)) for (d,n),t in editions.remote_rows(draft).items()])

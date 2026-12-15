@@ -942,6 +942,9 @@ def delivery_candidates(audits, release_ids, album, *, named_ids=(), scoped=Fals
     Its count is definitive only when all declared media are present. Sparse
     appearances on differently named releases remain discovery hints.
     """
+    from ingest import edition_match
+    target = edition_name(album)
+    album_key = edition_match.album_key(album)
     ids = list(dict.fromkeys(release_ids))
     counts, names, supporters = defaultdict(set), defaultdict(set), defaultdict(set)
     wanted = set(ids)
@@ -958,6 +961,9 @@ def delivery_candidates(audits, release_ids, album, *, named_ids=(), scoped=Fals
                     continue
                 rid = release['id']
                 if name := edition_name(release.get('title')):
+                    if scoped and size >= 3 and name != target and edition_match.same_album(
+                            album_key, edition_match.album_key(release.get('title'))):
+                        name = target
                     names[rid].add(name)
                 supporters[rid].add(str(audit.get('path')))
                 numbers = [_positive_integer(release.get('track-count'))]
@@ -966,7 +972,6 @@ def delivery_candidates(audits, release_ids, album, *, named_ids=(), scoped=Fals
                 counts[rid].update(n for n in numbers if n is not None)
     short = {rid for rid in ids if len(counts[rid]) == 1 and next(iter(counts[rid])) < size}
     eligible = [rid for rid in ids if rid not in short]
-    target = edition_name(album)
     named = {rid for rid in eligible if target and names[rid] == {target}}
     named.update(set(named_ids).intersection(eligible))
     scoped_out = set()

@@ -10,11 +10,15 @@ A fresh checkout stages downloads in their original folder layout. Installations
 
 MIXIE fingerprints tracks with Chromaprint, looks up recordings through AcoustID, and compares the album against MusicBrainz tracklists. A compatible release maps each supplied track to a distinct disc and track position. Among otherwise compatible editions, MIXIE prefers the selected region and falls back to worldwide releases. The defaults are US and explicit.
 
-When fingerprints return conflicting results on a named album, MIXIE first checks which official editions appear in the candidates for every file. For example, “Volume Two” and “Vol. 2” can point to the same album. A hit from another band on one song cannot pull that band's entire catalog into this comparison.
+MIXIE looks for the named album among the releases shared by every file. It ignores differences in case and punctuation, understands variations such as “Volume Two” and “Vol. 2”, and allows one small typo in a word of six or more letters. Numbers and version labels keep their meaning. Artist names never get the typo allowance.
+
+When several official releases nominate the same recordings, MIXIE checks the preferred region first. A complete tracklist must independently confirm the supplied single-disc order and titles before MIXIE skips repeated lookups. If the order is missing or the releases suggest different track counts, disc layouts or edits, MIXIE checks them separately. Only the editions actually checked can appear as evidence.
 
 The files must fill all positions in a unique order using recording IDs and timing. The printed lengths must fit within one second, and at least two thirds of the tracks must pass the general recording check. A remaining track can qualify only if its sole problem is a general duration discrepancy of at most ten seconds. These allowances apply only to the complete album check. The duplicate check keeps its own timing rules.
 
-MIXIE checks the artist credits and version labels before using this order. It keeps a supported local title, and can restore a truncated title when the recording and printed title agree. Equivalent regional editions can support the same tracklist without assigning a specific pressing. A disagreement sends the album through the regular release comparison and, if needed, Review.
+MIXIE keeps a supported local title. When the verified recording and printed title agree, it can correct a typo or restore a truncated title. If one pressing omits a featured artist or explicit label, the exact recording sequence must account for the omission. Conflicting clean and explicit labels stay separate. MIXIE can use the resulting track order without assigning a specific pressing.
+
+Review groups equivalent tracklists by recording, disc, position, timing, credit and version. For a long list with a complete named match, it also hides unrelated albums that account for fewer than half the files. **Show all** restores every suggestion. Selecting a specific release still uses its exact MusicBrainz ID.
 
 Confirmed duplicate copies can share one review. Distinct editions can coexist in the library. A live take, remix, or remaster that could match more than one track goes to Review.
 

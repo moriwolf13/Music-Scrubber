@@ -3,6 +3,7 @@
 The result supplies labels and positions. Several retail releases may fit, so
 the caller never writes a guessed pressing ID or marks a manual decision.
 """
+from collections import defaultdict
 from pathlib import Path
 import re
 
@@ -13,36 +14,16 @@ import mixie_delivery_context as delivery
 import mixie_edition_labels as versions
 import mixie_recording_tags as labels
 import review
+from ingest import edition_match as match
 
-# The catalog sometimes rounds track lengths to whole seconds. Only the
-# specific release gets this tolerance. Duplicate detection stays separate.
-ROUNDING_MS = 1000
-MAX_NAMED = 24
-VOLUMES = dict(one='1', two='2', three='3', four='4', five='5', six='6',
-               seven='7', eight='8', nine='9', ten='10')
-
-
-def album_key(title):
-    """Allow a volume label and 'Greatest Hits' to move, retaining their meaning."""
-    words = list(labels.name_key(title))
-    volume = None
-    for i, word in enumerate(words[:-1]):
-        if word in ('vol', 'volume'):
-            number = VOLUMES.get(words[i + 1], words[i + 1])
-            if number.isdigit():
-                volume = number
-                del words[i:i+2]
-                break
-    if words[-2:] == ['greatest', 'hits']:
-        words = words[-2:] + words[:-2]
-    return tuple(words), volume
+LARGE_CATALOG = 24
 
 
 def _inputs(album, audits):
     """Intersect membership by file before downloading any individual edition."""
     inputs = {}
     shared = None
-    name = album_key(album['album'])
+    name = match.album_key(album['album'])
     if name[0] in ((), ('unknown',), ('unknown', 'album'), ('untitled',)):
         return {}, set()
     for row in album['tracks']:
@@ -55,7 +36,7 @@ def _inputs(album, audits):
                 or (audit.get('evidence') or {}).get('lookup_state') != 'complete'
                 or any(len(row.get(k) or ()) != 1 or not versions._label(row[k][0])
                        for k in ('album', 'artist', 'title'))
-                or album_key(row['album'][0]) != name):
+                or not match.same_album(match.album_key(row['album'][0]), name)):
             return {}, set()
         evidence = delivery._audio(audit)
         if not evidence:
@@ -77,7 +58,7 @@ def _inputs(album, audits):
                 if (isinstance(edition, dict) and versions._label(edition.get('id'))
                         and versions._label(edition.get('title'))
                         and edition.get('status') in (None, 'Official')
-                        and album_key(edition.get('title')) == name):
+                        and match.same_album(match.album_key(edition['title']), name)):
                     nominated.add(edition['id'])
         shared = nominated if shared is None else shared & nominated
         if not shared:
@@ -92,7 +73,7 @@ def _edge(candidate, track, duration):
     if not length:
         return False
     delta = abs(round(duration * 1000) - length)
-    if delta > ROUNDING_MS:
+    if delta > match.ROUNDING_MS:
         return False
     return candidate['status'] == 'verified' or (
         candidate['reasons'] == ['duration_conflict'] and candidate['duration_difference'] <= 10)
@@ -103,21 +84,21 @@ def _competing_version(candidate, choices):
     record = candidate['details']
 
     def song(title):
-        return labels.name_key(re.split(r'\s*[(\[]|\s+[-–—]\s+', title, maxsplit=1)[0])
+        return match.words(re.split(r'\s*[(\[]|\s+[-–—]\s+', title, maxsplit=1)[0])
 
     for other in choices.values():
         if (other is candidate or other['status'] != 'verified'
                 or other['duration_difference'] > delivery.TIGHT_SECONDS):
             continue
         alternate = other['details']
-        if (song(record['title']) != song(alternate['title'])
+        if (not match.close_words(song(record['title']), song(alternate['title']))
                 or not labels._credit_agrees(review._credit(record), review._credit(alternate), alternate)):
             continue
         # A separate spatial presentation off this edition is common in the
         # catalog. It supplies no evidence for replacing a studio title.
         if (alternate.get('disambiguation') or '').casefold() == 'dolby atmos mix':
             alternate = dict(alternate, disambiguation='')
-        if (versions._rendition(record) != versions._rendition(alternate)
+        if (match.version_key(record)[0] != match.version_key(alternate)[0]
                 or versions._conflicting_version(record, alternate)):
             return True
     return False
@@ -131,6 +112,9 @@ def _labels(row, candidate, track, slot, anchor):
         return None
     # A featured artist can already be the supplied credit on a compilation.
     # Never replace that credit with an unrelated artist from a tied fingerprint.
+    source_guest, recording_guest = (labels._FEATURE.search(c) for c in (artist, review._credit(record)))
+    if source_guest and recording_guest and labels.name_key(source_guest[1]) != labels.name_key(recording_guest[1]):
+        return None
     performers = {labels.name_key((entry.get('artist') or {}).get('name') or entry.get('name'))
                   for entry in track.get('artist-credit') or () if isinstance(entry, dict)}
     if (not labels._credit_agrees(artist, credit, track) and labels.name_key(artist) not in performers
@@ -138,20 +122,30 @@ def _labels(row, candidate, track, slot, anchor):
         return None
     source = {'title': title}
     release = {'title': printed, 'disambiguation': track.get('recording_disambiguation') or ''}
-    if (versions._rendition(source) != versions._rendition({'title': printed})
-            or any((versions._rendition(item) - {'explicit', 'clean'}) - versions._rendition(source)
-                   or versions._conflicting_version(source, item) for item in (release, record))):
+    source_flags = match.version_key(source)[0]
+    if source_flags != match.version_key({'title': printed})[0]:
         return None
+    for item in (release, record):
+        extra = match.version_key(item)[0] - source_flags
+        if not source_flags & match.RATINGS:
+            extra -= match.RATINGS
+        if extra or versions._conflicting_version(source, item):
+            return None
     # Keep sensible local punctuation, casing and guest credits. A uniquely
     # assigned recording and its printed title must agree to repair a title.
     output = title
-    if not delivery._source_title(title.replace(' + ', ' & '), printed.replace(' + ', ' & '), slot):
+    local, catalog, heard = map(match.words, (title, printed, record['title']))
+    if not delivery._source_title(title, printed, slot) and not (local and local == catalog):
         truncated = len(title) >= 32 and printed.casefold().replace('’', "'").startswith(
             title.casefold().replace('’', "'"))
-        if (not labels.same_song_label(record['title'], printed) or not (anchor or truncated)
-                or candidate['status'] != 'verified'):
+        if candidate['status'] != 'verified':
             return None
-        output = printed
+        if catalog == heard and match.close_words(local, catalog):
+            output = printed
+        elif labels.same_song_label(record['title'], printed) and (anchor or truncated):
+            output = printed
+        elif local != heard or not match.close_words(local, catalog):
+            return None
     return dict(slot=slot, title=output, artist=artist, ids=[record['id']],
                 printed_title=printed, printed_credit_verified=True, basis='whole_delivery_tracklist')
 
@@ -183,46 +177,169 @@ def _map(inputs, slots):
     return mapped
 
 
+def worth_checking(audits):
+    """Leave an independently verified album on its usual path for small catalogs."""
+    return any(a.get('status') == 'needs_review' for a in audits) or all(
+        len((a.get('details') or {}).get('release-list') or ()) > LARGE_CATALOG for a in audits)
+
+
+def _supplied_order(inputs):
+    """A complete local sequence can confirm a result, never assign a file."""
+    order = {}
+    for path, (row, *_) in inputs.items():
+        for field in ('disc_number', 'disc_total', 'track_total', 'track_number'):
+            values = row.get(field) or ()
+            if not values and field != 'track_number':
+                continue
+            if len(values) != 1 or not isinstance(values[0], str):
+                return {}
+            number, sep, total = values[0].partition('/')
+            expected = 1 if field.startswith('disc') else len(inputs)
+            if sep and lookup._positive_integer(total) != expected:
+                return {}
+            number = lookup._positive_integer(number)
+            if field == 'track_number':
+                order[path] = (1, number)
+            elif number != expected:
+                return {}
+    if set(order.values()) != {(1, i+1) for i in range(len(inputs))}:
+        return {}
+    return order
+
+
+def _groups(inputs, ids, region):
+    """Group repeated retail releases by the recording nominated for EACH file.
+
+    A shared album name isn't a group. Ambiguous nominations, unknown status,
+    extra tracks and disc hints get their own full checks.
+    """
+    nominations = defaultdict(lambda: defaultdict(set))
+    ranks = {}
+    for path, (_, _, choices, _) in inputs.items():
+        for recording, hit in choices.items():
+            for summary in hit['details'].get('release-list') or ():
+                if not isinstance(summary, dict) or summary.get('id') not in ids:
+                    continue
+                rid = summary['id']
+                ranks[rid] = min(ranks.get(rid, 2), mixie_config.region_rank(summary, region))
+                if (summary.get('status') != 'Official'
+                        or summary.get('medium-list') or str(summary.get('medium-count', 1)) != '1'
+                        or lookup._positive_integer(summary.get('track-count', len(inputs))) != len(inputs)):
+                    nominations[rid][path].add(None)
+                    continue
+                nominations[rid][path].add((
+                    recording, match.album_key(summary.get('title')), labels.name_key(review._credit(summary)),
+                    match.words(summary.get('disambiguation')), summary.get('release_type'),
+                ))
+
+    groups = defaultdict(list)
+    for rid in sorted(ids, key=lambda key: (ranks.get(key, 2), key)):
+        rows = nominations[rid]
+        if all(rows[p] and None not in rows[p] for p in inputs):
+            forced = lookup.unique_track_assignment({p: {item[0] for item in rows[p]} for p in inputs})
+            if forced and all(inputs[p][2][recording]['status'] == 'verified' for p, recording in forced.items()):
+                key = tuple(frozenset(rows[p]) for p in inputs)
+                groups[key].append(rid)
+                continue
+        groups[()].append(rid)
+    for key, members in groups.items():
+        if key and len(members) >= 3:
+            yield members
+        else:
+            for rid in members:
+                yield [rid]
+
+
+def _confirms_order(order, inputs, mapped, meta):
+    """Only skip sibling lookups if the release agrees with the supplied files."""
+    edition = match.edition_key(meta)
+    for path, proof in mapped.items():
+        if proof['slot'] != order.get(path):
+            return False
+        row, _, hits, _ = inputs[path]
+        record = hits[proof['ids'][0]]['details']
+        # A marker discovered only on a detailed lookup means the summaries
+        # aren't reliable enough to stand in for the other pressings.
+        if any(match.edition_key(summary) != edition for summary in record['release-list']
+               if isinstance(summary, dict) and summary.get('id') == meta['release_id']):
+            return False
+        old, new = row['title'][0], proof['title']
+        if old != new:
+            if (match.words(new) != match.words(record['title'])
+                    or not match.close_words(match.words(old), match.words(new))):
+                return False
+    return True
+
+
+def _signature(inputs, meta, slots, mapped):
+    """Separate output agreement from the stronger proof required for omissions."""
+    sequence, printed_labels, recordings = {}, [], []
+    ratings = set()
+    for path, proof in sorted(mapped.items()):
+        pos = proof['slot']
+        track = slots[pos]
+        record = inputs[path][2][track['recording_id']]['details']
+        printed = dict(title=track['title'], disambiguation=track.get('recording_disambiguation') or '')
+        credit, performer = review._credit(track), review._credit(record)
+        recordings.append(track['recording_id'])
+        printed_labels.append((match.words(track['title']), labels.name_key(credit)))
+        version = match.version_key(record)
+        ratings.update(version[0] & match.RATINGS)
+        sequence[path] = (
+            pos, proof['title'], match.printed_key(track['title'], record['title']),
+            match.credit_key(credit, performer),
+            match.words(record['title']), labels.name_key(performer),
+            lookup._positive_integer(record.get('length')), version, match.version_key(printed),
+        )
+    raw = tuple(printed_labels), match.edition_key(meta)
+    return (sequence, match.edition_key(meta, ratings)), raw, tuple(recordings)
+
+
 def resolve(album, audits):
     """Accept one unambiguous musical sequence across the named, official releases."""
-    if len(audits) < 3 or not any(a.get('status') == 'needs_review' for a in audits.values()):
+    if len(audits) < 3 or not worth_checking(audits.values()):
         return {}, []
     artist = defaults.album_artist(album['tracks'])
     if labels.name_key(artist) in ((), ('various', 'artists'), ('unknown',), ('unknown', 'artist')):
         return {}, []
     inputs, ids = _inputs(album, audits)
-    if not ids or len(ids) > MAX_NAMED:
+    if not ids or (len(ids) <= LARGE_CATALOG and all(item[3] for item in inputs.values())):
         return {}, []
-    answers = []
-    agreed = None
+    name = match.album_key(album['album'])
     region = mixie_config.load()['release_region']
-    for rid, meta, slots in delivery._references(ids, limit=MAX_NAMED, expected_size=len(inputs)):
-        if (meta.get('release_type') not in ('Album', 'EP')
-                or album_key(album['album']) != album_key(meta['album'])
-                or not labels._credit_agrees(artist, meta['album_artist'], {})):
-            continue
-        mapped = _map(inputs, slots)
-        if not mapped:
-            continue
-        # A second catalog ID alone need not change the displayed label.
-        # Keep different performers, edits and disc layouts distinct.
-        signature = {}
-        for path, proof in mapped.items():
-            slot = proof['slot']
-            track = slots[slot]
-            record = inputs[path][2][track['recording_id']]['details']
-            printed = {'title': track['title'], 'disambiguation': track.get('recording_disambiguation') or ''}
-            signature[path] = (slot, proof['title'], labels.name_key(track['title']),
-                               labels.name_key(review._credit(track)), labels.name_key(record['title']),
-                               labels.name_key(review._credit(record)), lookup._positive_integer(record.get('length')),
-                               versions._rendition(record),
-                               versions._rendition(printed), versions._version_descriptions(record),
-                               versions._version_descriptions(printed))
-        signature['edition'] = (versions._rendition(meta), versions._version_descriptions(meta))
-        if agreed is not None and signature != agreed:
-            return {}, []
-        agreed = signature
-        answers.append((mixie_config.region_rank(meta, region), rid, mapped))
+    order = _supplied_order(inputs)
+    answers, raw_labels, recordings = [], set(), set()
+    agreed = None
+    checked = 0
+    for group in _groups(inputs, ids, region):
+        for rid in group:
+            checked += 1
+            if checked > lookup.MAX_RELEASE_EVALUATIONS:
+                return {}, []
+            reference = next(delivery._references([rid], expected_size=len(inputs)), None)
+            if not reference:
+                continue
+            _, meta, slots = reference
+            if (meta.get('release_type') not in ('Album', 'EP')
+                    or not match.same_album(name, match.album_key(meta['album']))
+                    or not labels._credit_agrees(artist, meta['album_artist'], {})):
+                continue
+            mapped = _map(inputs, slots)
+            if not mapped:
+                continue
+            signature, raw, exact = _signature(inputs, meta, slots, mapped)
+            raw_labels.add(raw)
+            recordings.add(exact)
+            # Establish this across the entire set. Pairwise matches through
+            # a third release cannot explain a missing guest or rating.
+            if ((agreed is not None and signature != agreed)
+                    or (len(raw_labels) > 1 and len(recordings) > 1)):
+                return {}, []
+            agreed = signature
+            answers.append((mixie_config.region_rank(meta, region), rid, mapped))
+            # Never claim that skipped IDs matched.
+            if len(group) > 1 and _confirms_order(order, inputs, mapped, meta):
+                break
     if not answers:
         return {}, []
     answers.sort()

@@ -25,6 +25,7 @@ To stage downloads offline, run `.venv/bin/python mixie.py --stage-only`. To see
 
 ## Review an album
 
+- MIXIE groups matching regional editions and shows the preferred region first. **Show all** expands the list if you need a specific pressing. In the terminal, type `all`.
 - To use a particular edition, select **Choose release**, pick a release or paste its MusicBrainz release URL, then select **Use release tags**. Check the album fields, cover, and track order.
 - For a flagged recording, select the recording you want and press **Use choice**. MIXIE advances to the next flagged track.
 - To finish one album, select **Apply this album**, then **Confirm?**. To finish several together, choose **Mark reviewed & next** for each one. Open the **Apply All queue**, select **Apply All**, and confirm the batch.

@@ -158,6 +158,29 @@ class AlbumDeliveryTests(_ProviderCase):
         self.assertEqual(set(titles), {File(p, easy=True)['title'][0] for p in self.library.rglob('*.flac')})
         self.assertTrue(all(File(p, easy=True)['artist'] == ['Band'] for p in self.library.rglob('*.flac')))
 
+    def test_large_regional_catalog_checks_one_official_sequence_before_commit(self):
+        titles = ['Opening', 'Second Song', 'Finale']
+        self.release('us', 'Highlights', 'Band', titles)
+        for track in self.releases['us']['medium-list'][0]['track-list']:
+            track['artist-credit-phrase'] = 'Band'
+        regional = [dict(id=f'pressing-{i}', country='GB', title='Highlights', status='Official')
+                    for i in range(29)]
+        for i, title in enumerate(titles, 1):
+            token = f'us-{i}'
+            local = 'Opneing' if i == 1 else title
+            rec = self.recordings[token]
+            rec['release-list'][0]['country'] = 'US'
+            rec['release-list'].extend(regional)
+            rec['release-count'] = 30
+            self.song('Collection', f'file-{i}.flac', 'Highlights', 'Band', local, token, f'{i}/3')
+        with patch.object(lookup, 'evaluate_release_candidate', side_effect=AssertionError('broad search')):
+            album, plan = self.preview()
+        self.assertTrue(plan['source_confidence']['recording_sequence'])
+        self.assertEqual(['us'], plan['_label_edition_ids'])
+        receipt = mixie.test_album_plan(plan, album, commit=True, auto=True, preserve_staged_backup=False)
+        self.assertEqual(3, len(receipt.input_map))
+        self.assertEqual(set(titles), {File(p, easy=True)['title'][0] for p in self.library.rglob('*.flac')})
+
     def test_compilation_of_38_songs_avoids_1489_other_release_downloads(self):
         titles=[f'Field Song {i}' for i in range(1,39)]
         album='The Singles (The First Fifty Years)'
