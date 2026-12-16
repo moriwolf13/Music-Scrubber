@@ -43,6 +43,16 @@ def _copy_rank(member):
     return -lossless, -bits, -rate, 0 if lossless else -bitrate, not tagged_disc, not disc, -tags, leaf
 
 
+def _quality(track, row):
+    # Staging can put a loose copy inside Disc 1. Prefer a real disc tag at equal quality.
+    info = track.info
+    completeness = sum(bool(row.get(k)) for k in
+                       ('title', 'artist', 'album_artist', 'track_number', 'disc_total', 'track_total', 'date'))
+    return (int(isinstance(track, (FLAC, AIFF, WAVE))),
+            getattr(info, 'bits_per_sample', 0), getattr(info, 'sample_rate', 0),
+            getattr(info, 'bitrate', 0), bool(tag.parse_disc_number(row.get('disc_number'))[0]), completeness)
+
+
 def _copy_groups(members):
     """A recording deliberately used at two known positions keeps both appearances."""
     known = {(disc or 1, number) for _, (disc, number), _ in members if number}
@@ -123,13 +133,7 @@ def _local_fingerprints(album, folder):
             if track is None:
                 continue
             info = track.info
-            # Staging can put a loose copy inside Disc 1. Reward an actual
-            # disc tag ahead of that inferred folder when audio quality ties.
-            completeness = sum(bool(row.get(k)) for k in
-                               ('title', 'artist', 'album_artist', 'track_number', 'disc_total', 'track_total', 'date'))
-            quality = (int(isinstance(track, (FLAC, AIFF, WAVE))),
-                       getattr(info, 'bits_per_sample', 0), getattr(info, 'sample_rate', 0),
-                       getattr(info, 'bitrate', 0), bool(tag.parse_disc_number(row.get('disc_number'))[0]), completeness)
+            quality = _quality(track, row)
             # fpcalc durations may be whole seconds. Also require the precise
             # Mutagen duration and channel count, covering differently-ended edits.
             duration = round(info.length * 1000)

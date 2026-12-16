@@ -1,5 +1,6 @@
 """Audio comparisons are limited to plausible copies during Auto-Ingest."""
 from array import array
+from copy import deepcopy
 import hashlib
 from io import BytesIO
 from pathlib import Path
@@ -7,15 +8,20 @@ from random import Random
 import subprocess
 from threading import Event
 from unittest.mock import patch
+import zipfile
 
 from mutagen.flac import FLAC
 
 import audio
+from backups import library as backup, singles
+import mixie
 import mixie_finalizer as final
+import mixie_retest as rt
+import mixie_retest_report as report
 import mixie_staging as stage
 import sort
 import tag
-from ingest import fingerprints
+from ingest import fingerprints, library_copies, ownership
 from media import copies
 from test_staged_completion import StagedFixture
 
@@ -157,6 +163,211 @@ class AudioCopies(StagedFixture):
         self.assertFalse(compare(signal + [.1]))
         self.assertTrue(compare(signal + [0.] * 10))
         self.assertFalse(compare([v + rng.uniform(-.004, .004) for v in signal]))
+
+    def existing_copy(self, *, automatic=False, second=False):
+        for key, path in {'ROOT':self.script, 'BACKUP':self.backup, 'MARKER':self.script/'marker'}.items():
+            self.stack.enter_context(patch.object(rt, key, path))
+        self.release('r', 'Sky', 'Band', ['Signal', 'Finale'])
+        self.tone('Disc 1/Main.flac', 'Signal', disc=1)
+        loose = self.tone('Extra.flac', 'Signal', effect='adelay=12S')
+        self.song('Purchase', 'Finale.flac', 'Sky', 'Band', 'Finale', 'r-2', '2/2')
+        self.tokens.update({'Main.flac': 'r-1', 'Extra.flac': 'unused'})
+        self.album = self.library/'Band/Sky'
+        self.album.mkdir(parents=True)
+        self.extra = self.album/loose.name
+        self.extra.write_bytes(loose.read_bytes())
+        if second:
+            another = self.tone('Other.flac', 'Signal', effect='adelay=18S')
+            self.tokens[another.name] = 'unused-2'
+            (self.album/another.name).write_bytes(another.read_bytes())
+        self.digest = sort.file_checksum(self.extra).hex()
+        self.current = self.backup/'Library/Band/Sky.zip'
+        if automatic:
+            self.ingest()
+        else:
+            # Reproduce a finalized import created before library copy cleanup.
+            with patch.object(ownership, 'consolidate_library', return_value=[]):
+                self.ingest()
+            self.assertEqual(3 + int(second), len(list(self.album.rglob('*.flac'))), self.log.getvalue())
+            self.assertEqual(backup.inspect_zip(self.current)[0][self.extra.name], self.digest)
+
+    def check_repaired(self):
+        live = sort.file_manifest(self.album)
+        self.assertEqual(2, len(list(self.album.rglob('*.flac'))), self.log.getvalue())
+        self.assertFalse(self.extra.exists())
+        saved, _, _ = backup.inspect_zip(self.current)
+        self.assertEqual({k:v for k,v in saved.items() if k != backup.MANIFEST}, live)
+        previous, = (self.backup/backup.RETAINED).rglob('*.zip')
+        self.assertEqual(backup.inspect_zip(previous, retained=True)[0][self.extra.name], self.digest)
+        self.assertEqual(singles.verified_members(self.album), {self.extra.name:self.digest})
+        state = final._state()
+        row, = state['finalized'].values()
+        self.assertEqual(row['library_hashes'], {**live, self.extra.name:self.digest})
+        self.assertEqual(report.quick_check()['unchanged'], 1)
+        final._validate_archives(row)
+        issue = dict(import_name=row['import_name'], tracks=row['tracks'])
+        self.assertTrue(final.is_album_finalized(mixie, issue, expected_fingerprint=row['fingerprint']))
+        for transaction in state['completed'].values():
+            final._validate_archives(transaction)
+        self.assertEqual(library_copies.reconcile({self.album}, apply=True), 0)
+
+    def test_ingest_removes_only_the_confirmed_copy_from_an_existing_album_and_zip(self):
+        self.existing_copy(automatic=True)
+        self.check_repaired()
+        before = sort.file_manifest(self.library)
+        self.ingest()
+        self.assertEqual(before, sort.file_manifest(self.library))
+
+    def test_offline_album_command_previews_then_repairs_without_another_ingest(self):
+        self.existing_copy()
+        state = final._state()
+        self.assertEqual(report.quick_check()['albums'][0]['extra'], ['Extra.flac'])
+        before, zips = sort.file_manifest(self.library), sort.file_manifest(self.backup)
+        args = ['--library-copies', 'Band/Sky']
+        with patch.object(audio, 'identify_audio', side_effect=AssertionError('online lookup')):
+            self.assertEqual(rt.cli(args), 0)
+            self.assertIn('Would consolidate Extra.flac', self.log.getvalue())
+            self.assertEqual(before, sort.file_manifest(self.library))
+            self.assertEqual(zips, sort.file_manifest(self.backup))
+            self.assertEqual(rt.cli(args + ['--apply']), 0)
+            self.assertEqual(rt.cli(args + ['--apply']), 0)
+        self.assertEqual(state, final._state())
+        self.check_repaired()
+
+    def test_copy_cleanup_cannot_remove_music_when_zip_publication_fails(self):
+        self.existing_copy()
+        before, zips = sort.file_manifest(self.library), sort.file_manifest(self.backup)
+        with patch.object(backup, 'publish', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                library_copies.reconcile({self.album}, apply=True)
+        self.assertEqual(before, sort.file_manifest(self.library))
+        self.assertEqual(zips, sort.file_manifest(self.backup))
+        self.assertEqual(library_copies.reconcile({self.album}, apply=True), 1)
+        self.check_repaired()
+
+    def test_reused_delivery_name_does_not_hide_the_matching_source_occurrence(self):
+        self.existing_copy()
+        state = final._state()
+        row, = state['finalized'].values()
+        stale = deepcopy(row)
+        stale['sources'][0]['provenance']['transaction_id'] = '0' * 32
+        with patch.object(final, '_state', return_value={**state, 'finalized':{'old':stale, 'current':row}}):
+            self.assertEqual(library_copies.reconcile({self.album}, apply=True), 1)
+        self.check_repaired()
+        old = deepcopy(row)
+        old['library_hashes'].pop(self.extra.name)
+        old['library']['file_sha256'] = '0' * 64
+        self.assertEqual(report._check_album(self.album, sort.file_manifest(self.album),
+                                             [old, row], self.current), ('Unchanged', []))
+
+    def test_no_audio_is_removed_without_a_grouped_source_checksum(self):
+        self.existing_copy()
+        row, = final._state()['finalized'].values()
+        self.assertEqual(set(library_copies._candidates(row, self.album)), {self.extra.name})
+        row['library_hashes'][self.extra.name] = '0' * 64
+        self.assertFalse(library_copies._candidates(row, self.album))
+        row['library_hashes'][self.extra.name] = self.digest
+        row['import_receipt']['evidence']['partial'] = True
+        self.assertFalse(library_copies._candidates(row, self.album))
+
+    def test_corrupt_live_zip_blocks_cleanup_of_existing_copy(self):
+        self.existing_copy()
+        self.current.write_bytes(b'unrecognized')
+        before = sort.file_manifest(self.library)
+        with self.assertRaises((RuntimeError, ValueError, zipfile.BadZipFile)):
+            library_copies.reconcile({self.album}, apply=True)
+        self.assertEqual(before, sort.file_manifest(self.library))
+        self.assertEqual(self.current.read_bytes(), b'unrecognized')
+
+    def test_interrupted_copy_cleanup_rechecks_both_zips_before_resuming(self):
+        self.existing_copy()
+        unlink = Path.unlink
+        def stop(path, *args, **kwargs):
+            if path == self.extra:
+                raise OSError('interrupted')
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', stop):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                library_copies.reconcile({self.album}, apply=True)
+        self.assertTrue(self.extra.exists())
+        previous, = (self.backup/backup.RETAINED).rglob('*.zip')
+        data = previous.read_bytes()
+        previous.write_bytes(b'broken')
+        with self.assertRaises(zipfile.BadZipFile):
+            library_copies.reconcile({self.album}, apply=True)
+        self.assertTrue(self.extra.exists())
+        previous.write_bytes(data)
+        self.assertEqual(library_copies.reconcile({self.album}, apply=True), 1)
+        self.check_repaired()
+
+    def test_receipt_is_durable_before_last_copy_removal(self):
+        self.existing_copy()
+        sync = sort._sync_directory
+        def stop(folder):
+            if folder == self.album and not self.extra.exists():
+                raise OSError('interrupted')
+            return sync(folder)
+        with patch.object(sort, '_sync_directory', side_effect=stop):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                library_copies.reconcile({self.album}, apply=True)
+        self.assertFalse(self.extra.exists())
+        self.check_repaired()
+
+    def test_interruption_between_two_copies_resumes_only_the_remaining_file(self):
+        self.existing_copy(second=True)
+        unlink = Path.unlink
+        removed = []
+        def stop(path, *args, **kwargs):
+            if path.parent == self.album:
+                if removed:
+                    raise OSError('interrupted')
+                removed.append(path)
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', stop):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                library_copies.reconcile({self.album}, apply=True)
+        self.assertFalse(removed[0].exists())
+        self.assertEqual(library_copies.reconcile({self.album}, apply=True), 1)
+        self.assertEqual(2, len(list(self.album.rglob('*.flac'))))
+        with patch.object(backup, 'inspect_zip', wraps=backup.inspect_zip) as inspect:
+            self.assertEqual(set(singles.verified_members(self.album)), {'Extra.flac', 'Other.flac'})
+            self.assertEqual(2, inspect.call_count)
+        self.assertEqual(report.quick_check()['unchanged'], 1)
+        final._validate_archives(next(iter(final._state()['finalized'].values())))
+
+    def test_ingest_reports_deferred_library_cleanup_when_audio_cannot_be_confirmed(self):
+        with patch.object(library_copies, '_same_slot', return_value=False):
+            self.existing_copy(automatic=True)
+        self.assertTrue(self.extra.exists())
+        self.assertIn('Library copy cleanup deferred', self.log.getvalue())
+        self.assertIn('Awaiting safe cleanup: 1', self.log.getvalue())
+        self.assertEqual(report.quick_check()['albums'][0]['extra'], ['Extra.flac'])
+
+    def test_copies_from_different_discs_or_editions_are_protected(self):
+        primary = self.tone('Disc 1/Main.flac', 'Signal', disc=1)
+        extra = self.tone('Disc 2/Extra.flac', 'Signal', disc=1)
+        folder = primary.parent.parent
+        self.assertFalse(library_copies._same_slot(folder, 'Disc 1/Main.flac', 'Disc 2/Extra.flac'))
+        extra = extra.rename(folder/extra.name)
+        track = FLAC(extra)
+        for changes in (dict(discnumber='2'), dict(discnumber='1', title='Signal (Live)'),
+                        dict(title='Signal', albumartist='Another Band')):
+            track.update(changes)
+            track.save()
+            self.assertFalse(library_copies._same_slot(folder, 'Disc 1/Main.flac', 'Extra.flac'))
+
+    def test_repair_refuses_changes_to_the_album_or_a_conflicting_position(self):
+        self.existing_copy()
+        before = sort.file_manifest(self.backup)
+        extra = FLAC(self.extra)
+        extra.update(tracknumber='2/2')
+        extra.save()
+        keeper = next(p for p in self.album.rglob('*.flac') if p != self.extra and FLAC(p)['title'] == ['Signal'])
+        self.assertFalse(library_copies._same_slot(self.album, keeper.name, self.extra.name))
+        with self.assertRaisesRegex(ValueError, 'inventory changed'):
+            library_copies.reconcile({self.album}, apply=True)
+        self.assertTrue(self.extra.exists())
+        self.assertEqual(before, sort.file_manifest(self.backup))
 
     def test_failed_archive_preserves_both_copies_until_retry_and_repeat_is_idle(self):
         self.release('r', 'Sky', 'Band', ['Signal', 'Finale'])

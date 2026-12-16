@@ -615,7 +615,11 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
         review_path = service.save_review_queue(review_queue)
         if not interrupted and discoveries is None:
             import ingest.ownership as ownership
-            ownership.consolidate_library(proofs['library_folders'])
+            copy_problems = ownership.consolidate_library(proofs['library_folders'])
+            if copy_problems:
+                finalization_errors = [*finalization_errors, *copy_problems]
+                error_count += len(copy_problems)
+                awaiting_cleanup += len(copy_problems)
         service.print(f"\nReview queue saved: {len(review_queue)} album(s)")
         service.print(f"Review file: {review_path}")
         archive_pending = sum(service._archive_pending(entry) for entry in review_queue)

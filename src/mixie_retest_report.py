@@ -22,6 +22,9 @@ def _check_album(folder, files, rows, archive):
     if not rows:
         return 'No import receipt', []
     matches = [row for row in rows if row.get('library_hashes') == files]
+    if any(len(row.get('library_hashes') or {}) > len(files) for row in rows):
+        from backups import singles
+        matches.extend(singles.reduced_snapshots(rt.BACKUP, folder, files, rows))
     if not matches:
         return 'Library files changed', []
     digest = sort.file_checksum(archive).hex()

@@ -16,6 +16,22 @@ MIXIE reads the music and artwork once, then checks the ZIP checksum for albums 
 
 The check compares current files against earlier verification. It does not test new matching rules, make cleanup decisions or mark reviews complete.
 
+## Remove a confirmed extra track offline
+
+If an earlier ingest grouped two copies but both are still in the library, close MIXIE and preview the affected album from the launcher folder. Replace `Artist/Album` with its folder names under Music Library.
+
+```sh
+.venv/bin/python src/mixie_retest.py --library-copies 'Artist/Album'
+```
+
+The preview lists the files MIXIE would remove and keep. To apply the verified changes, run the same command with `--apply`.
+
+```sh
+.venv/bin/python src/mixie_retest.py --library-copies 'Artist/Album' --apply
+```
+
+This checks one album offline. MIXIE needs a saved import that grouped the extra file under the surviving track. It checks both recordings again, verifies the new album ZIP and preserves the old ZIP under `.backups/Retained/` before removing the extra file. If interrupted, rerun the command. If MIXIE cannot confirm a copy, leave the files in place and retest just that album.
+
 ## Retest just a few albums
 
 1. Use the filter in **Quick library check** to find albums by artist, title or status. Check the albums you want to rescan. Filtering keeps earlier selections.

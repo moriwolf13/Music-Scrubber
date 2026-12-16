@@ -144,7 +144,7 @@ def _check_files(files):
                 meter.done()
 
 
-def publish(root, artist, album, files, *, existing_only=False):
+def publish(root, artist, album, files, *, existing_only=False, grouped_copies=None):
     import archive
     if Path(root) != Path(archive.backup_folder) or Path(root).name != '.backups':
         raise ValueError('Library ZIPs must stay in the configured .backups folder.')
@@ -171,6 +171,10 @@ def publish(root, artist, album, files, *, existing_only=False):
     kept = None
     if os.path.lexists(path):
         old, compressed, before = inspect_zip(path)
+        if grouped_copies and old != expected:
+            prior = {k:v for k,v in old.items() if k != MANIFEST}
+            if prior != {**hashes, **grouped_copies} or hashes.keys() & grouped_copies.keys():
+                raise RuntimeError('The previous backup differs from the grouped album.')
         if old == expected and (compressed or existing_only):
             _check_files(files)
             digest = sort.file_checksum(path).hex()
@@ -181,6 +185,8 @@ def publish(root, artist, album, files, *, existing_only=False):
         retagged = _retagged_tracks(path, old, files, renamed, unmatched)
         matched = {source for source, _ in retagged}
         unmatched = [name for name in unmatched if name not in matched]
+    elif grouped_copies:
+        raise RuntimeError('Missing previous backup for grouped album.')
     if existing_only:
         raise RuntimeError('The verified revision needs a current album backup. Retry backup / cleanup.')
     size = sum(p.stat().st_size for p, _ in files.values())
@@ -222,7 +228,8 @@ def publish(root, artist, album, files, *, existing_only=False):
     if kept:
         print(f'  Previous ZIP kept for comparison: {kept}', flush=True)
         for name in unmatched:
-            print(f'  No exact match in this album: {name}', flush=True)
+            if not grouped_copies or name not in grouped_copies:
+                print(f'  No exact match in this album: {name}', flush=True)
     return str(path), digest, expected
 
 

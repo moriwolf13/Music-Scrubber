@@ -40,6 +40,7 @@ SOURCE_FILES = (
     "ingest/edition_match.py",
     "ingest/finalize_staging.py",
     "ingest/fingerprints.py",
+    "ingest/library_copies.py",
     "ingest/ownership.py",
     "ingest/pairing.py",
     "ingest/plan.py",

@@ -60,6 +60,8 @@ Auto-Ingest compares front images by appearance so different filenames, resoluti
 
 MIXIE writes tags on working copies and verifies the files it places in Music Library. It stores one [verified ZIP per finished album](BACKUPS.md) under `.backups/Library/Artist/Album.zip`. Each ZIP includes the disc folders, artwork, and other library files. Download receipts record hashes only. A complete staged album can still be imported and backed up if its original download is gone.
 
+After import, MIXIE checks whether any grouped copy was already in the album folder. The extra file must match a grouped source by checksum and have no separate destination in that import. MIXIE checks the recording, version, disc, track position and audio quality again. It verifies the new album ZIP, keeps the previous ZIP in `.backups/Retained/` and saves both tracks' checksums before removing the extra file. You can also [check one album offline](LIBRARY_RETEST.md#remove-a-confirmed-extra-track-offline).
+
 When a repeat purchase contains different audio, Review can offer to keep the existing recording. Choosing that option allows the incoming copy to be discarded after verification. Save it elsewhere first if you want both. Decisions made under the old original-download backup policy require a new choice.
 
 Once the library copy and its backup verify, MIXIE clears the finished album from Review and organized staging. In an artist folder, cleanup can retire complete album subfolders when the receipts account for every track and no pending album uses those files. A shared ZIP or a folder of interleaved tracks stays intact until the whole delivery verifies.

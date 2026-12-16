@@ -1,4 +1,4 @@
-"""Keep evidence for superseded singles without parking loose music in state.
+"""Keep evidence for superseded singles and grouped album copies.
 
 A single may already have a finalization receipt. Its source ZIP and the
 surviving album recording must both verify before honoring that receipt.
@@ -23,23 +23,63 @@ def _publish(root, album):
     return backup.publish(root, album.parent.name, album.name, files)[2]
 
 
-def _verify_owner(root, library, album, proof):
+def reduced_snapshots(root, album, files, rows):
+    """For the offline check only. The caller still checks ZIP and import hashes."""
+    path = _record(root, album)
+    if not os.path.lexists(path):
+        return []
+    record = layout.read(path)
+    reduced = record.get('reduced') or {}
+    previous = reduced.get('previous')
+    group = (record.get('tracks') or {}).get(previous)
+    if record.get('album') != str(album) or not sort._is_sha256(previous) or not group:
+        return []
+    matches = []
+    for row in rows:
+        prior = row.get('library_hashes') or {}
+        entries = (row.get('library') or {}).get('entries') or {}
+        if (entries.get(backup.MANIFEST) != previous or not files.items() < prior.items()
+                or {k:v for k,v in entries.items() if k != backup.MANIFEST} != prior):
+            continue
+        removed = prior.keys() - files.keys()
+        if all(group.get(name, {}).get('kind') == 'album_copy'
+               and group[name].get('copy_sha256') == prior[name] for name in removed):
+            matches.append({**row, 'library':reduced['library'], 'library_hashes':files})
+    return matches
+
+
+def _verify_owner(root, library, album, proof, *, member=None, previous=None, checked=None):
     owner = Path(proof['owner'])
-    if (not owner.is_relative_to(library) or '..' in owner.parts or owner.is_relative_to(album)
+    same_album = proof.get('kind') == 'album_copy'
+    if (not owner.is_relative_to(library) or '..' in owner.parts or owner.is_relative_to(album) != same_album
             or len(owner.relative_to(library).parts) < 3):
         raise ValueError('Invalid album recording path.')
+    if same_album:
+        name = owner.relative_to(album).as_posix()
+        if (name == member or Path(name).suffix.lower() not in constants.music_file_types
+                or Path(member).suffix.lower() not in constants.music_file_types
+                or previous.get(name) != proof['sha256'] or previous.get(member) != proof['copy_sha256']):
+            raise ValueError('Invalid same-album recording proof.')
     sort._safe_directory(owner.parent)
     if (owner.is_symlink() or not owner.is_file()
             or sort.file_checksum(owner).hex() != proof['sha256']):
         raise ValueError('The album recording no longer verifies.')
     artist, title, *parts = owner.relative_to(library).parts
-    inventory, _, _ = backup.inspect_zip(root / 'Library' / artist / (title + '.zip'))
+    archive = root / 'Library' / artist / (title + '.zip')
+    if checked is not None and archive in checked:
+        inventory, stamp = checked[archive]
+        if backup._stamp(archive) != stamp:
+            raise RuntimeError('Album backup changed during recording verification.')
+    else:
+        inventory, _, stamp = backup.inspect_zip(archive)
+        if checked is not None:
+            checked[archive] = inventory, stamp
     if inventory.get('/'.join(parts)) != proof['sha256']:
         raise ValueError('The album recording backup no longer verifies.')
 
 
 def verified_members(album):
-    """Map absent single members to their verified hashes. Never invent a path."""
+    """Map absent recordings to verified hashes from their original ZIP."""
     import archive
     root = Path(archive.backup_folder)
     library = Path(sort.music_library_folder)
@@ -52,6 +92,9 @@ def verified_members(album):
     if record.get('album') != str(album) or not record.get('tracks'):
         raise ValueError('Invalid single receipt.')
     result = {}
+    # A whole duplicate delivery may refer to the same album ZIP for every
+    # song. Share a readback only within this verification call.
+    checked = {}
     for digest, group in record['tracks'].items():
         if not sort._is_sha256(digest):
             raise ValueError('Invalid single ZIP identity.')
@@ -65,7 +108,7 @@ def verified_members(album):
             if name == backup.MANIFEST or name not in inventory:
                 raise ValueError('Single member missing from its backup.')
             if not os.path.lexists(album / name):
-                _verify_owner(root, library, album, proof)
+                _verify_owner(root, library, album, proof, member=name, previous=inventory, checked=checked)
                 result[name] = inventory[name]
         if not os.path.lexists(album) and group:
             result.update({k: v for k, v in inventory.items() if k != backup.MANIFEST

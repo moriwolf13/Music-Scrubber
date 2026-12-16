@@ -713,6 +713,21 @@ def undo_interrupted(confirmation):
 def cli(args):
     import mixie_full_retest as full
     import mixie_progress as progress
+    if args[:1] == ['--library-copies'] and len(args) >= 2 and args[2:] in ([], ['--apply']):
+        from ingest import library_copies
+        parts = args[1].split('/')
+        if len(parts) != 2 or not all(sort._safe_name(n) for n in parts):
+            raise ValueError('Use a relative Artist/Album folder from Music Library.')
+        with _engine_lock(), progress.task(parts[1], 'Library copies'):
+            if os.path.lexists(MARKER):
+                raise RuntimeError('Finish retest recovery before checking copies.')
+            album = sort._safe_directory(Path(sort.music_library_folder).joinpath(*parts))
+            count = library_copies.reconcile({album}, apply=bool(args[2:]))
+            if not count:
+                print('No additional library files matched a verified duplicate receipt in this album.')
+            elif not args[2:]:
+                print('Preview only. Use --apply to consolidate verified copies and retain the previous ZIP.')
+        return 0
     if args == ['--check-library']:
         import mixie_retest_report as report
         print(report.check_text(report.quick_check()))
@@ -738,7 +753,8 @@ def cli(args):
     if args == ['--undo-interrupted', 'UNDO INTERRUPTED RETEST']:
         undo_interrupted('UNDO INTERRUPTED RETEST')
         return 0
-    print('Use --check-library, --preview-full-library, --prepare-full-library "RESET FOR RETEST" or --retest-results.')
+    print('Use --check-library, --library-copies "Artist/Album" [--apply], --preview-full-library, '
+          '--prepare-full-library "RESET FOR RETEST" or --retest-results.')
     print('Legacy recovery remains available with --restore-full-library "RESTORE PREVIOUS LIBRARY".')
     return 2
 

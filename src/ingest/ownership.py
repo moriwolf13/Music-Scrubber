@@ -268,8 +268,12 @@ def historical(path):
 
 
 def consolidate_library(active_folders=None):
+    deferred = []
     if active_folders is not None and not active_folders:
-        return
+        return deferred
+    if active_folders:
+        from ingest import library_copies
+        library_copies.reconcile(active_folders, apply=True, deferred=deferred)
     groups = library_albums()
     active_groups = groups if active_folders is None else {k:v for k,v in groups.items() if k in active_folders}
     for folder,tracks in groups.items():
@@ -293,6 +297,7 @@ def consolidate_library(active_folders=None):
                 consolidate(folder, tracks, matches, same_audio)
         except (ValueError,OSError,RuntimeError,MutagenError,zipfile.BadZipFile) as error:
             print(f'Single consolidation deferred for {folder.name}: {error}')
+    return deferred
 
 
 def cohorts(rows):
