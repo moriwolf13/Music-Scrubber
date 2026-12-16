@@ -1,12 +1,13 @@
 """GUI-independent artwork validation, conversion, and immutable review snapshots."""
 from io import BytesIO
+from dataclasses import dataclass
 from pathlib import Path
 import hashlib
 import os
 import stat
 import tempfile
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageOps, ImageStat
 
 MAX_BYTES = 20_000_000
 MAX_PIXELS = 60_000_000
@@ -142,12 +143,102 @@ def picture_inventory(handle):
     return sorted(entry(p) for p in pictures(handle))
 
 
+@dataclass
+class _Front:
+    ratio: float
+    quality: tuple
+    preview: Image.Image
+
+
+def _front(data):
+    """Keep a small oriented preview and rank the original, even for a large JPEG."""
+    if not data or len(data) > MAX_BYTES:
+        return None
+    try:
+        with Image.open(BytesIO(data)) as image:
+            pixels = image.width * image.height
+            bounded_decode(image)
+            if image.format not in ('PNG', 'JPEG') or getattr(image, 'n_frames', 1) != 1:
+                return None
+            # For equal resolution prefer lossless, then finer JPEG quantization.
+            # File size is unreliable because it includes EXIF and other metadata.
+            tables = getattr(image, 'quantization', {})
+            quality = (pixels, image.format == 'PNG', -sum(tables.get(0, [])))
+            image.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            upright = ImageOps.exif_transpose(image)
+            preview = upright.convert('RGBA').resize((192, 192), Image.Resampling.LANCZOS)
+            return _Front(upright.width / upright.height, quality, preview)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+
+def _equivalent(a, b):
+    """Only consolidate front covers. A changed corner or transparency matters."""
+    if a is None or b is None or abs(a.ratio / b.ratio - 1) > .01:
+        return False
+    difference = ImageChops.difference(a.preview, b.preview)
+    if difference.getchannel('A').getbbox():
+        return False
+    rgb = difference.convert('RGB')
+    if not rgb.getbbox():
+        return True
+    if max(ImageStat.Stat(rgb).mean) > 3:
+        return False
+    # A global average alone can miss stickers, logos and alternate text.
+    tiles = rgb.resize((16, 16), Image.Resampling.BOX)
+    return max(high for _, high in tiles.getextrema()) <= 10
+
+
+def _read_front(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
+        return None
+    return path.read_bytes()
+
+
+def compare_front_files(incoming, existing):
+    """Return None for unreadable art, 'different', 'better' or 'same' otherwise."""
+    a, b = (_front(_read_front(Path(path))) for path in (incoming, existing))
+    if a is None or b is None:
+        return None
+    if not _equivalent(a, b):
+        return 'different'
+    return 'better' if a.quality > b.quality else 'same'
+
+
+def consolidate_fronts(selected, assets, *, locked=False):
+    """Keep the best encoding of the chosen cover and leave other assets intact."""
+    extras = []
+    best = selected
+    reference = winner = None
+    for asset in sorted(assets, key=lambda a: a['relative_path']):
+        relative = Path(asset['relative_path'])
+        if (relative.stem.casefold() not in ('cover', 'front', 'folder')
+                or relative.suffix.lower() not in ('.jpg', '.jpeg', '.png')
+                or len(relative.parts) > 1 and relative.parent.name.casefold() != 'original artwork'):
+            extras.append(asset)
+            continue
+        path = Path(asset['path'])
+        data = _read_front(path)
+        if data == selected['data'] or data == best['data']:
+            continue
+        if reference is None:
+            reference = winner = _front(selected['data'])
+        candidate = _front(data)
+        if not _equivalent(reference, candidate):
+            extras.append(asset)
+        elif not locked and candidate.quality > winner.quality:
+            best = _usable(data, path)
+            winner = candidate
+    return best, extras
+
+
 def _same_image(left, right):
-    from PIL import ImageChops, ImageStat
     if left['data'] == right['data']:
         return True
     def thumbnail(data):
         with Image.open(BytesIO(data)) as im:
+            bounded_decode(im)
+            im.thumbnail((256, 256), Image.Resampling.LANCZOS)
             rgb = ImageOps.exif_transpose(im).convert('RGB')
             return rgb.width / rgb.height, rgb.resize((96, 96), Image.Resampling.LANCZOS)
     a, first = thumbnail(left['data'])
@@ -193,7 +284,16 @@ def local_cover(album, root):
                 locations.setdefault(key, (path, index))
                 seen.add(key)
     if loose and (not missing or all(_same_image(loose[0], art) for art in loose[1:])):
-        return loose[0], missing
+        selected = loose[0]
+        if votes:
+            digest, _ = votes.most_common(1)[0]
+            if digest != hashlib.sha256(selected['data']).digest():
+                path, index = locations[digest]
+                data = cover_frames(pictures(File(path)))[index].data
+                embedded, supplied = _front(data), _front(selected['data'])
+                if _equivalent(embedded, supplied) and embedded.quality >= supplied.quality:
+                    selected = _usable(data, f'Embedded cover in {path.name}')
+        return selected, missing
     covered = len(paths) - len(missing)
     for digest, count in votes.most_common():
         if missing and (count * 2 <= covered or sum(v == count for v in votes.values()) != 1):

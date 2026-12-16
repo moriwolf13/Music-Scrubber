@@ -15,6 +15,12 @@ To run one module, pass its name to the isolated runner. For example, this runs 
 .venv/bin/python -I -B tests/run_isolated.py test_named_release_discovery
 ```
 
+To check duplicate audio, cover handling and conflicting artist credits together, run
+
+```sh
+.venv/bin/python -I -B tests/run_isolated.py test_audio_copies test_front_covers test_source_credits
+```
+
 The runner prints the path to its detailed log under `.mixie_logs/`. Use the full suite for changes to imports, archives, or source cleanup. For a larger run, set `MIXIE_TEST_TIMEOUT=900` before the command to allow up to 15 minutes. Tests that need an optional local replay skip when the fixture is absent.
 
 ## Find the code
@@ -55,4 +61,4 @@ For an unexpected Sync replacement, inspect the action and reason in `preview`. 
 3. Exercise save, reopen, cancel and an older configuration in isolated tests. Add new source paths to `SOURCE_FILES` in [the test runner](../tests/run_isolated.py).
 4. Run the affected module, then the full suite before changing any music.
 
-The legacy Textual and web screens live under [tests/legacy](../tests/legacy). The runner uses them for compatibility checks. The desktop launcher uses only Qt.
+The legacy Textual and web screens live under [tests/legacy](../tests/legacy). The runner uses them for compatibility checks. Install `textual==8.2.8` in the test environment for the legacy interface tests. The desktop launcher uses only Qt.

@@ -38,8 +38,8 @@ def _position(track, leaf):
 def _copy_rank(member):
     """At equal lossless quality prefer a disc tag over a larger FLAC file."""
     leaf, (disc, _), quality = member
-    lossless, bits, rate, bitrate, tags = quality
-    return -lossless, -bits, -rate, 0 if lossless else -bitrate, not disc, -tags, leaf
+    lossless, bits, rate, bitrate, tagged_disc, tags = quality
+    return -lossless, -bits, -rate, 0 if lossless else -bitrate, not tagged_disc, not disc, -tags, leaf
 
 
 def _copy_groups(members):
@@ -104,10 +104,13 @@ def _local_fingerprints(album, folder):
             if track is None:
                 continue
             info = track.info
+            # Staging can put a loose copy inside Disc 1. Reward an actual
+            # disc tag ahead of that inferred folder when audio quality ties.
+            completeness = sum(bool(row.get(k)) for k in
+                               ('title', 'artist', 'album_artist', 'track_number', 'disc_total', 'track_total', 'date'))
             quality = (int(isinstance(track, (FLAC, AIFF, WAVE))),
                        getattr(info, 'bits_per_sample', 0), getattr(info, 'sample_rate', 0),
-                       getattr(info, 'bitrate', 0), sum(bool(row.get(k)) for k in
-                           ('title', 'artist', 'album_artist', 'track_number', 'disc_number', 'date')))
+                       getattr(info, 'bitrate', 0), bool(tag.parse_disc_number(row.get('disc_number'))[0]), completeness)
             # fpcalc durations may be whole seconds. Also require the precise
             # Mutagen duration and channel count, covering differently-ended edits.
             duration = round(info.length * 1000)
@@ -133,7 +136,7 @@ def _local_fingerprints(album, folder):
     return groups, inspected
 
 
-def _full_copy(key, best, candidate, folder):
+def _full_copy(key, best, candidate, folder, *, allow_near=True):
     """Check the entire recording even if fpcalc only sampled the opening."""
     from ingest.ownership import same_audio
     from media.copies import same_waveform
@@ -153,8 +156,8 @@ def _full_copy(key, best, candidate, folder):
         except OSError:
             return False
         if a and b:
-            return a == b or same_waveform(first, second, rate, key[1])
-    return same_audio(first, second) or same_waveform(first, second, rate, key[1])
+            return a == b or (allow_near and same_waveform(first, second, rate, key[1]))
+    return same_audio(first, second) or (allow_near and same_waveform(first, second, rate, key[1]))
 
 
 def _slot_buckets(buckets, rows, folder):
@@ -367,7 +370,12 @@ def prepare(album, pinned, related_issues, *, requested=False):
         def verify(first, second):
             if compared or confirmed:
                 return True
-            return _full_copy(key, by_name[first], by_name[second], folder)
+            # A shared fingerprint alone can cover a different credit or a
+            # reprise. Limit near matches to the same named and numbered song.
+            name = ownership.song(rows[first])
+            allow_near = bool(name and all(name) and name == ownership.song(rows[second])
+                              and all(by_name[leaf][1][1] for leaf in (first, second)))
+            return _full_copy(key, by_name[first], by_name[second], folder, allow_near=allow_near)
 
         for group in groups:
             slots = [_position(rows[leaf], leaf) for leaf in group]

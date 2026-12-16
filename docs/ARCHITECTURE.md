@@ -24,9 +24,13 @@ Review groups equivalent tracklists by recording, disc, position, timing, credit
 
 During fingerprinting, two files can land at the same album position even if an apostrophe or the playback level differs. Auto-Ingest compares the audio for those collisions before counting tracks for the edition search. It keeps the higher quality copy and prefers complete disc tags when quality ties. A different ending, a separate disc position or a marked remaster can keep tracks apart. Staging by itself still reads tags only.
 
+If exact comparison cannot confirm a copy, the [waveform check](../src/media/copies.py) requires a matching title, artist, version and track position. It allows a single offset of up to 5 ms and a constant gain. The aligned signals must reach 99.999% correlation across the recording and agree in short windows of up to 20 ms. A changed passage can fail this check even when the overall score is high. Only quiet padding may fall outside the aligned audio.
+
 MIXIE keeps the source paths and hashes for both copies. Their original files follow the usual library and ZIP verification rules before cleanup. This check runs on incoming albums and leaves existing library files alone.
 
 When the catalog cannot settle the edition, MIXIE can organize a consistently tagged album from its own tracklist and cover. It records that the information came from the files. Conflicting recording evidence or an unexplained gap in the tracklist can still require a decision.
+
+If verified recordings disagree on the performer of the same song and version, MIXIE can keep a supplied artist that agrees with the album artist. The complete fingerprint lookup must support the exact title and credit with a top score. That same recording must also beat each competing artist on timing by more than 50 ms, or more than a second when catalog lengths are rounded to seconds. This preserves the credit without assigning a recording or release ID.
 
 For example, if every track on a fully numbered album matches its printed position and recording, an extra instrumental suggestion for one song can be left aside. A compilation can retain a named edit when its own fingerprint supports that edit and the listed version is too long. These decisions preserve the supplied labels and order without claiming a particular pressing or writing a guessed recording ID.
 
@@ -47,6 +51,8 @@ An unresolved outage appears under **Awaiting provider**. A recording or edition
 | Release date | Use supported release information or a consistent date from the tracks. |
 
 MIXIE checks embedded and packaged artwork first. It can look up a missing cover in the Cover Art Archive. If a release or cover needs a decision, both can be selected in Review.
+
+Auto-Ingest compares front images by appearance so different filenames, resolutions and JPEG encodings can represent the same cover. It checks small regions as well as the whole image to catch changed text and labels. For equivalent covers it favors higher resolution, then lossless images or finer JPEG compression. A saved cover choice takes priority. Existing embedded pictures stay intact, and distinct scans go into the album's Extras folder. A retest reuses matching files with their original spelling. MIXIE checks existing receipts and archives before upgrading a folder cover and saves a rollback copy for an upgrade.
 
 ## Import, backup, and cleanup
 

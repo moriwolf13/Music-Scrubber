@@ -940,12 +940,58 @@ def filing_directory(parent, label):
     return parent / name
 
 
+def _asset_spelling(target):
+    """Resolve case-only aliases without following links or choosing between two files."""
+    _safe_directory(target.parent, missing_ok=True)
+    if not target.parent.is_dir():
+        return target
+    matches = [p for p in target.parent.iterdir() if p.name.casefold() == target.name.casefold()]
+    if not matches:
+        return target
+    if len(matches) != 1 or matches[0].is_symlink() or not matches[0].is_file():
+        raise FileExistsError(f"Artwork filename conflict: {target}")
+    return matches[0]
+
+
+def _asset_target(target, source, planned, album_folder):
+    """Reuse an existing image or retain a distinct scan under a stable, unique name."""
+    from mixie_artwork import compare_front_files
+    actual = _asset_spelling(target)
+    previous = planned.get(str(actual).casefold())
+    existing = previous or (actual if actual.is_file() else None)
+    if not existing:
+        return actual
+    digest = file_checksum(source)
+    if digest == file_checksum(existing):
+        return None if previous else actual
+    if target.suffix.casefold() in ('.jpg', '.jpeg', '.png'):
+        comparison = compare_front_files(source, existing)
+        if comparison in ('same', 'better'):
+            return None if previous else actual
+        if comparison == 'different' and target.parent != album_folder:
+            # Do not replace another original or generate new names each retest.
+            alternate = target.with_name(f'{target.stem} [{digest.hex()[:12]}]{target.suffix}')
+            alternate = _asset_spelling(alternate)
+            other = planned.get(str(alternate).casefold())
+            if other or alternate.exists():
+                if file_checksum(other or alternate) != digest:
+                    raise FileExistsError(f"Artwork filename conflict: {alternate}")
+                if other:
+                    return None
+            return alternate
+    if previous:
+        raise ValueError(f"Different artwork files share one destination: {target}")
+    if target != actual:
+        raise FileExistsError(f"Artwork filename conflict: {target}")
+    return actual
+
+
 def plan_album_assets(verified_assets, source_root):
     planned_assets = []
     seen_destination_sources = {}
     root = os.path.realpath(source_root)
     primary_covers = {
-        "cover.jpg", "cover.png",
+        "cover.jpg", "cover.jpeg", "cover.png",
         "folder.jpg", "folder.png",
         "front.jpg", "front.png"
     }
@@ -976,9 +1022,9 @@ def plan_album_assets(verified_assets, source_root):
         album_folder = filing_directory(artist_folder, folder_album)
 
         # Source may already be organized in a library extras folder.
-        # Strip precisely one redundant album extras prefix.
+        # Strip repeated prefixes left by earlier library retests.
         extras_name = f"{album} Extras"
-        if len(parts) > 1 and parts[0].casefold() == extras_name.casefold():
+        while len(parts) > 1 and parts[0].casefold() == extras_name.casefold():
             parts = parts[1:]
 
         # Put primary artwork in the album folder
@@ -993,29 +1039,11 @@ def plan_album_assets(verified_assets, source_root):
                 f"{album} Extras",
                 *(safe_path_part(part) for part in parts)
             )
-        # A retest may supply both cover.jpg and Extras/Original Artwork/Cover.jpg.
-        # Use the library's actual spelling in the plan and in its receipt.
-        target = Path(destination)
-        if not os.path.lexists(target) and target.parent.is_dir():
-            if any(parent.is_symlink() for parent in target.parents):
-                raise ValueError("Linked artwork directory.")
-            aliases = [p for p in target.parent.iterdir() if p.name.casefold() == target.name.casefold()]
-            if aliases:
-                if (len(aliases) != 1 or aliases[0].is_symlink() or not aliases[0].is_file()
-                        or file_checksum(aliases[0]) != file_checksum(source)):
-                    raise FileExistsError(f"Artwork filename conflict: {destination}")
-                destination = str(aliases[0])
-        # Identical source covers can map to the same normalized path.
-        # Preserve one copy; conflicting bytes must stop the import.
-        destination_key = os.path.normpath(destination).casefold()
-        previous_source = seen_destination_sources.get(destination_key)
-        if previous_source is not None:
-            if file_checksum(previous_source) != file_checksum(source):
-                raise ValueError(
-                    f"Different artwork files share one destination: {destination}"
-                )
+        target = _asset_target(Path(destination), source, seen_destination_sources, album_folder)
+        if target is None:
             continue
-        seen_destination_sources[destination_key] = source
+        destination = str(target)
+        seen_destination_sources[destination.casefold()] = source
         planned_assets.append({
             "source": source,
             "destination": destination

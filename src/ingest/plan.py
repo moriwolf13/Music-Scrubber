@@ -157,6 +157,9 @@ def plan_album(
                 else:
                     terminal.album_stage('Organizing supplied album tags and cover')
                 confidence = source_plan['source_confidence']
+                if confidence.get('preserved_credits'):
+                    terminal.album_stage(f"Kept supplied artist on {confidence['preserved_credits']} track(s). "
+                                         "The title, album artist, fingerprint and closest duration agree.")
                 if confidence.get('supplied_sequence'):
                     timed = confidence['timing_only']
                     terminal.album_stage(f"Kept supplied labels and order. {len(paths) - timed}/{len(paths)} "

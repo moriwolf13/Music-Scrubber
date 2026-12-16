@@ -304,6 +304,17 @@ def commit_verified_audio_plan(plan, audio_destinations, protected=None,
             identical.append(str(dest))
             continue
         if str(dest) not in audio_destinations:
+            if item.get('cover_upgrade_from'):
+                import mixie_artwork
+                import mixie_finalizer
+                if (expected or oldhash != item['cover_upgrade_from']
+                        or dest.name.casefold() not in ('cover.jpg', 'cover.png')
+                        or len(dest.relative_to(library).parts) != 3
+                        or mixie_finalizer.archived_library_path(dest)
+                        or mixie_artwork.compare_front_files(source, dest) != 'better'):
+                    raise ValueError('Folder cover upgrade is no longer safe.')
+                replacements.append((item, oldhash))
+                continue
             # Preserve artwork and extras already present at the destination.
             reuse_assets.append(str(dest))
             continue

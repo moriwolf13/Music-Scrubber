@@ -4,6 +4,7 @@ from pathlib import Path
 import archive
 import audio
 import constants
+import mixie_artwork
 import mixie_recording_tags as recording_tags
 from mixie_versions import compilation_changes, compilation_credit
 import mixie_terminal as terminal
@@ -12,6 +13,45 @@ import re
 import review
 import sort
 import tag
+
+
+def _existing_front(assets, folder, working_folder, protected):
+    """Protect an established library cover, including its spelling and receipt."""
+    import mixie_finalizer
+    from shutil import copyfile
+
+    primary = assets[0]
+    source = Path(primary['path'])
+    target = sort._asset_spelling(folder / source.name)
+    if not target.exists() and folder.is_dir():
+        # A prior delivery might be PNG while the new one is JPEG, or vice versa.
+        others = [p for p in folder.iterdir() if p.name.casefold() in ('cover.jpg', 'cover.png', 'cover.jpeg')]
+        if len(others) == 1:
+            target = sort._asset_spelling(others[0])
+    if not target.is_file():
+        return None
+    before = sort.file_checksum(target)
+    if before == sort.file_checksum(source) and target.suffix.lower() == source.suffix.lower():
+        return None
+    comparison = mixie_artwork.compare_front_files(source, target)
+    if comparison is None:
+        raise ValueError(f'Cannot verify the existing album cover: {target.name}')
+    same_format = target.suffix.lower() == source.suffix.lower()
+    if comparison == 'better' and same_format and not protected(target) and not mixie_finalizer.archived_library_path(target):
+        return before
+    if comparison == 'same' and same_format:
+        return None
+    if comparison != 'same':
+        assets.append(dict(primary, relative_path='Original Artwork/' + source.name))
+    # Pin the incumbent as the actual receipt cover. Keep a distinct or better
+    # incoming image alongside it when the incumbent cannot be replaced.
+    saved = Path(working_folder) / '.existing' / target.name
+    saved.parent.mkdir()
+    copyfile(target, saved)
+    if sort.file_checksum(saved) != before:
+        raise RuntimeError('Library cover changed during comparison.')
+    primary.update(path=saved, relative_path=target.name)
+    return None
 
 
 def finish_disc_and_genre_tags(service, plan, album, targets, working_folder):
@@ -83,6 +123,7 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
     if plan.get("source_fingerprint", current_fingerprint) != current_fingerprint:
         raise ValueError("Source changed since preview or approval.")
     interpretation = plan.get("interpretation")
+    choice = None
     if interpretation is not None:
         if (not isinstance(interpretation, dict) or interpretation.get("status") != "pending_application"
                 or interpretation.get("user_approved") is not True
@@ -357,9 +398,24 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
                 if saved is None or saved[field] != (value,):
                     raise RuntimeError("Manual metadata verification failed.")
 
+        # A library retest supplies its own folder cover alongside any saved
+        # originals. Decide once which bytes to publish and which to file as extras.
+        album_source = service.album_asset_root(album, matched=plan["matched"])
+        if album_source is None:
+            service.print("Shared import extras require album assignment.")
+            supplied_assets = []
+        else:
+            supplied_assets = sort.scan_import_assets(album_source)
+        artwork = plan["artwork"]
+        managed = (auto and bool(source_manifest.get('provenance')) and interpretation is None
+                   and plan.get('provenance') in ('independently_verified_partial','independently_verified','source_consistent'))
+        if managed:
+            artwork, supplied_assets = mixie_artwork.consolidate_fronts(
+                artwork, supplied_assets, locked=bool(choice or plan.get('artwork_decision')))
+
         filled = []
         for source, target in copies.items():
-            if tag.preserve_or_fill_cover(source, target, working_folder, plan['artwork']):
+            if tag.preserve_or_fill_cover(source, target, working_folder, artwork):
                 filled.append(source.name)
         terminal.album_stage(f"Embedded covers kept on {len(copies)-len(filled)} tracks, filled on {len(filled)}, missing 0.")
         for name in filled:
@@ -464,8 +520,6 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
             })
 
         # Preserve the validated artwork as a separate album cover
-        artwork = plan["artwork"]
-
         if artwork["mime"] == "image/jpeg":
             cover_name = "cover.jpg"
         elif artwork["mime"] == "image/png":
@@ -488,23 +542,15 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
         }]
 
         # Preserve supplied booklet scans and other album artwork
-        album_source = service.album_asset_root(album, matched=plan["matched"])
-        if album_source is None:
-            service.print("Shared import extras require album assignment.")
-            supplied_assets = []
-        else:
-            supplied_assets = sort.scan_import_assets(album_source)
-
         for asset in supplied_assets:
             source_asset = Path(asset["path"])
             relative = Path(asset["relative_path"])
 
             library_relative = relative
 
-            if (
-                len(relative.parts) == 1
-                and relative.name.casefold() == cover_name.casefold()
-            ):
+            if len(relative.parts) == 1 and (
+                    relative.name.casefold() == cover_name.casefold()
+                    or managed and relative.stem.casefold() in ('cover', 'front', 'folder')):
                 library_relative = Path("Original Artwork") / relative
 
             # Other file types remain with the source until cleanup
@@ -544,7 +590,8 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
                 for row in verified_tracks + verified_assets:
                     row['folder_album']=routed
                 base_label=routed
-            if commit and service._import_first_enabled() and not plan.get('partial') and not plan.get('interpretation'):
+            if (commit and service._import_first_enabled() and not plan.get('partial')
+                    and not plan.get('interpretation') and len(verified_assets) == 1 and artwork == plan['artwork']):
                 exact=ownership.full_copy_receipt(service,album,parent/base_label,edition,copies,plan)
                 if exact is not None:
                     service.print('Confirmed duplicate edition. Existing album and incoming files verified.')
@@ -554,8 +601,6 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
         existing_partial = None
         total = (full_totals or {}).get('album_total')
         canonical = parent / base_label
-        managed = (auto and bool(source_manifest.get('provenance')) and plan.get('interpretation') is None
-                   and plan.get('provenance') in ('independently_verified_partial','independently_verified','source_consistent'))
         catalog_purchase = (managed and plan.get('provenance') == 'independently_verified_partial'
                             and len(originals) == 1 and bool(plan.get('compatible_ids')))
         purchase = catalog_purchase
@@ -617,6 +662,12 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
         if managed and (plan.get('partial') or purchase):
             for row in verified_tracks + verified_assets:
                 row['folder_album'] = label
+        upgrade_from = None
+        if managed and not purchase:
+            folder = sort.filing_directory(parent, label)
+            upgrade_from = _existing_front(
+                verified_assets, folder, working_folder,
+                lambda p: str(p) in service._receipt_protected_destinations(same_batch_receipts))
         artwork_plan = sort.plan_album_assets(
             verified_assets, working_folder
         )
@@ -625,6 +676,8 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
         # that resolve to the same library destination.
         if not artwork_plan or len(artwork_plan) > len(verified_assets):
             raise RuntimeError("Album artwork planning failed.")
+        if upgrade_from:
+            artwork_plan[0]['cover_upgrade_from'] = upgrade_from
 
         sorting_plan = sort.plan_library_sort(
             verified_tracks,

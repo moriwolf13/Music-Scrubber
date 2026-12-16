@@ -512,6 +512,7 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
         if cues and (conflict := _bound_cue_conflict(cues, by_path, album_label, confirmed=heard)):
             raise SourceReview(conflict)
         titles, checks, display_rows, changes, organized = {}, [], [], [], []
+        preserved_credits = 0
         problems = []
         for row in rows:
             path = Path(row['path']).resolve()
@@ -558,6 +559,12 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
                     check = False, False, None
                 elif path in confirmed_labels:
                     check = False, False, None
+                elif (allow_preliminary and not cue and not row.get('local_release_id')
+                      and recording_tags.supported_source_credit(
+                          by_path[path], title, artist, _single(row, 'album_artist'))):
+                    # Retain supplied text only. No independent identity or tag rewrite.
+                    check = False, False, None
+                    preserved_credits += 1
                 else:
                     check = _recording_evidence(by_path[path], title, artist, label or album_label, allow_preliminary)
                 checks.append(check)
@@ -678,6 +685,7 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
                               **({'printed_title_editions':editions} if editions else {}),
                               **({'tag_tracklist':True} if local_sequence else {}),
                               **({'paired_masters':len(supported_pairs)} if supported_pairs else {}),
+                              **({'preserved_credits': preserved_credits} if preserved_credits else {}),
                               **({'whole_delivery_timing':True} if complete_delivery and not corroborated else {}),
                               **({'supplied_sequence': True,
                                   'timing_only': sum(p['timing_only'] for p in aliases.values())} if corroborated else {}),

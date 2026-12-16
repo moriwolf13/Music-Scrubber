@@ -156,6 +156,50 @@ def _edit_labels(title, record, album):
     return None, False
 
 
+def supported_source_credit(audit, title, artist, album_artist):
+    """Break a performer tie for display tags only, without choosing a recording ID."""
+    if (not album_artist or tag._normalize_label(artist) != tag._normalize_label(album_artist)
+            or name_key(artist) in ((), ('various', 'artists'), ('unknown',))
+            or audit.get('status') != 'needs_review'
+            or (audit.get('assessment') or {}).get('status') != 'conflicting'):
+        return False
+    checked = _audio_candidates(audit)
+    if not checked or len(checked[0]) < 2:
+        return False
+
+    # The source must have a verified hit of its own. A soundtrack parenthesis
+    # can explain the competing title, but an edit, guest or other song cannot.
+    matches, rivals = [], []
+    source_version = _versions({'title': title})
+    for hit in checked[0]:
+        record = hit['details']
+        name, credit = record.get('title'), review._credit(record)
+        if (hit['status'] != 'verified' or not isinstance(name, str) or not credit
+                or _versions(record) != source_version
+                or tag._normalize_label(_ORIGIN.sub('', name)) != tag._normalize_label(_ORIGIN.sub('', title))):
+            return False
+        if tag._normalize_label(credit) == tag._normalize_label(artist):
+            if tag._normalize_label(name) == tag._normalize_label(title):
+                matches.append(hit)
+        else:
+            rivals.append(hit)
+
+    # Don't let rounding on a whole-second catalog duration decide a close tie.
+    # One and the same source hit must win on timing and at least tie on score.
+    if not rivals:
+        return False
+    for match in matches:
+        if match['score'] < max(hit['score'] for hit in checked[0]):
+            continue
+        for rival in rivals:
+            coarse = any(float(h['details']['length']) % 1000 == 0 for h in (match, rival))
+            if rival['duration_difference'] - match['duration_difference'] <= (1.0 if coarse else .05):
+                break
+        else:
+            return True
+    return False
+
+
 def supported_spelling(audit, title, artist):
     """Keep a printed contraction or demo label when the alternatives omit it."""
     demo = re.search(r'\s*\(demo\)$', title, re.I)
