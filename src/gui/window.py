@@ -46,7 +46,9 @@ class Window(QMainWindow):
         self.menu = QMenu(self.tools)
         for title,slot in (('Settings',self.settings),('Copy full run',self.copy_run),
                 ('Backup Library',lambda:self.command('backup')),('Finish verified backups and cleanup',lambda:self.command('finalize')),
-                ('Retest Music Library…',self.retest),('Restore legacy retest…',self.restore_retest),('Library retest results',self.retest_results),('Quick diagnostics',lambda:self.command('quick')),('Full diagnostics',lambda:self.command('full')),
+                ('Quick library check…',self.library_check),('Retest Music Library…',self.retest),
+                ('Restore legacy retest…',self.restore_retest),('Library retest results',self.retest_results),
+                ('Quick diagnostics',lambda:self.command('quick')),('Full diagnostics',lambda:self.command('full')),
                 ('Repair Library · unavailable',None)):
             action = self.menu.addAction(title)
             if slot:
@@ -167,7 +169,8 @@ class Window(QMainWindow):
                     elif kind=='conflict':
                         self.review.remember_conflict(request['row'],value)
                     elif kind=='event':
-                        if op in ('ingest','backup','finalize','retest_full_preview','retest_full_prepare','retest_full_restore'):
+                        if op in ('ingest','backup','finalize','retest_full_preview','retest_full_prepare',
+                                  'retest_full_restore','retest_check','retest_selected'):
                             self.ingest.ingest_event(value)
                         elif op in ('confirm','preview','batch_apply','group','retry_backup','recheck','check'):
                             self.review.verify_event(value)
@@ -274,6 +277,86 @@ class Window(QMainWindow):
 
     def show_run(self):
         self.run_text(lambda text:dialog_text(self,'MIXIE · run transcript',text))
+
+    def library_check(self):
+        if self.stack.currentWidget() is self.review and self.review.edits:
+            self.review.save_then(self.library_check)
+            return
+        self.navigate('Auto-Ingest')
+        self.ingest.reset()
+        self.ingest.album.setText('Quick library check')
+        self.ingest.step('Checking local files and album ZIPs')
+        self.job({'op':'retest_check'}, self.library_checked, self.retest_error)
+
+    def library_checked(self, result):
+        from PySide6.QtWidgets import QHeaderView, QTreeWidget, QTreeWidgetItem
+        self.ingest.finish(None)
+        self.ingest.album.setText('Quick library check')
+        self.ingest.detail.setText(result['summary'])
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Quick library check')
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(label(result['summary'], 'sub', True))
+        layout.addWidget(label('Unchanged albums match their verified import and ZIP. '
+                               'This offline check leaves your music and review queue in place.', wrap=True))
+        search = QLineEdit()
+        search.setPlaceholderText('Filter by artist, album or status')
+        layout.addWidget(search)
+        table = QTreeWidget()
+        table.setRootIsDecorated(False)
+        table.setStyleSheet('QTreeWidget::indicator { width: 16px; height: 16px; }'
+                            'QTreeWidget::indicator:unchecked { border: 1px solid #939cb2; border-radius: 3px; }')
+        table.setHeaderLabels(['Artist / Album', 'Tracks', 'Check'])
+        table.header().setStretchLastSection(False)
+        table.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column in (1, 2):
+            table.header().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        choices = []
+        for row in sorted(result['albums'], key=lambda a: a['status'] == 'Unchanged'):
+            item = QTreeWidgetItem(table, [row['name'], str(row['tracks']), row['status']])
+            item.setToolTip(0, row['name'])
+            if row.get('extra'):
+                item.setToolTip(2, 'No direct import mapping\n' + '\n'.join(row['extra']))
+            if row['key']:
+                item.setCheckState(0, Qt.CheckState.Unchecked)
+                choices.append((row, item))
+        for field, status in (('missing', 'Backup only'), ('outside', 'Loose track')):
+            for name in result[field]:
+                QTreeWidgetItem(table, [name, '', status])
+        layout.addWidget(table, 1)
+        def filter_rows(text):
+            for i in range(table.topLevelItemCount()):
+                row = table.topLevelItem(i)
+                row.setHidden(text.casefold() not in (row.text(0)+' '+row.text(2)).casefold())
+        search.textChanged.connect(filter_rows)
+        layout.addWidget(label('To run Auto-Ingest, check whole albums and type RESET FOR RETEST. '
+                               'MIXIE will back up and copy only those albums into an empty Inbox.', wrap=True))
+        line, buttons = box(True)
+        buttons.addWidget(button('Copy results', lambda: QApplication.clipboard().setText(result['text'])))
+        entry = QLineEdit()
+        entry.setPlaceholderText('RESET FOR RETEST')
+        buttons.addWidget(entry, 1)
+        go = button('Retest selected', dlg.accept, 'primary')
+        go.setAutoDefault(False)
+        buttons.addWidget(go)
+        buttons.addWidget(button('Close', dlg.reject))
+        layout.addWidget(line)
+        def selection():
+            return {row['name']: row['key'] for row, item in choices
+                    if item.checkState(0) == Qt.CheckState.Checked}
+        def update():
+            count = len(selection())
+            go.setText(f'Retest selected ({count})')
+            go.setEnabled(bool(count) and entry.text() == 'RESET FOR RETEST')
+        table.itemChanged.connect(update)
+        entry.textChanged.connect(update)
+        update()
+        dlg.resize(740, 470)
+        if dlg.exec() and go.isEnabled():
+            self.ingest.reset()
+            self.ingest.album.setText('Preparing selected albums')
+            self.job({'op':'retest_selected', 'selection':selection(), 'confirmation':entry.text()},
+                     lambda _:self.command('ingest', retest=True), self.retest_error)
 
     def retest(self):
         if self.stack.currentWidget() is self.review and self.review.edits:

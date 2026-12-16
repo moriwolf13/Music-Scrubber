@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 from random import Random
 import subprocess
+from threading import Event
 from unittest.mock import patch
 
 from mutagen.flac import FLAC
@@ -20,6 +21,38 @@ from test_staged_completion import StagedFixture
 
 
 class AudioCopies(StagedFixture):
+    def test_local_inspections_overlap_but_keep_input_order_and_per_track_errors(self):
+        paths = [self.track_path('Check/' + name) for name in ('A.flac','B.flac','C.flac')]
+        album = {'album':'Check', 'tracks':[{'path':p} for p in paths]}
+        other = Event()
+        def inspect(path):
+            if path == paths[0]:
+                self.assertTrue(other.wait(5), 'The next local inspection never started')
+            if path == paths[1]:
+                other.set()
+                raise OSError('bad audio')
+            return {'duration':2, 'fingerprint':path.stem}, None
+        with patch.object(audio, 'inspect_audio', side_effect=inspect), patch.object(fingerprints, 'File', return_value=None):
+            _, found = fingerprints._local_fingerprints(album, paths[0].parent)
+        self.assertEqual(list(found), paths)
+        self.assertEqual(found[paths[1]]['inspection_error'], 'bad audio')
+        self.assertEqual(found[paths[2]]['fingerprint']['fingerprint'], 'C')
+
+    def test_local_result_is_rechecked_after_waiting_for_an_earlier_track(self):
+        paths = [self.track_path('Check/' + name) for name in ('A.flac','B.flac')]
+        album = {'album':'Check', 'tracks':[{'path':p} for p in paths]}
+        other = Event()
+        def inspect(path):
+            if path == paths[0]:
+                self.assertTrue(other.wait(5))
+                paths[1].write_bytes(b'replacement audio')
+            else:
+                other.set()
+            return {'duration':2, 'fingerprint':path.stem}, None
+        with patch.object(audio, 'inspect_audio', side_effect=inspect), patch.object(fingerprints, 'File', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'changed during fingerprinting'):
+                fingerprints._local_fingerprints(album, paths[0].parent)
+
     def tone(self, name, title, *, disc=None, effect='anull', artist='Band'):
         path = self.inbox/'Purchase'/name
         path.parent.mkdir(parents=True, exist_ok=True)

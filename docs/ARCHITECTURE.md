@@ -22,6 +22,8 @@ MIXIE keeps a supported local title. When the verified recording and printed tit
 
 Review groups equivalent tracklists by recording, disc, position, timing, credit and version. For a long list with a complete named match, it also hides unrelated albums that account for fewer than half the files. **Show all** restores every suggestion. Selecting a specific release still uses its exact MusicBrainz ID.
 
+Auto-Ingest can run local decoder and fingerprint checks on two tracks at once. It consumes results in album order and rechecks each file revision before using the result. Catalog requests keep their normal pacing. Grouping and writes remain sequential.
+
 During fingerprinting, two files can land at the same album position even if an apostrophe or the playback level differs. Auto-Ingest compares the audio for those collisions before counting tracks for the edition search. It keeps the higher quality copy and prefers complete disc tags when quality ties. A different ending, a separate disc position or a marked remaster can keep tracks apart. Staging by itself still reads tags only.
 
 If exact comparison cannot confirm a copy, the [waveform check](../src/media/copies.py) requires a matching title, artist, version and track position. It allows a single offset of up to 5 ms and a constant gain. The aligned signals must reach 99.999% correlation across the recording and agree in short windows of up to 20 ms. A changed passage can fail this check even when the overall score is high. Only quiet padding may fall outside the aligned audio.

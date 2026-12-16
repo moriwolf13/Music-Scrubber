@@ -1,5 +1,6 @@
 """Reduce an organized working album during local fingerprinting, before edition discovery."""
-from collections import defaultdict
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import hashlib
 from pathlib import Path
@@ -78,12 +79,30 @@ def _rendition(track):
     return frozenset(versions), frozenset(guests)
 
 
+def _inspect(path):
+    # Only the local decoder and fingerprint tool run in parallel. All catalog
+    # access, progress updates, grouping and writes stay on the ingest thread.
+    revision = audio._file_revision(path)
+    return revision, audio.inspect_audio(path)
+
+
+def _inspections(rows):
+    """Keep at most two local inspections in flight, yielding in album order."""
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='mixie-local') as pool:
+        for row in rows:
+            path = Path(row['path']).absolute()
+            pending.append((row, path, pool.submit(_inspect, path)))
+            if len(pending) == 2:
+                yield pending.popleft()
+        yield from pending
+
+
 def _local_fingerprints(album, folder):
     buckets = defaultdict(list)
     inspected = {}
     next_update = 0
-    for index, row in enumerate(album['tracks'], 1):
-        path = Path(row['path']).absolute()
+    for index, (row, path, inspection) in enumerate(_inspections(album['tracks']), 1):
         leaf = path.relative_to(folder).as_posix()
         mixie_events.emit('file_progress', phase='Fingerprinting', index=index, total=len(album['tracks']),
                           id=mixie_events.track_key(path), filename=path.name)
@@ -91,8 +110,8 @@ def _local_fingerprints(album, folder):
             print(f"Fingerprinting {album['album']} · {index}/{len(album['tracks'])} · {path.name}", flush=True)
             next_update = time.monotonic() + 5
         try:
-            revision = audio._file_revision(path)
-            fingerprint, error = audio.inspect_audio(path)
+            revision, (fingerprint, error) = inspection.result()
+            # Recheck on consumption, including time spent waiting for a slower track.
             if audio._file_revision(path) != revision:
                 raise RuntimeError('Track changed during fingerprinting: ' + path.name)
             if error or fingerprint is None:

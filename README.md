@@ -60,5 +60,5 @@ After closing MIXIE, look in `.mixie_logs/gui-runs/`. The two latest Sync runs a
 
 - [How MIXIE matches, tags, and archives albums](docs/ARCHITECTURE.md)
 - [Back up the library and retire older snapshots](docs/BACKUPS.md)
-- [Retest the Music Library](docs/LIBRARY_RETEST.md)
+- [Check the library offline or retest selected albums](docs/LIBRARY_RETEST.md)
 - [Run the tests and find the relevant code](docs/DEVELOPMENT.md)

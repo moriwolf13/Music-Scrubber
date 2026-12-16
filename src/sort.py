@@ -1416,9 +1416,7 @@ def reorganize_library(
 
 
 # Inventory files without following symbolic links
-def file_manifest(folder):
-    root = _safe_directory(folder)
-    manifest = {}
+def _inventory_files(root):
     identities = {}
 
     files = []
@@ -1439,6 +1437,20 @@ def file_manifest(folder):
                 raise ValueError(f"Symbolic link or unsupported file: {path}")
 
     visit(root)
+    return files, identities
+
+
+def preview_sizes(folder):
+    """Count regular files for a space estimate. Never use this as copy or cleanup proof."""
+    root = _safe_directory(folder)
+    files, _ = _inventory_files(root)
+    return {path.relative_to(root).as_posix(): size for path, size in files}
+
+
+def file_manifest(folder):
+    root = _safe_directory(folder)
+    manifest = {}
+    files, identities = _inventory_files(root)
     with progress.phase('Checking files', len(files), sum(size for _,size in files)) as meter:
         for path, _ in files:
             name = path.relative_to(root).as_posix()

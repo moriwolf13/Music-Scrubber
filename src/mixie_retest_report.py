@@ -1,11 +1,117 @@
 """Prove library-derived deliveries and reconcile each retest input with live evidence."""
+from collections import defaultdict
 from functools import lru_cache
+import os
 from pathlib import Path
 
+import backups.library as backups
+import constants
 import mixie_full_retest as full
+import mixie_progress as progress
 import mixie_retest as rt
 import mixie_staging as staging
 import sort
+
+
+def _check_album(folder, files, rows, archive):
+    """Compare local bytes with completed imports. Never open paths from a receipt."""
+    sort._safe_directory(archive.parent, missing_ok=True)
+    if not os.path.lexists(archive):
+        return 'Missing ZIP', []
+    stamp = backups._stamp(archive)
+    if not rows:
+        return 'No import receipt', []
+    matches = [row for row in rows if row.get('library_hashes') == files]
+    if not matches:
+        return 'Library files changed', []
+    digest = sort.file_checksum(archive).hex()
+    if backups._stamp(archive) != stamp:
+        raise RuntimeError(f'Backup changed during library check: {archive.name}')
+    covered = set()
+    for row in matches:
+        saved = row.get('library') or {}
+        entries = saved.get('entries') or {}
+        if (saved.get('path') != str(archive) or saved.get('file_sha256') != digest
+                or not sort._is_sha256(entries.get(backups.MANIFEST))
+                or {k:v for k,v in entries.items() if k != backups.MANIFEST} != files):
+            continue
+        proof = row.get('import_receipt') or {}
+        receipt = proof.get('receipt') or {}
+        if not receipt or receipt != row.get('receipt'):
+            continue
+        for item in (proof.get('input_map') or {}).values():
+            target = item.get('destination')
+            checksum = item.get('destination_sha256')
+            if sort._is_sha256(checksum) and receipt.get(target) == checksum:
+                covered.add((target, checksum))
+    if not covered:
+        return 'ZIP or receipt differs', []
+    extra = [name for name, value in files.items()
+             if full.audio_file(name) and (str(folder / name), value) not in covered]
+    if extra:
+        return 'Check extra tracks', extra
+    return 'Unchanged', []
+
+
+def quick_check():
+    """Offline comparison only. This result never approves an import or cleanup."""
+    with rt._engine_lock(), progress.task('Quick library check', 'Music Library'):
+        data = full.inventory()
+        library = data['library']
+        state = rt.finalizer._state()
+        by_folder = defaultdict(list)
+        for row in state['finalized'].values():
+            by_folder[row.get('library_root')].append(row)
+        for batch in state['completed'].values():
+            for row in batch.get('albums') or [batch]:
+                by_folder[row.get('library_root')].append(row)
+        root = sort._safe_directory(rt.BACKUP / 'Library', missing_ok=True)
+        albums, outside, seen = [], [], set()
+        groups = backups.groups(library, data['library_hashes'])
+        for (artist, album), items in sorted(groups.items()):
+            files = {n: value for n, (_, value) in items.items()}
+            count = sum(full.audio_file(n) for n in files)
+            if artist == backups.EXTRAS or not count:
+                outside.extend(n for n in files if full.audio_file(n))
+                continue
+            name = artist + '/' + album
+            folder = library / name
+            archive = root / artist / (album + '.zip')
+            seen.add(archive)
+            with progress.task(album, 'Checking album ZIPs'):
+                status, extra = _check_album(folder, files, by_folder[str(folder)], archive)
+            supported = any(Path(n).suffix.lower() in constants.music_file_types for n in files)
+            albums.append(dict(name=name, tracks=count, status=status if supported else 'Unsupported audio',
+                               extra=extra, key=full.selection_key(library, name, files) if supported else None))
+        # A removed album has no live files to group. Surface its ZIP separately.
+        missing = []
+        if root.is_dir():
+            for artist in sorted(root.iterdir()):
+                if artist.name == backups.EXTRAS or artist.is_symlink() or not artist.is_dir():
+                    continue
+                for archive in sorted(artist.glob('*.zip')):
+                    if archive not in seen:
+                        missing.append(artist.name + '/' + archive.stem)
+        return dict(library=str(library), albums=albums, missing=missing, outside=outside,
+                    tracks=data['audio'], unchanged=sum(a['status'] == 'Unchanged' for a in albums))
+
+
+def check_summary(result):
+    return (f"Albums unchanged {result['unchanged']} / {len(result['albums'])} · "
+            f"Tracks {result['tracks']} · Backup only {len(result['missing'])} · "
+            f"Loose tracks {len(result['outside'])}")
+
+
+def check_text(result):
+    lines = ['Quick library check · ' + check_summary(result)]
+    for album in result['albums']:
+        lines.append(f"  {album['status']} · {album['name']} · {album['tracks']} tracks")
+        lines.extend('    No direct import mapping · ' + path for path in album['extra'])
+    for name in result['missing']:
+        lines.append('  Backup only · ' + name)
+    for name in result['outside']:
+        lines.append('  Outside album folders · ' + name)
+    return '\n'.join(lines)
 
 
 @lru_cache(maxsize=2)
@@ -134,6 +240,10 @@ def report(service):
     by_digest = None
     def live_matches(digest):
         nonlocal by_digest
+        if data.get('selected_albums'):
+            # A selected retest cannot prove uniqueness across unselected
+            # albums. Report missing mappings instead of sweeping the library.
+            return 0
         if by_digest is None:
             from collections import Counter
             by_digest = Counter(value for name, value in sort.file_manifest(library).items()
@@ -179,7 +289,6 @@ def report(service):
     # A retest leaves the library in place. A byte match without an import
     # mapping proves presence only. Never count it as a successful import.
     from collections import Counter
-    import constants
     input_counts = Counter(data['hashes'][source] for source in tracks)
     for source, status in tracks.items():
         if status != 'Unaccounted' or Path(source).suffix.lower() not in constants.music_file_types:
@@ -196,6 +305,8 @@ def report(service):
     snapshot = rt.BACKUP / 'Library' if data.get('library_only') else image(identifier)
     assets = sorted(set(data['hashes'])-set(tracks))
     result = dict(session=identifier,counts=counts,tracks=tracks,archived_assets=assets,snapshot=str(snapshot))
+    if data.get('selected_albums'):
+        result['selected_albums'] = data['selected_albums']
     sort._atomic_json(folder/'results.json',result)
     return result
 
@@ -204,6 +315,8 @@ def display(result):
     if not result:
         print('There is no active library retest.')
         return
+    if result.get('selected_albums'):
+        print(f"Selected albums only · {len(result['selected_albums'])} albums")
     print('Library retest results · '+' · '.join(f'{n} {k.lower()}' for k,n in result['counts'].items()))
     for path,state in result['tracks'].items():
         print(f'  {state} · {path}')

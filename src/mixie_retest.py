@@ -713,9 +713,13 @@ def undo_interrupted(confirmation):
 def cli(args):
     import mixie_full_retest as full
     import mixie_progress as progress
+    if args == ['--check-library']:
+        import mixie_retest_report as report
+        print(report.check_text(report.quick_check()))
+        return 0
     if args == ['--preview-full-library']:
         with _engine_lock(), progress.task('Music Library retest','Full Music Library'):
-            full.preview(full.inventory())
+            full.preview_full()
         return 0
     if args == ['--prepare-full-library',CONFIRM]:
         full.prepare()
@@ -734,7 +738,7 @@ def cli(args):
     if args == ['--undo-interrupted', 'UNDO INTERRUPTED RETEST']:
         undo_interrupted('UNDO INTERRUPTED RETEST')
         return 0
-    print('Use --preview-full-library, --prepare-full-library "RESET FOR RETEST" or --retest-results.')
+    print('Use --check-library, --preview-full-library, --prepare-full-library "RESET FOR RETEST" or --retest-results.')
     print('Legacy recovery remains available with --restore-full-library "RESTORE PREVIOUS LIBRARY".')
     return 2
 

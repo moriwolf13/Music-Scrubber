@@ -140,6 +140,19 @@ def queue():
 
 def execute(request):
     op = request['op']
+    if op == 'retest_check':
+        import mixie_retest_report as report
+        result = report.quick_check()
+        result['summary'] = report.check_summary(result)
+        result['text'] = report.check_text(result)
+        return result
+    if op == 'retest_selected':
+        import mixie_full_retest as full
+        import mixie_retest as rt
+        selection = request.get('selection')
+        if request.get('confirmation') != rt.CONFIRM or not isinstance(selection, dict) or not selection:
+            raise ValueError('Confirm a nonempty selection before starting a retest.')
+        return {'session': full.prepare(selection=selection)['session']}
     if op in ('ingest','backup','quick','full','finalize','retest_preview','retest_prepare',
               'retest_preview_existing','retest_prepare_existing','retest_full_preview','retest_full_prepare','retest_full_restore','retest_results'):
         if op == 'ingest' and request.get('retest') and not request.get('discoveries'):

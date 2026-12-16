@@ -1,12 +1,38 @@
 # Retest the Music Library
 
+## Check for changes offline
+
+Open **Workstation → Quick library check…**. Close the results to finish without starting Auto-Ingest. You can run this check with pending work in Inbox, staging or Review. It leaves that work alone.
+
+MIXIE reads the music and artwork once, then checks the ZIP checksum for albums with a matching import snapshot. **Unchanged** means the files match the saved album inventory, the complete ZIP matches its verified checksum and every audio file has a matching import destination. The check skips copying, decoding, fingerprinting and online lookups. Its duration depends on how quickly the drives can read the files.
+
+| Result | What to check |
+| --- | --- |
+| Library files changed | A filename or file contents differ from the saved album inventory. A new cover can trigger this. |
+| Check extra tracks | The folder and backup match, but some audio files lack a direct import mapping. **Copy results** lists them. An older duplicate can still be present in the live folder. |
+| Missing ZIP, ZIP or receipt differs, No import receipt | MIXIE could not confirm the current backup against a matching import. Inspect your library and backups before deciding which copy to keep. |
+| Backup only | A ZIP remains without a corresponding live album containing audio. Check for a rename or a missing album. |
+| Loose track, Unsupported audio | The track is outside an artist/album folder or the folder contains no supported audio. |
+
+The check compares current files against earlier verification. It does not test new matching rules, make cleanup decisions or mark reviews complete.
+
+## Retest just a few albums
+
+1. Use the filter in **Quick library check** to find albums by artist, title or status. Check the albums you want to rescan. Filtering keeps earlier selections.
+2. Finish pending work and empty Inbox and staging before starting. Type **RESET FOR RETEST** and click **Retest selected**. MIXIE rechecks the chosen files and stops if they changed after the check.
+3. MIXIE verifies the selected album ZIPs and copies the complete albums, including discs, covers and extras. Normal Auto-Ingest then checks those copies with current matching rules. The original library stays in place. Normal imports can still update library files.
+
+**Workstation → Library retest results** shows the most recent retest. A selected retest reports only its own inputs. If an import destination is missing, this report leaves the issue open instead of searching every unselected album for a matching file.
+
+## Retest everything
+
 Retest sends a fresh copy of the finished library through Auto-Ingest. The live library stays in place, so MIXIE can reuse existing recordings. Normal ingest and review decisions can still update the library.
 
-## Before starting
+### Before starting
 
 Finish outstanding reviews and clear pending work through MIXIE. Retest requires an empty Inbox and no staged files. It checks the space needed for the Inbox and staging copies, then verifies the album ZIPs in [Backup Library](BACKUPS.md). There is no extra recovery image or parked copy of the library.
 
-## Run a retest
+### Run a retest
 
 1. Choose **Workstation → Retest Music Library…**. Check the library path, file count, and Inbox destination.
 2. Type **RESET FOR RETEST** and choose **Back up & start retest**. MIXIE checks the Inbox copy against the library before starting Auto-Ingest.
@@ -20,7 +46,8 @@ Run these from the folder containing the launcher.
 
 | Operation | Command |
 | --- | --- |
-| Preview | `.venv/bin/python src/mixie_retest.py --preview-full-library` |
+| Check for changes offline | `.venv/bin/python src/mixie_retest.py --check-library` |
+| Preview the full retest using names and sizes | `.venv/bin/python src/mixie_retest.py --preview-full-library` |
 | Verify backups and prepare Inbox | `.venv/bin/python src/mixie_retest.py --prepare-full-library 'RESET FOR RETEST'` |
 | Start ingest | `.venv/bin/python mixie.py --auto-ingest` |
 | Read results | `.venv/bin/python src/mixie_retest.py --retest-results` |

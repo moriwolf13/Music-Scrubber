@@ -50,6 +50,37 @@ class StagedFixture(_ProviderCase):
 
 
 class StagedCompletion(StagedFixture):
+    def test_quick_check_requires_current_library_and_zip_and_never_starts_ingest(self):
+        import audio
+        import mixie_retest as rt
+        import mixie_retest_report as report
+        import mixie_native_worker as worker
+        for key, path in {'ROOT': self.script, 'BACKUP': self.backup,
+                          'MARKER': self.script/'marker', 'SESSIONS': self.script/'sessions'}.items():
+            self.stack.enter_context(patch.object(rt, key, path))
+        self.stage_inputs('One', 'Two')
+        self.ingest()
+        self.assertFalse(mixie.load_review_queue(), self.log.getvalue())
+        before = sort.file_manifest(self.library)
+        backups = sort.file_manifest(self.backup)
+        with patch.object(audio, 'inspect_audio', side_effect=AssertionError('decoded audio')), \
+                patch.object(sort, 'zip_manifest', side_effect=AssertionError('unpacked ZIP')):
+            check = worker.execute({'op':'retest_check'})
+            self.assertEqual(check['unchanged'], 2, check)
+            self.assertEqual(rt.cli(['--check-library']), 0)
+        self.assertEqual(before, sort.file_manifest(self.library))
+        self.assertEqual(backups, sort.file_manifest(self.backup))
+        self.assertFalse(any(self.inbox.iterdir()))
+        self.assertFalse(rt.SESSIONS.exists())
+        path = next((self.library/'Band/One').rglob('*.flac'))
+        path.write_bytes(path.read_bytes()[:-1]+b'X')
+        saved = self.backup/'Library/Band/Two.zip'
+        saved.write_bytes(saved.read_bytes()+b'trailing edit')
+        issues = {a['name']:a['status'] for a in report.quick_check()['albums']}
+        self.assertEqual(issues, {'Band/One':'Library files changed','Band/Two':'ZIP or receipt differs'})
+        saved.unlink()
+        self.assertEqual(report.quick_check()['albums'][1]['status'], 'Missing ZIP')
+
     def test_two_verified_album_zips_and_empty_rerun(self):
         self.stage_inputs('One','Two')
         with patch.object(archive,'create_verified_zip', wraps=archive.create_verified_zip) as bulk:

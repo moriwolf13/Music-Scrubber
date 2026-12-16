@@ -160,9 +160,120 @@ class FullLibraryRetest(unittest.TestCase):
         self.assertTrue(any(0<e['bytes_done']<f.stat().st_size and e['files_done']==0 for e in counted))
         self.assertEqual((counted[-1]['files_done'],counted[-1]['bytes_done']),(1,f.stat().st_size))
 
+    def test_preview_uses_sizes_and_still_rejects_links(self):
+        self.empty_work()
+        with patch.object(sort, 'file_checksum', side_effect=AssertionError('read audio during preview')):
+            self.assertEqual(0, rt.cli(['--preview-full-library']))
+            (self.library/'link').symlink_to(self.library/'artist/album/t.flac')
+            with self.assertRaises(ValueError):
+                full.preview_full()
+
+    def test_selected_retest_verifies_only_the_picked_whole_album(self):
+        self.empty_work()
+        untouched = self.library/'artist/album'
+        other = self.library/'artist/another'
+        for path in ('Disc 1/t.flac', 'Disc 2/u.flac', 'another Extras/cover.png', 'book.pdf'):
+            f = other/path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(path.encode())
+        audit = report.quick_check()
+        self.assertEqual(0, audit['unchanged'])
+        choice = {a['name']:a['key'] for a in audit['albums'] if a['name']=='artist/another'}
+        original = sort.file_manifest(other)
+        def limited(path):
+            self.assertFalse(Path(path).is_relative_to(untouched))
+            return checksum(path)
+        checksum = sort.file_checksum
+        with patch.object(sort, 'file_checksum', side_effect=limited):
+            record = full.prepare(selection=choice)
+        self.assertEqual(record['selected_albums'], ['artist/another'])
+        self.assertEqual(set(record['inputs']), {'artist - another'})
+        self.assertEqual(original, sort.file_manifest(self.inbox/'artist - another'))
+        self.assertEqual({'artist - another': original}, report.deliveries(record['session']))
+        self.assertEqual([rt.BACKUP/'Library/artist/another.zip'], list(rt.BACKUP.rglob('*.zip')))
+        self.assertEqual(original, sort.file_manifest(other))
+        self.assertFalse((self.inbox/'empty folder').exists())
+
+    def test_invalid_selection_or_stale_cover_cannot_expand_or_publish_work(self):
+        import mixie_native_worker as worker
+        row, = report.quick_check()['albums']
+        selection = {row['name']:row['key']}
+        with self.assertRaisesRegex(RuntimeError, 'pending work'):
+            full.prepare(selection=selection)
+        self.previous_is_back()
+        self.empty_work()
+        for value in [None, {}, [], {'../album':'0'*64}, {'/tmp':'0'*64}, {'artist/album/Disc 1':'0'*64}]:
+            with self.subTest(selection=value), self.assertRaises(ValueError):
+                worker.execute(dict(op='retest_selected', selection=value, confirmation=rt.CONFIRM))
+        with self.assertRaises(ValueError):
+            worker.execute(dict(op='retest_selected', selection=selection, confirmation=''))
+        (self.library/'artist/album/cover.jpg').write_bytes(b'new')
+        with self.assertRaisesRegex(RuntimeError, 'changed after'):
+            full.prepare(selection=selection)
+        self.assertFalse(any(self.inbox.iterdir()))
+        self.assertFalse(full.current())
+        self.assertFalse(list(rt.BACKUP.rglob('*.zip')))
+
+    def test_selected_source_change_during_copy_never_publishes_inbox(self):
+        self.empty_work()
+        row, = report.quick_check()['albums']
+        copy_stream = progress.copy_stream
+        def change(source, dest, meter):
+            copy_stream(source, dest, meter)
+            (self.library/'artist/album/new.flac').write_bytes(b'an additional track')
+        with patch.object(progress, 'copy_stream', side_effect=change), self.assertRaises(RuntimeError):
+            full.prepare(selection={row['name']:row['key']})
+        self.assertFalse(any(self.inbox.iterdir()))
+        self.assertFalse(full.current())
+        self.assertFalse(list(self.root.glob('.mixie-incoming-*')))
+
+    def test_check_reports_loose_audio_and_backup_only_folders_without_moving_files(self):
+        self.empty_work()
+        full.prepare()
+        before = sort.file_manifest(self.inbox)
+        (self.library/'artist/album/t.flac').rename(self.library/'loose.flac')
+        audit = report.quick_check()
+        self.assertEqual(audit['missing'], ['artist/album'])
+        self.assertEqual(audit['outside'], ['loose.flac'])
+        self.assertEqual(audit['albums'], [])
+        self.assertEqual(before, sort.file_manifest(self.inbox))
+
 
 
 class NativeProgress(unittest.TestCase):
+    def test_album_picker_requires_an_explicit_choice_and_confirmation(self):
+        try:
+            from PySide6.QtCore import Qt
+            from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QTreeWidget, QPushButton
+            import gui.window as gui
+        except ImportError:
+            self.skipTest('Native Qt dependencies are unavailable.')
+        with patch.dict(os.environ, {'QT_QPA_PLATFORM':'offscreen'}):
+            app = QApplication.instance() or QApplication([])
+            window = gui.Window()
+            self.addCleanup(window.close)
+            result = dict(summary='2 albums', outside=[], missing=['Artist/No longer here'],
+                          albums=[dict(name='Artist/A', key='a'*64, status='Unchanged', tracks=3),
+                                  dict(name='Artist/B', key='b'*64, status='Library files changed', tracks=1)])
+            def choose(dlg):
+                table = dlg.findChild(QTreeWidget)
+                search, confirm = dlg.findChildren(QLineEdit)
+                start = next(b for b in dlg.findChildren(QPushButton) if b.text().startswith('Retest selected'))
+                self.assertFalse(start.isEnabled())
+                self.assertEqual('Artist/B', table.topLevelItem(0).text(0))
+                search.setText('artist/a')
+                self.assertTrue(table.topLevelItem(0).isHidden())
+                table.topLevelItem(1).setCheckState(0, Qt.CheckState.Checked)
+                self.assertFalse(start.isEnabled())
+                confirm.setText(rt.CONFIRM)
+                self.assertTrue(start.isEnabled())
+                return 1
+            with patch.object(window,'job') as job, patch.object(QDialog,'exec', choose):
+                window.library_checked(result)
+                self.assertEqual(job.call_args.args[0], dict(op='retest_selected',
+                    selection={'Artist/A':'a'*64}, confirmation=rt.CONFIRM))
+            app.processEvents()
+
     def test_repeated_album_snapshot_preserves_track_and_archive_has_its_own_meter(self):
         try:
             from PySide6.QtWidgets import QApplication
