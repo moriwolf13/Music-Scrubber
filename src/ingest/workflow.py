@@ -54,11 +54,10 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
 
         if choice == "1":
             auto_ingest = True
-            # Only the finalizer retires sources. A shared download stays
-            # until every album it supplied has a verified library backup.
+            # The finalizer checks both whole deliveries and independent album folders.
             allow_source_cleanup = True
             service.print("\nAutomatically ingesting verified music...")
-            service.print("  Archive-backed cleanup enabled for fully completed deliveries.")
+            service.print("  Archive-backed cleanup enabled for verified album folders and deliveries.")
             try:
                 preflight_key = service.get_acoustid_client_key()
                 if not preflight_key:
@@ -598,6 +597,8 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
             service.print(f'  Archive/cleanup deferred: {notice}')
         if archived_count:
             service.print(f'  Verified and archived {archived_count} album group(s).')
+        if proofs.get('album_folders'):
+            service.print(f"  Cleared {len(proofs['album_folders'])} verified album folder(s) from shared downloads.")
         for snapshot in sorted(proofs.get('library_snapshots', ())):
             service.print('  Verified Music Library backup: ' + terminal._safe(snapshot))
         if not allow_source_cleanup:

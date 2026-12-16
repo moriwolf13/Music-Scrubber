@@ -32,7 +32,11 @@ To stage downloads offline, run `.venv/bin/python mixie.py --stage-only`. To see
 - For a flagged recording, select the recording you want and press **Use choice**. MIXIE advances to the next flagged track.
 - To finish one album, select **Apply this album**, then **Confirm?**. To finish several together, choose **Mark reviewed & next** for each one. Open the **Apply All queue**, select **Apply All**, and confirm the batch.
 
-After import, MIXIE verifies one compressed ZIP of the finished album. Downloads are never archived. Use **Workstation → Backup Library** to check the whole collection. A download that supplied several albums stays in the Inbox until all of them are accounted for. If a backup or cleanup was interrupted, open **Workstation → Finish verified backups and cleanup**.
+After import, MIXIE verifies one compressed ZIP of the finished album. Downloads are never archived. Use **Workstation → Backup Library** to check the whole collection.
+
+When an artist folder contains several albums, MIXIE can clear each verified album folder from Inbox and staging while its siblings stay in Review. It keeps a shared ZIP or a folder of mixed tracks intact until all its music is accounted for. If a backup or cleanup was interrupted, open **Workstation → Finish verified backups and cleanup**.
+
+For albums left by earlier runs, [preview and clear verified folders offline](docs/LIBRARY_RETEST.md#clear-finished-albums-from-an-earlier-run) without starting a new scan.
 
 Older installation with a large backup folder? After checking the library, use **Workstation → Settings → Storage and recovery → Preview migration**. You can recover missing music without deleting anything. Read the [backup guide](docs/BACKUPS.md) before retiring history.
 

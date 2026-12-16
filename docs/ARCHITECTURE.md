@@ -50,7 +50,9 @@ MIXIE writes tags on working copies and verifies the files it places in Music Li
 
 When a repeat purchase contains different audio, Review can offer to keep the existing recording. Choosing that option allows the incoming copy to be discarded after verification. Save it elsewhere first if you want both. Decisions made under the old original-download backup policy require a new choice.
 
-Once the library copy and its backup verify, MIXIE clears the finished album from Review and organized staging. A shared download stays in the Inbox while it still contains unresolved music. Checksums, receipts, and a cleanup journal let MIXIE resume interrupted work.
+Once the library copy and its backup verify, MIXIE clears the finished album from Review and organized staging. In an artist folder, cleanup can retire complete album subfolders when the receipts account for every track and no pending album uses those files. A shared ZIP or a folder of interleaved tracks stays intact until the whole delivery verifies.
+
+Before moving anything, MIXIE records the cleanup in the finalization journal. It checks the quarantined files and the library backups again before deleting the copies. The remaining files keep their original transaction ID, so saved review decisions and retest results still refer to the same tracks.
 
 ## Sync
 

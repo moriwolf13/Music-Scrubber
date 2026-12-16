@@ -32,6 +32,7 @@ SOURCE_FILES = (
     "gui/widgets.py",
     "gui/window.py",
     "ingest/__init__.py",
+    "ingest/album_cleanup.py",
     "ingest/album_match.py",
     "ingest/cleanup.py",
     "ingest/discovery.py",

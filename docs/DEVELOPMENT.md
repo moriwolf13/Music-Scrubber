@@ -36,7 +36,7 @@ Start with the action you want to change. The [launcher](../mixie.py) starts the
 | Review a release | [Review](../src/review.py) | [Questions](../src/reviewing/questions.py), [decisions](../src/reviewing/decisions.py), [edition selection](../src/reviewing/edition.py) |
 | Verify backups | [Album ZIP writer](../src/backups/library.py) | [Missing albums](../src/backups/retention.py), [history cleanup](../src/backups/retirement.py), [recording checks](../src/backups/coverage.py) |
 | Recover old recordings | [Storage page](../src/gui/storage.py) | [Space and progress](../src/backups/storage.py), [recovery and parked retests](../src/backups/migration.py) |
-| Finish a delivery | [Finalizer](../src/mixie_finalizer.py) | [Archive paths](../src/archive.py), [earlier cleanup](../src/ingest/cleanup.py), [retest](../src/mixie_full_retest.py) |
+| Finish a delivery | [Finalizer](../src/mixie_finalizer.py) | [Shared album folders](../src/ingest/album_cleanup.py), [archive paths](../src/archive.py), [earlier cleanup](../src/ingest/cleanup.py), [retest](../src/mixie_full_retest.py) |
 | Sync a device | [Planner](../src/sync/planner.py) | [Profiles](../src/sync/devices.py), [paths](../src/sync/files.py), [music and art](../src/sync/music.py), [transfers](../src/sync/transfer.py) |
 | Level playback | [ReplayGain measurements](../src/sync/loudness.py) | [Prepare a copy](../src/sync/transfer.py), [verify tags and audio](../src/sync/music.py) |
 | Back up a player | [Device backup page](../src/gui/cards.py) | [Inventory, ZIP verification and restore](../src/sync/snapshots.py) |

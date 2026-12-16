@@ -5,6 +5,7 @@ import os
 import subprocess
 
 import constants
+from ingest import album_cleanup
 import mixie_staging as staging
 import sort
 
@@ -98,6 +99,60 @@ def _components(plans):
         yield names, sources
 
 
+def _receipts(state, component):
+    return [row for row in state['finalized'].values() if row['import_name'] in component
+            and row['import_receipt']['source_manifest'].get('provenance') == component[row['import_name']]]
+
+
+def clean_shared_albums(service, *, apply=False):
+    """Offline maintenance for folders retained by earlier runs. Leave Review untouched."""
+    import mixie_finalizer as final
+
+    state = final._state()
+    total = 0
+    if state['active'] is not None:
+        if state['active'].get('scope') != 'album_folders':
+            raise RuntimeError('Finish the interrupted delivery in Workstation → Finish verified backups and cleanup.')
+        if not apply:
+            raise RuntimeError('Interrupted album cleanup is pending. Use --cleanup-albums --apply to resume.')
+        service.print('Rechecking the interrupted album cleanup.')
+        with final.observed_archives() as proofs:
+            final.resume_cleanup(allow_source_cleanup=True)
+        total = len(proofs['album_folders'])
+        service.print(f'Resumed cleanup cleared {total} folder(s).')
+        state = final._state()
+    pending = {issue['import_name'] for issue in service.load_review_queue()}
+    plans = staging.records()
+    errors = []
+    for names, _ in _components(plans):
+        component = {name: plans[name] for name in names}
+        rows = _receipts(state, component)
+        if not rows:
+            continue
+        try:
+            selection = album_cleanup.select(component, rows)
+            if not selection or not pending.isdisjoint(selection.plans):
+                service.print(f'Kept {min(names)} and linked folders together for verification.')
+                continue
+            album_cleanup.clean(selection, rows, apply=apply, progress=service.print)
+        except (*final.FINALIZATION_ERRORS, subprocess.SubprocessError) as error:
+            if final._state()['active'] is not None:
+                raise
+            service.print(f'Cleanup held for {min(names)} and linked folders. {error}')
+            errors.append(error)
+            continue
+        for folder in sorted(selection.folders):
+            action = 'Cleared' if apply else 'Would clear'
+            service.print(f"{action}: {selection.source['source_name']} / {folder}")
+        total += len(selection.folders)
+    if apply and sort.clean_album_layout():
+        staging.update_browser(existing_only=True)
+    service.print(f"Album folders {'cleared' if apply else 'eligible'}: {total}. Review queue unchanged.")
+    if errors:
+        raise errors[0]
+    return total
+
+
 def finish(service, albums, records, plans, batch, allow_cleanup, progress, *, selected_only=False):
     import mixie_finalizer as final
 
@@ -122,8 +177,7 @@ def finish(service, albums, records, plans, batch, allow_cleanup, progress, *, s
                     staging.retire(component.values())
                 continue
             members = [album for (name, _), album in albums.items() if name in names]
-            rows = [row for row in state['finalized'].values() if row['import_name'] in names
-                    and row['import_receipt']['source_manifest'].get('provenance') == component[row['import_name']]]
+            rows = _receipts(state, component)
             archived = {row['fingerprint'] for row in rows}
             sources = {s['name']: s for row in rows for s in row['sources']}
             for album in members:
@@ -164,6 +218,13 @@ def finish(service, albums, records, plans, batch, allow_cleanup, progress, *, s
                     n + '/' + path for path in s['stage_hashes'] if Path(path).suffix.lower() in constants.music_file_types}
                     for n, s in sources.items()):
                 if allow_cleanup:
+                    selection = album_cleanup.select(component, rows)
+                    if selection:
+                        album_cleanup.clean(selection, rows, apply=True, progress=progress)
+                        if progress:
+                            progress(f"Cleared {len(selection.folders)} verified album folders in "
+                                     f"{selection.source['source_name']}. Other tracks kept for review.")
+                        continue
                     for name, plan in component.items():
                         finished = {Path(t).relative_to(name).as_posix() for row in rows
                                     if row['import_name'] == name for t in row['tracks']}
@@ -172,7 +233,8 @@ def finish(service, albums, records, plans, batch, allow_cleanup, progress, *, s
                                 if row['import_name'] == name:
                                     final._validate_archives(row, batch=batch)
                             staging.park(plan)
-                errors.append(CleanupNotice(f"{len(source_names)} shared delivery(s), {len(names)} album folder(s): {final.SHARED_UNRESOLVED}", names))
+                labels = ', '.join(sorted(s['source_name'] for s in sources.values()))
+                errors.append(CleanupNotice(f"{labels} ({len(names)} album folders): {final.SHARED_UNRESOLVED}", names))
                 continue
             if allow_cleanup:
                 for plan in component.values():

@@ -2,8 +2,8 @@
 
 Never treat an import-only receipt as cleanup permission. Only an independently
 validated output receipt, a verified per-album library ZIP, and a durable quarantine journal permit source removal.
-One physically shared source must be entirely accounted for before it moves.
-Albums can finish independently while that complete physical source is retained.
+Shared directories can release independently verified album folders. Other
+deliveries stay intact until every track has been accounted for.
 Source cleanup additionally requires explicit allow_source_cleanup=True.
 
 All calls are made under MIXIE's existing process-wide ingest_session lock.
@@ -51,7 +51,8 @@ _observed = ContextVar('verified_album_archives', default=None)
 
 @contextmanager
 def observed_archives():
-    proofs = {'archived':set(), 'quarantined':set(), 'purged':set(), 'library_snapshots':set(), 'library_folders':set()}
+    proofs = {'archived':set(), 'quarantined':set(), 'purged':set(), 'library_snapshots':set(),
+              'library_folders':set(), 'album_folders':set()}
     token = _observed.set(proofs)
     try:
         yield proofs
@@ -240,7 +241,7 @@ def _validate_shared_originals(row, batch=None):
             or set(by_name) != set(originals['deliveries'])):
         raise RuntimeError('Shared-originals delivery references omit or add a source.')
     for name, source in by_name.items():
-        _check_source_record(source)
+        _check_source_record(source, archived_row=row)
         reference = originals['deliveries'][name]
         expected = {relative: source['stage_hashes'][relative]
                     for relative in _claimed_audio(name, claims[name], source['stage_hashes'])}
@@ -639,7 +640,7 @@ def _quarantine_root(identifier):
     return sort._safe_directory(backup / identifier, create=True)
 
 
-def _check_source_record(source):
+def _check_source_record(source, *, archived_row=None):
     """The journal cannot redefine a delivery's immutable staging provenance."""
     name, original_name = source['name'], source['source_name']
     if not sort._safe_name(name) or not sort._safe_name(original_name):
@@ -650,6 +651,14 @@ def _check_source_record(source):
         if Path(source[field]) != parent / leaf:
             raise RuntimeError('Finalization source escaped the configured folder.')
     provenance = sort.staging_provenance(name, verify_payload=False)
+    closed = False
+    if archived_row is not None and provenance != source['provenance']:
+        # Only a historical album proof may refer to a superseded inventory.
+        # Every live move or purge still requires the exact current inventory.
+        from ingest.album_cleanup import retired
+        if retired(archived_row, source, provenance):
+            closed = True
+            provenance = source['provenance']
     if (provenance is None or provenance != source['provenance']
             or provenance['source_name'] != original_name
             or provenance['source_kind'] != source['source_kind']
@@ -661,6 +670,7 @@ def _check_source_record(source):
                 else {original_name: provenance['source_sha256']})
     if source['source_hashes'] != expected:
         raise RuntimeError('Finalization original inventory differs from provenance.')
+    return closed
 
 
 def _check_retained_source(source, *, stage_only=False):
@@ -685,13 +695,17 @@ def _cleanup_items(txn, quarantined):
             names[category].add(leaf)
             items.append((Path(source[path_field]), quarantined / category / leaf,
                           source[expected_field], kind))
+    _check_quarantine(quarantined, names)
+    return items
+
+
+def _check_quarantine(quarantined, names):
     if {path.name for path in quarantined.iterdir()} - set(names):
         raise RuntimeError('Unexpected finalization quarantine contents.')
     for category, expected in names.items():
         folder = sort._safe_directory(quarantined / category, create=True)
         if {path.name for path in folder.iterdir()} - expected:
             raise RuntimeError('Unaccounted files in finalization quarantine.')
-    return items
 
 
 def _check_cleanup_items(items, *, purging):
@@ -744,10 +758,29 @@ def _resume_transaction(state, *, allow_source_cleanup=False):
         return False
     if txn.get('phase') not in ('prepared', 'purging'):
         raise RuntimeError('Unknown finalization cleanup phase.')
+    if txn.get('scope') == 'album_folders':
+        from ingest.album_cleanup import resume
+        return resume(state)
+    if 'scope' in txn:
+        raise RuntimeError('Unknown cleanup scope.')
     _validate_archives(txn)
     _check_cleanup_claims(txn)
     quarantined = _quarantine_root(txn['id'])
     items = _cleanup_items(txn, quarantined)
+    _purge_items(state, quarantined, items)
+    fields = ('id', 'sources', 'albums') if txn.get('albums') else ('id', 'originals', 'library', 'receipt', 'sources')
+    state['completed'][txn['id']] = {key: deepcopy(txn[key]) for key in fields}
+    if txn.get('stage_only'):
+        state['completed'][txn['id']]['stage_only'] = list(txn['stage_only'])
+    state['active'] = None
+    _write(state)
+    _observe_cleanup('purged',txn)
+    return True
+
+
+def _purge_items(state, quarantined, items, *, categories=('inbox', 'stage'), progress=None):
+    """Move only preflighted paths, then verify all backups again before deletion."""
+    txn = state['active']
     purging = txn['phase'] == 'purging'
     _check_cleanup_items(items, purging=purging)
     for live, held, expected, kind in items:
@@ -762,7 +795,10 @@ def _resume_transaction(state, *, allow_source_cleanup=False):
     if not purging:
         txn['phase'] = 'purging'
         _write(state)
-        _observe_cleanup('quarantined',txn)
+        if txn.get('scope') != 'album_folders':
+            _observe_cleanup('quarantined',txn)
+    if progress:
+        progress('All folders accounted for. Rechecking library ZIPs before deletion.')
     _validate_archives(txn)
     _check_cleanup_items(items, purging=True)
     for _live, held, expected, kind in items:
@@ -773,18 +809,10 @@ def _resume_transaction(state, *, allow_source_cleanup=False):
             else:
                 held.unlink()
             sort._sync_directory(held.parent)
-    for category in ('inbox', 'stage'):
+    for category in categories:
         (quarantined / category).rmdir()
     quarantined.rmdir()
     sort._sync_directory(quarantined.parent)
-    fields = ('id', 'sources', 'albums') if txn.get('albums') else ('id', 'originals', 'library', 'receipt', 'sources')
-    state['completed'][txn['id']] = {key: deepcopy(txn[key]) for key in fields}
-    if txn.get('stage_only'):
-        state['completed'][txn['id']]['stage_only'] = list(txn['stage_only'])
-    state['active'] = None
-    _write(state)
-    _observe_cleanup('purged',txn)
-    return True
 
 
 def resume_cleanup(*, allow_source_cleanup=False):
@@ -1150,8 +1178,9 @@ def is_album_finalized(service, issue, *, expected_fingerprint=None):
                 return False
             service._validate_library_only_entry(entry, issue, manifest)
             _validate_archives(row)
-            for source in row['sources']:
-                _check_source_record(source)
+            closed = [_check_source_record(source, archived_row=row) for source in row['sources']]
+            if closed == [True]:
+                return not os.path.lexists(Path(sort.staging_folder) / issue['import_name'])
             if all(os.path.lexists(source['stage']) for source in row['sources']):
                 for source in row['sources']:
                     _check_retained_source(source, stage_only=not os.path.lexists(source['source']))

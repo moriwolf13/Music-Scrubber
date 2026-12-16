@@ -2210,6 +2210,8 @@ def finalize_verified_imports(*, allow_source_cleanup=False):
             import mixie_staging
             mixie_staging.update_browser(existing_only=True)
         print(f"Verified source deliveries retired this pass: {len(proofs['purged'])}")
+        if proofs.get('album_folders'):
+            print(f"Verified album folders cleared from shared downloads: {len(proofs['album_folders'])}")
     pending = reconcile_review_queue([])
     save_review_queue(pending)
     print(f'Newly verified album ZIPs: {count}')
@@ -3167,6 +3169,12 @@ def _backup_library():
 
 
 def main():
+    if sys.argv[1:2] == ['--cleanup-albums']:
+        from ingest.finalize_staging import clean_shared_albums
+        if sys.argv[2:] not in ([], ['--apply']):
+            raise SystemExit('Use --cleanup-albums to preview or --cleanup-albums --apply to clean.')
+        with ingest_session():
+            return clean_shared_albums(sys.modules[__name__], apply=bool(sys.argv[2:]))
     if sys.argv[1:2] == ['--resolve-backups']:
         from backups.retention import resolve
         if len(sys.argv) != 4:
@@ -3287,6 +3295,8 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
+        if sys.argv[1:2] == ['--cleanup-albums']:
+            raise SystemExit(f'Album cleanup incomplete. {error}') from None
         if sys.argv[1:2] not in (['--backup-library'], ['--retire-backups'], ['--resolve-backups'], ['--migrate-backups']):
             raise
         raise SystemExit(f'Backup operation incomplete: {error}') from None

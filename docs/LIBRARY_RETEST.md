@@ -27,6 +27,24 @@ Run these from the folder containing the launcher.
 
 **Restore legacy retest** is for older installations that parked their previous work. Resolve any outstanding legacy restore before starting another retest or retiring previous backups.
 
+## Clear finished albums from an earlier run
+
+Close MIXIE and run the preview from the folder containing the launcher.
+
+```sh
+.venv/bin/python mixie.py --cleanup-albums
+```
+
+Each **Would clear** line identifies an album folder in a shared delivery. To remove those verified copies from Inbox and staging, run the following command.
+
+```sh
+.venv/bin/python mixie.py --cleanup-albums --apply
+```
+
+Both commands run offline. Applying cleanup repeats the checks against the current files, the Music Library and the album ZIPs. It also removes matching working copies that earlier runs kept under `.staging-provenance/`. The review queue, library files and backup ZIPs stay in place. Repeat the apply command to resume an interrupted cleanup.
+
+MIXIE keeps a folder if unresolved music shares its files or if it cannot verify ownership. A shared ZIP stays intact until the last album verifies.
+
 ## Reading a result
 
 New retests copy sibling albums into separate Inbox folders when an artist folder contains only album directories. This lets MIXIE finish one album while another stays in Review. Each album keeps its disc folders and extras. The results use the original library paths. Older sessions and mixed folders keep their original layout.

@@ -310,6 +310,11 @@ def staging_provenance(import_name, *, verify_payload=True):
     ):
         raise ValueError("Invalid staged-import provenance.")
     _validate_payload_manifest(hashes, case_sensitive=record.get('album_organization') is True)
+    if 'retired_albums' in record:
+        retired = record['retired_albums']
+        if (kind != 'directory' or not isinstance(retired, list) or not retired
+                or not all(_is_sha256(value) for value in retired) or len(retired) != len(set(retired))):
+            raise ValueError('Invalid retired album receipts.')
     if 'staging_input' in record and (not _safe_name(record['staging_input'])
             or source_name != 'stage-only-' + transaction or kind != 'directory'):
         raise ValueError('Invalid staging-only source identity.')
