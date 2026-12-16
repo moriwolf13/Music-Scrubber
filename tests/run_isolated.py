@@ -48,6 +48,7 @@ SOURCE_FILES = (
     "ingest/workflow.py",
     "lookup.py",
     "media/__init__.py",
+    "media/copies.py",
     "media/streams.py",
     "providers/__init__.py",
     "providers/acoustid.py",

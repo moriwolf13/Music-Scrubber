@@ -22,9 +22,13 @@ MIXIE keeps a supported local title. When the verified recording and printed tit
 
 Review groups equivalent tracklists by recording, disc, position, timing, credit and version. For a long list with a complete named match, it also hides unrelated albums that account for fewer than half the files. **Show all** restores every suggestion. Selecting a specific release still uses its exact MusicBrainz ID.
 
-Confirmed duplicate copies can share one review. Distinct editions can coexist in the library. A live take, remix, or remaster that could match more than one track goes to Review.
+During fingerprinting, two files can land at the same album position even if an apostrophe or the playback level differs. Auto-Ingest compares the audio for those collisions before counting tracks for the edition search. It keeps the higher quality copy and prefers complete disc tags when quality ties. A different ending, a separate disc position or a marked remaster can keep tracks apart. Staging by itself still reads tags only.
+
+MIXIE keeps the source paths and hashes for both copies. Their original files follow the usual library and ZIP verification rules before cleanup. This check runs on incoming albums and leaves existing library files alone.
 
 When the catalog cannot settle the edition, MIXIE can organize a consistently tagged album from its own tracklist and cover. It records that the information came from the files. Conflicting recording evidence or an unexplained gap in the tracklist can still require a decision.
+
+For example, if every track on a fully numbered album matches its printed position and recording, an extra instrumental suggestion for one song can be left aside. A compilation can retain a named edit when its own fingerprint supports that edit and the listed version is too long. These decisions preserve the supplied labels and order without claiming a particular pressing or writing a guessed recording ID.
 
 ## Interrupted lookups
 

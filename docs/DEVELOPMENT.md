@@ -31,7 +31,7 @@ Start with the action you want to change. The [launcher](../mixie.py) starts the
 | Inspect a past run | [Run reports](../src/mixie_runlog.py) | [History limits](../src/reviewing/session.py), [Sync](../src/sync/transfer.py), [migration](../src/backups/migration.py) |
 | Contact a provider | [AcoustID](../src/providers/acoustid.py) | [MusicBrainz](../src/providers/musicbrainz.py), [Cover Art Archive](../src/providers/covers.py) |
 | Identify a track | [Audio and fingerprinting](../src/audio.py) | [Catalog lookup](../src/lookup.py), [recording versions](../src/mixie_versions.py), [container checks](../src/media/streams.py) |
-| Decide which copies to keep | [Duplicate checks](../src/ingest/duplicates.py) | [Fingerprint matches](../src/ingest/fingerprints.py), [album and single ownership](../src/ingest/ownership.py) |
+| Decide which copies to keep | [Duplicate checks](../src/ingest/duplicates.py) | [Fingerprint matches](../src/ingest/fingerprints.py), [audio comparison](../src/media/copies.py), [album and single ownership](../src/ingest/ownership.py) |
 | Read or change tags | [Tag](../src/tag.py) | [Album defaults](../src/mixie_album_defaults.py), [artwork](../src/mixie_artwork.py), [recording credits](../src/mixie_recording_tags.py) |
 | Review a release | [Review](../src/review.py) | [Questions](../src/reviewing/questions.py), [decisions](../src/reviewing/decisions.py), [edition selection](../src/reviewing/edition.py) |
 | Verify backups | [Album ZIP writer](../src/backups/library.py) | [Missing albums](../src/backups/retention.py), [history cleanup](../src/backups/retirement.py), [recording checks](../src/backups/coverage.py) |

@@ -35,6 +35,13 @@ def _position(track, leaf):
     return int(disc) if disc else None, int(number) if number else None
 
 
+def _copy_rank(member):
+    """At equal lossless quality prefer a disc tag over a larger FLAC file."""
+    leaf, (disc, _), quality = member
+    lossless, bits, rate, bitrate, tags = quality
+    return -lossless, -bits, -rate, 0 if lossless else -bitrate, not disc, -tags, leaf
+
+
 def _copy_groups(members):
     """A recording deliberately used at two known positions keeps both appearances."""
     known = {(disc or 1, number) for _, (disc, number), _ in members if number}
@@ -49,10 +56,10 @@ def _copy_groups(members):
             position = (disc or 1, None)
         else:
             continue  # The copy could belong to more than one occurrence.
-        by_position[position].append((quality, leaf))
+        by_position[position].append((leaf, (disc, number), quality))
     for copies in by_position.values():
         if len(copies) > 1:
-            yield [leaf for _, leaf in sorted(copies, key=lambda v: (tuple(-n for n in v[0]), v[1]))]
+            yield [item[0] for item in sorted(copies, key=_copy_rank)]
 
 
 def _rendition(track):
@@ -126,7 +133,69 @@ def _local_fingerprints(album, folder):
     return groups, inspected
 
 
-def _confirmed_copies(leaves, rows, folder, same_audio, unique_slot):
+def _full_copy(key, best, candidate, folder):
+    """Check the entire recording even if fpcalc only sampled the opening."""
+    from ingest.ownership import same_audio
+    from media.copies import same_waveform
+    from media.streams import encoded_digest
+
+    first, second = folder / best[0], folder / candidate[0]
+    rate = best[2][2]
+    if rate != candidate[2][2] or first.is_symlink() or second.is_symlink():
+        return False
+    # Most copies differ only in tags. Hash the encoded frames directly so
+    # those files never have to pass through a second decoder.
+    suffix = first.suffix.lower()
+    if suffix in ('.flac', '.mp3') and suffix == second.suffix.lower():
+        try:
+            with first.open('rb') as left, second.open('rb') as right:
+                a, b = encoded_digest(first, left), encoded_digest(second, right)
+        except OSError:
+            return False
+        if a and b:
+            return a == b or same_waveform(first, second, rate, key[1])
+    return same_audio(first, second) or same_waveform(first, second, rate, key[1])
+
+
+def _slot_buckets(buckets, rows, folder):
+    """Compare collisions across fingerprint buckets without scanning unrelated songs."""
+    from ingest.ownership import song
+
+    slots = defaultdict(list)
+    for key, members in buckets.items():
+        for member in members:
+            leaf, (disc, number), _ = member
+            identity = song(rows[leaf])
+            if number and identity and all(identity):
+                slots[disc or 1, number, identity, _rendition(rows[leaf])].append((key, member))
+
+    assigned = set()
+    for entries in slots.values():
+        if len(entries) < 2 or len({key[0] for key, _ in entries}) == 1:
+            continue
+        ordered = sorted(entries, key=lambda entry: _copy_rank(entry[1]))
+        for i, (key, best) in enumerate(ordered):
+            leaf = best[0]
+            if leaf in assigned:
+                continue
+            members = [best]
+            for other, candidate in ordered[i+1:]:
+                other_leaf = candidate[0]
+                if (other_leaf in assigned or other[1] != key[1] or abs(other[2] - key[2]) > 50
+                        or other[2] < 1000 or key[2] < 1000):
+                    continue
+                if _full_copy(key, best, candidate, folder):
+                    members.append(candidate)
+            if len(members) > 1:
+                assigned.update(m[0] for m in members)
+                yield key, members, True
+    for key, members in buckets.items():
+        remaining = [m for m in members if m[0] not in assigned]
+        if remaining:
+            yield key, remaining, False
+
+
+def _confirmed_copies(leaves, rows, folder, same_audio, unique_slot, *, verify=None):
     """A shared fingerprint shortlists copies. Conflicting version labels need full stream proof."""
     groups = []
     for leaf in leaves:
@@ -137,10 +206,14 @@ def _confirmed_copies(leaves, rows, folder, same_audio, unique_slot):
             other_title, other_conflict = versions.effective_title(rows[representative])
             if conflict or other_conflict or marker != versions.master_key(versions.master(other_title)[1]):
                 continue
-            if label in labels or (unique_slot and same_audio(folder / representative, folder / leaf)):
-                members.append(leaf)
-                labels.add(label)
-                break
+            if label in labels:
+                if verify and not verify(representative, leaf):
+                    continue
+            elif not (unique_slot and same_audio(folder / representative, folder / leaf)):
+                continue
+            members.append(leaf)
+            labels.add(label)
+            break
         else:
             groups.append((leaf, {label}, [leaf]))
     return [members for _, _, members in groups if len(members) > 1]
@@ -270,8 +343,8 @@ def prepare(album, pinned, related_issues, *, requested=False):
         for leaf, (disc, number), quality in members:
             if number:
                 recordings_by_slot[disc or 1, number].add(key[0])
-    for key, members in buckets.items():
-        if standalone and len(members)>1:
+    for key, members, compared in _slot_buckets(buckets, rows, folder):
+        if not compared and standalone and len(members)>1:
             # A single can inherit its position on the parent album. Validate the
             # complete streams before collapsing copies at different positions.
             first = folder/members[0][0]
@@ -280,14 +353,26 @@ def prepare(album, pinned, related_issues, *, requested=False):
 
         fingerprint = key[0]
         confirmed = None if standalone else _duplicate_position(album, members, rows, folder, ownership.same_audio)
-        if confirmed:
+        if compared:
+            # _slot_buckets checked every file against this exact winner.
+            groups = [[m[0] for m in members]]
+        elif confirmed:
             groups = [[confirmed] + [leaf for leaf, _, _ in members if leaf != confirmed]]
         else:
             groups = _copy_groups(members)
+        # Check each proposed copy against its own representative. If an
+        # alternate ending differs, it can still have copies of its own.
+        by_name = {m[0]: m for m in members}
+
+        def verify(first, second):
+            if compared or confirmed:
+                return True
+            return _full_copy(key, by_name[first], by_name[second], folder)
+
         for group in groups:
             slots = [_position(rows[leaf], leaf) for leaf in group]
             unique_slot = all(n and recordings_by_slot[d or 1,n] == {fingerprint} for d,n in slots)
-            for copies in _confirmed_copies(group, rows, folder, ownership.same_audio, unique_slot):
+            for copies in _confirmed_copies(group, rows, folder, ownership.same_audio, unique_slot, verify=verify):
                 winner, *duplicates = copies
                 grouped.append((winner, duplicates, _position(rows[winner], winner)))
                 origins = {}

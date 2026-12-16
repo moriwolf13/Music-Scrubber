@@ -74,6 +74,8 @@ def _bound_cue_conflict(cues, audits, album, *, reference='the supplied cue', co
 
 def named_sequence_conflict(album, audits, evaluations):
     """Explain a definite song conflict in a fully named edition without authorizing any tags."""
+    from ingest import source_sequence
+
     if len(audits) < 3 or len(audits) != len(album['tracks']):
         return None
     local = {}
@@ -85,6 +87,7 @@ def named_sequence_conflict(album, audits, evaluations):
             return None
         local[key] = path
     by_path = {Path(a['path']).resolve():a for a in audits}
+    supplied = {Path(row['path']).resolve(): row for row in album['tracks']}
     for report in evaluations:
         remote = report.get('tracklist') or ()
         if (report.get('errors') or len(remote) != len(local) or getattr(remote,'complete',True) is not True):
@@ -106,12 +109,16 @@ def named_sequence_conflict(album, audits, evaluations):
         claims = {path:{'disc':tracks[k]['disc'], 'number':tracks[k]['number'],
                         'title':tracks[k]['title']} for k,path in local.items()}
         anchors = 0
+        live_labels = set()
         for key, path in local.items():
             chosen = lookup._accepted_recording(by_path[path],independent=True)
             if chosen and chosen.get('id') == tracks[key].get('recording_id'):
                 anchors += 1
+                if source_sequence.confirmed_live_label(supplied[path], by_path[path], tracks[key]):
+                    live_labels.add(path)
         if anchors >= 2:
-            problem = _bound_cue_conflict(claims,by_path,album.get('album') or '',reference='the matched catalog tracklist')
+            problem = _bound_cue_conflict(claims, by_path, album.get('album') or '',
+                                          reference='the matched catalog tracklist', confirmed=live_labels)
             if problem:
                 return problem
     return None

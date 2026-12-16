@@ -96,6 +96,7 @@ _SUFFIX = re.compile(r'\s*[\[(](?=[^\])]*\b(?:deluxe|bonus|edition|expanded|rema
 _LIVE = re.compile(r'(?:^live\s+(?:at|in|from|on)\b|[\[(–:—-]\s*live\b)', re.I)
 _SPATIAL = re.compile(r'(?:dolby atmos|360 reality audio|(?:\d{4} )?5\.1(?: dts)?)'
                       r'(?: (?:mix|version))?', re.I)
+_SOUNDTRACK = re.compile(r'\s*[\[(]from\s+["“][^"”]+["”](?:\s+soundtrack)?[\])]\s*$', re.I)
 
 
 def album_base(title):
@@ -104,6 +105,9 @@ def album_base(title):
 
 def _same_album(source, meta):
     album = meta['album']
+    if (meta.get('release_type') == 'Single' and _SOUNDTRACK.search(album)
+            and match.words(album_base(source)) == match.words(_SOUNDTRACK.sub('', album))):
+        return True
     if match.same_album(match.album_key(source), match.album_key(album)):
         return True
     # The debut is sometimes filed as Artist I and printed simply as Artist.
@@ -209,6 +213,22 @@ def _credit(artist, record):
                             or labels.name_key(artist) == labels.name_key(credit)))
 
 
+def confirmed_live_label(row, audit, track):
+    """A printed venue may be stored in the recording note instead of the title."""
+    title = _one(row, 'title')
+    live = re.fullmatch(r'(.+?)\s*\(live(?:\s+(?:in|at|from)\s+([^,)]+)[^)]*)?\)', title, re.I)
+    if not live or match.words(title) != match.words(track['title']):
+        return False
+    evidence = delivery._audio(audit, cue=True)
+    if not evidence or evidence[2] != track['recording_id']:
+        return False
+    note = (audit.get('details') or {}).get('disambiguation') or ''
+    if ('live' not in match.words(note)
+            or live[2] and not set(match.words(live[2])).issubset(match.words(note))):
+        return False
+    return evidence[2] in (_witness(row, evidence, track, False) or ())
+
+
 def _witness(row, evidence, track, concert, *, exact_times=False, padded=False):
     duration, candidates, anchor = evidence
     title, artist = _one(row, 'title'), _one(row, 'artist')
@@ -310,7 +330,7 @@ def _quiet_slot(row, audit, track, candidates):
     if not ev.get('complete') or ev.get('errors'):
         return False
     title, artist = _one(row, 'title'), _one(row, 'artist')
-    title = re.sub(r'\s*\(from "[^"]+" soundtrack\)$', '', title, flags=re.I)
+    title = _SOUNDTRACK.sub('', title)
     guests = re.split(r'\s+&\s+', review._credit(track) or '')
     if (not (_credit(artist, track) or match.words(artist) in map(match.words, guests))
             or match.words(title) != match.words(track['title'])
@@ -325,6 +345,97 @@ def _quiet_slot(row, audit, track, candidates):
                 or _flags(record) or match.words(record.get('title')) != match.words(title)):
             return False
     return True
+
+
+def _printed_hit(row, track, evidence):
+    """A fully timed compilation may print both artists on a collaboration."""
+    _, candidates, anchor = evidence
+    title = match.words(_SOUNDTRACK.sub('', _one(row, 'title')))
+    artist = _one(row, 'artist')
+    credit = review._credit(track) or ''
+    guests = re.split(r'\s+&\s+', credit)
+    if (not title or not match.words(artist) or title != match.words(track['title'])
+            or not (_credit(artist, track) or match.words(artist) in map(match.words, guests))
+            or _flags({'title': _one(row, 'title')})
+            or _flags({'title': track['title'], 'disambiguation': track.get('recording_disambiguation')})):
+        return None
+    def key(name):
+        return ''.join(match.words(name))
+    credited = {key(name) for name in guests + [credit]} - {''}
+    hits = set()
+    for hit in candidates:
+        if hit['status'] != 'verified':
+            continue
+        record = hit['details']
+        name = match.words(_SOUNDTRACK.sub('', record.get('title') or ''))
+        if name != title or key(review._credit(record)) not in credited:
+            continue
+        if _flags(record):
+            if hit['duration_difference'] <= delivery.TIGHT_SECONDS:
+                return None
+            continue
+        if hit['recording_id'] == track['recording_id'] or len(guests) > 1:
+            hits.add(hit['recording_id'])
+    return hits if hits and (not anchor or anchor in hits) else None
+
+
+def _context_slot(row, track, evidence, catalog, exact_times):
+    """Resolve an isolated conflict without assigning the catalog's recording ID.
+
+    Only the caller can establish the rest of the album. Return the actual
+    supporting candidates and the kind of exception for its album-wide limits.
+    """
+    duration, candidates, anchor = evidence
+    local, artist = _one(row, 'title'), _one(row, 'artist')
+    printed = {'title': track['title'], 'disambiguation': track.get('recording_disambiguation')}
+    length = lookup._positive_integer(track.get('length'))
+    rid = track['recording_id']
+    direct = next((c for c in candidates if c['recording_id'] == rid), None)
+    if not direct or not length or not match.words(local) or not _credit(artist, track):
+        return None
+    delta = abs(duration - length / 1000)
+    record = direct.get('details') or {}
+    same = match.words(local) == match.words(track['title'])
+    plain = not (_flags({'title': local}) or _flags(printed) or _flags(record))
+    named = _credit(artist, record) and match.words(record.get('title')) == match.words(local)
+    if same and plain and named:
+        if (direct['status'] == 'verified' and (not anchor or anchor == rid)
+                and delta <= 1 and direct['duration_difference'] <= 1):
+            # Only a competing, off-list mix or instrumental can explain
+            # this veto. Never override a live, demo or other marked take.
+            rivals = [c for c in candidates if c['status'] == 'verified'
+                      and c['duration_difference'] <= delivery.TIGHT_SECONDS
+                      and _credit(artist, c['details']) and _same_title(local, c['details'].get('title') or '')
+                      and _flags(c['details'])]
+            if rivals and all(c['recording_id'] not in catalog and _flags(c['details']) in (
+                    {'instrumental'}, {'mix'}, {'remaster'}) for c in rivals):
+                return {rid}, 'alternate'
+        if direct['reasons'] == ['duration_conflict'] and direct['duration_difference'] <= 10:
+            if (not anchor and delta <= min(10, duration / 10)
+                    and all(c is direct or 'low_confidence' in c['reasons'] for c in candidates)):
+                return {rid}, 'length'
+            if exact_times and anchor and anchor not in catalog:
+                other = next(c for c in candidates if c['recording_id'] == anchor)
+                if (other['details'].get('title') and _credit(artist, other['details']) and not _flags(other['details'])
+                        and not _same_title(local, other['details']['title'])
+                        and other['duration_difference'] > 1 and direct['score'] >= other['score']):
+                    return {rid}, 'length'
+
+    # A compilation can attribute the right title to a longer version.
+    # Preserve an independently heard, explicitly named local edit only.
+    edit = re.sub(r'\bedit\)$', 'version)', local, flags=re.I)
+    if (direct['reasons'] != ['duration_conflict'] or delta <= 3 or delta > 30
+            or not _credit(artist, record) or match.words(record.get('title')) != match.words(track['title'])
+            or not (same and plain or edit != local and match.words(edit) == match.words(track['title'])
+                    and _flags({'title': local}) == {'edit'} and not _flags(printed))):
+        return None
+    hits = {c['recording_id'] for c in candidates if c['status'] == 'verified'
+            and c['duration_difference'] <= 2 and c['recording_id'] not in catalog
+            and _credit(artist, c['details']) and match.words(c['details'].get('title')) == match.words(local)
+            and _flags(c['details']) == _flags({'title': local})}
+    if len(hits) == 1 and (not anchor or anchor in hits):
+        return hits, 'local'
+    return None
 
 
 def _bonus_disc_offsets(local, slots, evidence):
@@ -381,34 +492,47 @@ def corroborate(album, audits, release_ids):
         evidence[pos] = data
 
     concert = bool(_LIVE.search(album['album']))
+    varied = len({round(e[0], 1) for e in evidence.values()}) >= 3
     for rid in list(dict.fromkeys(release_ids))[:versions.MAX_EDITIONS]:
         reference = next(delivery._references([rid], expected_size=len(rows), audio_only=True), None)
         if not reference:
             continue
         _, meta, slots = reference
         if (slots.keys() != local.keys() or not _same_album(album['album'], meta)
-                or not labels._credit_agrees(lead, meta['album_artist'], {})
+                or not (labels._credit_agrees(lead, meta['album_artist'], {})
+                        or match.words(lead) and match.words(lead) == match.words(meta['album_artist']))
                 or single and meta.get('release_type') != 'Single'
                 or not concert and _LIVE.search(meta['album'])):
             continue
+        catalog = {t['recording_id'] for t in slots.values()}
+        if len(catalog) != len(rows):
+            continue
         # No-hit exceptions need a complete album, precise printed lengths
         # for every position and direct audio matches for at least 75%.
-        exact_times = len(rows) >= 8 and not concert and len({round(t[0], 1) for t in evidence.values()}) >= 3 and all(
+        exact_times = len(rows) >= 8 and not concert and varied and all(
             abs(evidence[pos][0] * 1000 - (lookup._positive_integer(t.get('length')) or 0))
             <= 1000 * delivery.TIGHT_SECONDS for pos, t in slots.items())
         padded = _bonus_disc_offsets(local, slots, evidence)
         hits = {}
         gaps = 0
+        exceptions = Counter()
         for pos, row in local.items():
             choices = _witness(row, evidence[pos], slots[pos], concert,
                                exact_times=exact_times, padded=pos in padded)
+            if not choices and exact_times:
+                choices = _printed_hit(row, slots[pos], evidence[pos])
+            if not choices and not concert and varied and len(rows) >= 7:
+                result = _context_slot(row, slots[pos], evidence[pos], catalog, exact_times)
+                if result:
+                    choices, reason = result
+                    exceptions[reason] += 1
             if not choices:
                 audit = audits[Path(row['path']).resolve()]
                 duration, candidates, _ = evidence[pos]
                 track = slots[pos]
-                # A single below-threshold nomination can corroborate a printed
-                # position when every other song has direct recording evidence.
-                named = (len(rows) >= 10 and not concert and not gaps
+                # Weak nominations can fill at most two positions. The
+                # remaining songs must all support their own recording IDs.
+                named = (len(rows) >= 10 and not concert and gaps < 2
                          and abs(duration*1000 - (lookup._positive_integer(track.get('length')) or 0)) <= match.ROUNDING_MS
                          and any(c['recording_id'] == track['recording_id'] and (c['score'] or 0) >= .93
                                  for c in candidates))
@@ -423,10 +547,16 @@ def corroborate(album, audits, release_ids):
         direct = {t['recording_id'] for pos, t in slots.items() if t['recording_id'] in hits[pos]}
         if len(direct) * 3 < 2 * len(rows) or (gaps and len(direct) * 4 < 3 * len(rows)):
             continue
-        if gaps and not exact_times and len(direct) != len(rows) - 1:
+        if gaps and not exact_times and len(direct) != len(rows) - gaps:
             continue
-        catalog = {t['recording_id'] for t in slots.values()}
-        if len(catalog) != len(rows):
+        if exceptions:
+            strong = len(direct) - exceptions['alternate'] - exceptions['length']
+            if (strong * 4 < 3 * len(rows) or exceptions['length'] > 1 or exceptions['alternate'] > 1
+                    or exceptions['alternate'] and len(direct) != len(rows)
+                    or exceptions['local'] and (len(rows) < 12 or exceptions['local'] > 2
+                                                or strong * 5 < 4 * len(rows))):
+                continue
+        if sum(map(len, hits.values())) != len(set().union(*hits.values())):
             continue
         if any(ids & catalog and slots[pos]['recording_id'] not in ids for pos, ids in hits.items()):
             continue
