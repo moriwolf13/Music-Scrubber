@@ -430,12 +430,15 @@ def filter_release_ids_by_audio_track_count(release_ids, expected, *, minimum_on
     """
     identifiers = list(dict.fromkeys(release_ids))
     if (isinstance(expected, bool) or not isinstance(expected, int) or expected < 3
-            or len(identifiers) > MAX_COUNT_SEARCH_IDS):
+            or len(identifiers) > MAX_COUNT_SEARCH_IDS and not (minimum_only and disc_counts)):
         return identifiers, []
     counts = {}
     shapes = defaultdict(set)
-    for begin in range(0, len(identifiers), COUNT_SEARCH_BATCH):
-        batch = identifiers[begin:begin + COUNT_SEARCH_BATCH]
+    # For very large catalogs inspect a bounded prefix. Unknown editions
+    # remain eligible. Previously an oversized list disabled ranking entirely.
+    inspect = identifiers[:MAX_RELEASE_EVALUATIONS] if len(identifiers) > MAX_COUNT_SEARCH_IDS else identifiers
+    for begin in range(0, len(inspect), COUNT_SEARCH_BATCH):
+        batch = inspect[begin:begin + COUNT_SEARCH_BATCH]
         if not all(isinstance(identifier, str) and _COUNT_RELEASE_ID.fullmatch(identifier)
                    for identifier in batch):
             continue  # synthetic/invalid IDs have no usable catalog evidence

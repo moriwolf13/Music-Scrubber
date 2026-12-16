@@ -171,6 +171,15 @@ class DeliveryOrganizationTests(WorkspaceCase):
             mixie.test_album_plan(plan,album,commit=True,auto=True)
         self.assertFalse(list(self.library.rglob('*.flac')))
 
+    def test_partial_redelivery_without_parent_count_preserves_the_same_three_slots(self):
+        for n in (3, 6, 12):
+            self.add(f'Track {n}', str(n), artist=f'Performer {n}', albumartist='Various Artists')
+        first, _, _ = self.publish()
+        self.assertTrue(first['partial'])
+        original = sort.file_manifest(self.library)
+        self.publish()
+        self.assertEqual(original, sort.file_manifest(self.library))
+
     def test_partial_redelivery_reuses_exact_files_and_protects_different_subset(self):
         self.add('Track seven','7/18')
         self.publish()

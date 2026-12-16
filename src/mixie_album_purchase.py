@@ -294,12 +294,21 @@ def reconcile(folder, snapshot, songs, assets, catalog, art, compare, *, protect
         by_position[slot] = path, metadata
         by_title.setdefault(_name(metadata, 'title'), []).append(slot)
     remote = {(int(r['disc']),int(r['number'])): r for r in catalog}
+    repeated_partial = False
+    seen = set()
     if source_sequence or counted:
         # Each owned slot must fit exactly the same stated per-disc total, even
         # when this source-only delivery describes only the newly purchased tracks.
         sizes = (parent_totals or {}).get('track_totals') or {}
+        # A retest of an incomplete purchase can verify the exact same occupied
+        # positions without inventing a parent total or allowing a new position.
+        repeated_partial = (source_sequence and len(songs) == len(by_position)
+                            and set(remote) == set(by_position)
+                            and (parent_totals or {}).get('album_total') is None)
         for (disc, number), (path, row) in by_position.items():
             expected = sizes.get(str(disc), sizes.get(disc))
+            if repeated_partial and expected is None and not tag.get_track_totals(row):
+                continue
             if type(expected) is not int or number > expected or tag.get_track_totals(row) != {expected}:
                 raise ValueError(f'The parent album count or position is uncertain at {path.name}.')
     covers = [folder/name for name in snapshot if '/' not in name and
@@ -323,6 +332,10 @@ def reconcile(folder, snapshot, songs, assets, catalog, art, compare, *, protect
         new = tag.read_track_metadata(source)
         slot = _position(new)
         prior = by_position.get(slot)
+        if repeated_partial:
+            if slot in seen or prior is None or tag.get_track_totals(new) != tag.get_track_totals(prior[1]):
+                raise ValueError('An unknown-size partial album can only reuse the same positions and totals.')
+            seen.add(slot)
         if prior is None:
             if by_title.get(_name(new,'title')):
                 raise ValueError('The library already has this title at a different album position.')

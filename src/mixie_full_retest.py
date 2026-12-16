@@ -122,6 +122,37 @@ def save(session, data):
     sort._atomic_json(session / 'session.json', data)
 
 
+def album_inputs(library, hashes):
+    """Make sibling albums independently cleanable in a new retest copy.
+
+    Normal Inbox drops and previously prepared sessions keep their original
+    structure. Never split multidisc folders or guess who owns loose tracks.
+    """
+    children = {}
+    reserved = {p.name.casefold() for p in library.iterdir()}
+    for relative in hashes:
+        path = Path(relative)
+        if len(path.parts) >= 3 and path.suffix.lower() in constants.music_file_types:
+            artist, album = path.parts[:2]
+            children.setdefault(artist, set()).add(album)
+    result = {}
+    for artist, albums in sorted(children.items()):
+        if len(albums) < 2 or {p.name for p in (library/artist).iterdir()} != albums:
+            continue
+        if any(re.fullmatch(r'(?:cd|dis[ck])?[ ._-]*\d+(?:\s.*)?', a, re.I) for a in albums):
+            continue
+        for album in sorted(albums):
+            stem = f'{artist} - {album}'.encode()[:190].decode('utf-8', 'ignore').rstrip()
+            name = stem
+            suffix = 1
+            while name.casefold() in reserved:
+                suffix += 1
+                name = f'{stem} ({suffix})'
+            reserved.add(name.casefold())
+            result[name] = f'{artist}/{album}'
+    return result
+
+
 def prepare():
     """Verify album ZIPs and publish a working Inbox. Never park live trees."""
     import mixie
@@ -142,11 +173,22 @@ def prepare():
         unpublished.callback(shutil.rmtree, session)
         record = dict(session=session.name, state='ready', hashes=data['library_hashes'],
                       library_only=True, inputs={})
+        record['album_inputs'] = album_inputs(data['library'], record['hashes'])
+        moves = {Path(prefix): label for label, prefix in record['album_inputs'].items()}
+        split_artists = {prefix.parent for prefix in moves}
+
+        def destination(relative):
+            parts = Path(relative).parts
+            label = moves.get(Path(*parts[:2]))
+            return Path(label, *parts[2:]) if label else Path(relative)
+
         for directory, _, _ in os.walk(data['library']):
-            (incoming/Path(directory).relative_to(data['library'])).mkdir(parents=True,exist_ok=True)
+            relative = Path(directory).relative_to(data['library'])
+            if relative not in split_artists:
+                (incoming/destination(relative)).mkdir(parents=True, exist_ok=True)
         with progress.phase('Copying library into Inbox',len(record['hashes']),data['size']) as meter:
             for relative in record['hashes']:
-                source, target = data['library']/relative, incoming/relative
+                source, target = data['library']/relative, incoming/destination(relative)
                 target.parent.mkdir(parents=True,exist_ok=True)
                 if meter:
                     meter.begin(relative)
@@ -157,7 +199,9 @@ def prepare():
                 shutil.copystat(source,target)
                 if meter:
                     meter.done()
-        if sort.file_manifest(incoming) != record['hashes'] or sort.file_manifest(data['library']) != record['hashes']:
+        expected = {destination(path).as_posix(): digest for path, digest in record['hashes'].items()}
+        if (len(expected) != len(record['hashes']) or sort.file_manifest(incoming) != expected
+                or sort.file_manifest(data['library']) != record['hashes']):
             raise RuntimeError('Library or Inbox copy changed during preparation. The active library is intact.')
         for child in incoming.iterdir():
             identity = child.stat()

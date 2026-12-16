@@ -156,6 +156,37 @@ def _edit_labels(title, record, album):
     return None, False
 
 
+def supported_spelling(audit, title, artist):
+    """Keep a printed contraction or demo label when the alternatives omit it."""
+    demo = re.search(r'\s*\(demo\)$', title, re.I)
+    if not demo and not re.search(r"in['’]$", title, re.I):
+        return False
+    checked = _audio_candidates(audit)
+    if not checked or not checked[0]:
+        return False
+
+    def key(name):
+        name = re.sub(r'\s*\(album version\)$', '', name, flags=re.I)
+        return name_key(re.sub(r"in['’]$", 'ing', name, flags=re.I))
+
+    exact = False
+    for hit in checked[0]:
+        record = hit['details']
+        name = record.get('title')
+        if (not name or not _credit_agrees(artist, review._credit(record) or '', record)
+                or record.get('disambiguation')):
+            return False
+        if name_key(title) == name_key(name):
+            exact |= hit['status'] == 'verified'
+        elif demo:
+            if (key(name) != key(title[:demo.start()]) or hit['status'] != 'verified'
+                    or hit['duration_difference'] > .05):
+                return False
+        elif key(title) != key(name):
+            return False
+    return exact
+
+
 def same_song_label(left, right):
     """Accept a shared full main title and a descriptive subtitle, never a different version."""
     if not all(isinstance(v, str) and v.strip() for v in (left, right)):

@@ -21,8 +21,15 @@ def details(identifier):
 @lru_cache(maxsize=2)
 def deliveries(identifier):
     groups = {}
-    for path,digest in details(identifier)['hashes'].items():
+    data = details(identifier)
+    inputs = {prefix: name for name, prefix in data.get('album_inputs', {}).items()}
+    for path,digest in data['hashes'].items():
         name,sep,rest = path.partition('/')
+        if sep:
+            album, _, member = rest.partition('/')
+            label = inputs.get(name + '/' + album)
+            if label:
+                name, rest = label, member
         groups.setdefault(name,{})[rest if sep else name] = digest
     return groups
 
@@ -97,7 +104,8 @@ def report(service):
 
     def original(owner, relative):
         label = owners[owner][0]
-        return label+'/'+relative if data['inputs'][label]['kind']=='directory' else relative
+        prefix = data.get('album_inputs', {}).get(label, label)
+        return prefix+'/'+relative if data['inputs'][label]['kind']=='directory' else relative
 
     def members(plan,leaf):
         for origin in plan.get('tracks',{}).get(leaf,[]):

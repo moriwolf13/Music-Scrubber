@@ -1201,6 +1201,10 @@ def _album_discovery_names(album_name):
     bare = re.sub(r"\s*(?:\(single\)|[-–—]\s*single)\s*$", "", name, flags=re.I).strip()
     if bare and bare != name:
         alternatives.append(bare)
+    from ingest.source_sequence import album_base
+    base = album_base(name)
+    if base and base != name:
+        alternatives.append(base)
     # Retail bundles often describe both masterings and the year alongside the album name.
     if re.search(r'\boriginal\s+(?:and|&|\+)\s+remaster(?:ed)?\b', name, re.I):
         base = re.split(r'\s+[-–—]\s+|\s*\(\s*(?:19|20)\d{2}\s*\)',name,maxsplit=1)[0].strip()

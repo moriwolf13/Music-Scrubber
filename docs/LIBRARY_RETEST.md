@@ -29,6 +29,10 @@ Run these from the folder containing the launcher.
 
 ## Reading a result
 
+New retests copy sibling albums into separate Inbox folders when an artist folder contains only album directories. This lets MIXIE finish one album while another stays in Review. Each album keeps its disc folders and extras. The results use the original library paths. Older sessions and mixed folders keep their original layout.
+
+To retry the remaining albums, run **Auto-Ingest** with the pending files still in place. Move any diagnostic ZIPs out of the Inbox first. A fresh scan replaces the current review queue.
+
 An old absolute destination can stop matching after the library moves. MIXIE can verify a moved output by a unique checksum from its receipt. It never opens the old path outside the configured library.
 
 **Present without receipt** means the retest input has a single exact copy in the current library, but MIXIE has no import mapping for it. **Ambiguous destination** means more than one file could explain the match. Neither status counts as an import. A track that has no mapping or matching bytes stays **Unaccounted**. A matching title alone is insufficient.

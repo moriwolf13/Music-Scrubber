@@ -71,6 +71,29 @@ class FullLibraryRetest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'kept the library'):
             full.restore()
 
+    def test_siblings_are_separate_drops_but_reconcile_with_their_original_paths(self):
+        import types
+        self.empty_work()
+        second = self.library/'artist'/'other'/'Disc 1'
+        second.mkdir(parents=True)
+        (second/'t.flac').write_bytes(b'second album')
+        original = sort.file_manifest(self.library)
+        session = full.prepare()['session']
+        deliveries = report.deliveries(session)
+        for name in ('artist - album', 'artist - other'):
+            self.assertEqual(deliveries[name], sort.file_manifest(self.inbox/name))
+        self.assertIn('Disc 1/t.flac', deliveries['artist - other'])
+        self.assertEqual(original, sort.file_manifest(self.library))
+        token = 'f'*32
+        full.bind(dict(state='committed', source_kind='directory', source_name='artist - other',
+                       import_name='physical', transaction_id=token, payload_hashes=deliveries['artist - other']))
+        plan = dict(tracks={'t.flac':['physical/Disc 1/t.flac']}, transactions={'physical':token})
+        service = types.SimpleNamespace(load_review_queue=lambda:[dict(import_name='organized',
+                                        tracks=['organized/t.flac'])], _verified_imports=lambda:{})
+        with patch.object(report.staging, 'records', return_value={'organized':plan}):
+            result = report.report(service)
+        self.assertEqual('Needs review', result['tracks']['artist/other/Disc 1/t.flac'])
+
     def test_never_parks_pending_work(self):
         with self.assertRaisesRegex(RuntimeError, 'pending work'):
             full.prepare()

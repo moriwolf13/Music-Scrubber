@@ -27,7 +27,36 @@ def _album_matches(source, meta):
     return symbolic(source) is not None and symbolic(source) == symbolic(name)
 
 
-def _references(identifiers, *, limit=edition.MAX_EDITIONS, expected_size=None):
+def audio_discs(tracks):
+    """Use the complete CD sequence from a CD plus concert video package.
+
+    Leave all-audio sets intact. Never infer video from the track titles, or
+    drop an unidentified medium, a bonus CD or a DVD-Audio disc.
+    """
+    video = {'dvd-video', 'blu-ray', 'hd-dvd', 'vhs'}
+    formats = {}
+    for track in tracks:
+        medium = (track.get('medium_format') or '').casefold()
+        disc = lookup._positive_integer(track.get('disc'))
+        if not disc or formats.setdefault(disc, medium) != medium:
+            return []
+    kinds = set(formats.values())
+    if not kinds & video:
+        return tracks
+    if (kinds - video != {'cd'} or set(formats) != set(range(1, len(formats) + 1))):
+        return []
+    discs = sorted(d for d in formats if formats[d] == 'cd')
+    numbers = {disc: index for index, disc in enumerate(discs, 1)}
+    audio = lookup.ReleaseTracklist()
+    audio.complete = getattr(tracks, 'complete', False)
+    for track in tracks:
+        disc = int(track['disc'])
+        if disc in numbers:
+            audio.append(dict(track, disc=numbers[disc]))
+    return audio
+
+
+def _references(identifiers, *, limit=edition.MAX_EDITIONS, expected_size=None, audio_only=False):
     if not identifiers or len(set(identifiers)) > limit:
         return
     for rid in sorted(set(identifiers)):
@@ -35,7 +64,11 @@ def _references(identifiers, *, limit=edition.MAX_EDITIONS, expected_size=None):
             tracks = None
             if expected_size is not None:
                 tracks = lookup.get_release_tracklist(rid)
-                if not getattr(tracks, 'complete', False) or len(tracks) != expected_size:
+                if not getattr(tracks, 'complete', False):
+                    continue
+                if audio_only:
+                    tracks = audio_discs(tracks)
+                if len(tracks) != expected_size:
                     continue
             meta = lookup.get_release_metadata(rid)
             if (meta.get('release_id') != rid or meta.get('status') != 'Official'

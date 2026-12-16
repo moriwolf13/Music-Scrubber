@@ -116,14 +116,74 @@ def validate_audio(path):
     return result.returncode == 0, result.stderr.strip()
 
 
+def _retry_flac_trailer(path, fpcalc):
+    """Retry a valid FLAC that fpcalc read past its last audio frame."""
+    path = Path(path)
+    if path.suffix.lower() != '.flac' or path.is_symlink() or path.stat().st_size <= 128:
+        return None
+    revision = _file_revision(path)
+    with path.open('rb') as source:
+        source.seek(-128, os.SEEK_END)
+        if source.read(3) != b'TAG' or not _verified_flac_samples(path):
+            return None
+        # Keep all FLAC metadata. Only the trailing ID3v1 block is absent
+        # from this temporary input. Check its decoded audio independently.
+        remaining = source.seek(-128, os.SEEK_END)
+        source.seek(0)
+        with tempfile.TemporaryDirectory(prefix="mixie-fp-") as folder:
+            clean = Path(folder) / 'track.flac'
+            with clean.open('xb') as output:
+                while remaining:
+                    block = source.read(min(remaining, 1024 * 1024))
+                    if not block:
+                        return None
+                    output.write(block)
+                    remaining -= len(block)
+            if _file_revision(path) != revision or not _verified_flac_samples(clean):
+                return None
+            return _run_audio_process([str(fpcalc), '-json', str(clean)], FINGERPRINT_TIMEOUT)
+
+
+def _mp3_duration(path, reported):
+    """Some MP3 readers count trailing artwork as seconds of music."""
+    from mutagen import MutagenError
+    from mutagen.mp3 import MP3
+    try:
+        estimate = MP3(path).info.length
+    except (OSError, MutagenError, ValueError):
+        return reported
+    if abs(estimate - reported) <= 1:
+        return reported
+    # Count decoded samples on the exceptional path. Never change the timing
+    # just to make a catalog candidate fit the recording.
+    result = _run_audio_process([
+        'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-protocol_whitelist', 'file,pipe',
+        '-f', 'mp3', '-i', str(path), '-map', '0:a:0', '-af', 'asetpts=N/SR/TB',
+        '-progress', '-', '-nostats', '-f', 'null', '-'
+    ], DECODE_TIMEOUT)
+    result.check_returncode()
+    for line in reversed(result.stdout.splitlines()):
+        if line.startswith('out_time_us=') and line[12:].isdigit():
+            seconds = int(line[12:]) / 1_000_000
+            if seconds > 0 and abs(estimate - seconds) <= 1:
+                return seconds
+            break
+    return reported
+
+
 def fingerprint_audio(path):
     fpcalc = next((script_folder / ".tools").rglob("fpcalc"), None)
     if fpcalc is None:
         raise FileNotFoundError("Chromaprint fpcalc not found.")
     result = _run_audio_process(
         [str(fpcalc), "-json", str(Path(path).absolute())], FINGERPRINT_TIMEOUT)
+    if result.returncode == 3:
+        result = _retry_flac_trailer(path, fpcalc) or result
     result.check_returncode()
-    return _validated_fingerprint(json.loads(result.stdout))
+    fp = _validated_fingerprint(json.loads(result.stdout))
+    if Path(path).suffix.lower() == '.mp3':
+        fp['duration'] = _mp3_duration(Path(path).absolute(), fp['duration'])
+    return fp
 
 
 def inspect_audio(path):

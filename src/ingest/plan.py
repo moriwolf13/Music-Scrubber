@@ -15,7 +15,7 @@ import re
 import review
 import sys
 import tag
-from ingest import album_match
+from ingest import album_match, source_sequence
 
 
 def plan_album(
@@ -127,13 +127,13 @@ def plan_album(
                                          for row in audits):
                 return None
             import mixie_source_librarian
+            edition_ids = source_sequence.edition_ids(album['tracks'], audits, evaluations) if after_catalog else None
             source_plan = mixie_source_librarian.propose_source_album(
                 album, audits, source_manifest, fingerprint, local_asset_root(),
                 allow_preliminary=after_catalog, reasons=source_reasons,
                 **({'match_recordings': True} if match_recordings else {}),
                 **({'selected_cover':saved_cover} if saved_cover else {}),
-                edition_ids=[e['release_id'] for e in evaluations if e.get('release_id') and getattr(e.get('tracklist'), 'complete', True)
-                             and (len(paths) == 1 or len(e.get('tracklist') or ()) == len(paths))] if after_catalog else None,
+                edition_ids=edition_ids,
                 search_singles=lambda artist, title: service._nominate_named_album_releases(title, artist, audits))
             if match_recordings and not source_plan:
                 return None
@@ -157,7 +157,11 @@ def plan_album(
                 else:
                     terminal.album_stage('Organizing supplied album tags and cover')
                 confidence = source_plan['source_confidence']
-                if confidence.get('recording_sequence'):
+                if confidence.get('supplied_sequence'):
+                    timed = confidence['timing_only']
+                    terminal.album_stage(f"Kept supplied labels and order. {len(paths) - timed}/{len(paths)} "
+                                         f"fingerprint matches, {timed} by tags and precise tracklist timing.")
+                elif confidence.get('recording_sequence'):
                     terminal.album_stage(f"All {len(paths)} tracks fit one recording sequence across "
                                          f"{len(source_plan['_label_edition_ids'])} matching edition(s).")
                 elif confidence.get('tag_tracklist'):
@@ -366,6 +370,8 @@ def plan_album(
                     for cue in cue_sequence.values():
                         counts[cue['disc']] = cue['total']
                     layout_hint['disc_counts'] = tuple(counts[d] for d in sorted(counts))
+                elif shape := source_sequence.layout(album['tracks']):
+                    layout_hint['disc_counts'] = shape
                 candidate_ids, indexed_short = lookup.filter_release_ids_by_audio_track_count(
                     candidate_ids, len(paths), minimum_only=True, **layout_hint)
                 too_small.update(indexed_short)
@@ -553,8 +559,14 @@ def plan_album(
                 fallback = source_first_plan(after_catalog=True)
                 if fallback is not None:
                     return fallback
-                raise service._identity_review_error(
-                    audits, evaluations, "Release evaluation budget exhausted; unexamined candidates require review.")
+                problem = source_reasons[-1] if source_reasons else None
+                budget = f"Release evaluation budget exhausted after {len(scanned_ids)} checks."
+                if isinstance(problem, review.TrackReviewProblems):
+                    problem = review.TrackReviewProblems([
+                        (path, f'{message} {budget}') for path, message in problem.by_path.items()])
+                else:
+                    problem = f"{budget} {problem or 'Unexamined candidates require review.'}"
+                raise service._identity_review_error(audits, evaluations, problem)
             # Full albums must pass the cross-release consensus gate below.
             # For a partially supplied album, require independent audio anchors,
             # managed provenance and a named parent before allowing the standard

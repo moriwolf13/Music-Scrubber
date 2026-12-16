@@ -988,6 +988,18 @@ def plan_album_assets(verified_assets, source_root):
                 f"{album} Extras",
                 *(safe_path_part(part) for part in parts)
             )
+        # A retest may supply both cover.jpg and Extras/Original Artwork/Cover.jpg.
+        # Use the library's actual spelling in the plan and in its receipt.
+        target = Path(destination)
+        if not os.path.lexists(target) and target.parent.is_dir():
+            if any(parent.is_symlink() for parent in target.parents):
+                raise ValueError("Linked artwork directory.")
+            aliases = [p for p in target.parent.iterdir() if p.name.casefold() == target.name.casefold()]
+            if aliases:
+                if (len(aliases) != 1 or aliases[0].is_symlink() or not aliases[0].is_file()
+                        or file_checksum(aliases[0]) != file_checksum(source)):
+                    raise FileExistsError(f"Artwork filename conflict: {destination}")
+                destination = str(aliases[0])
         # Identical source covers can map to the same normalized path.
         # Preserve one copy; conflicting bytes must stop the import.
         destination_key = os.path.normpath(destination).casefold()

@@ -219,6 +219,8 @@ def _recording_evidence(audit, title, artist, album, after_catalog):
     accepted = lookup._accepted_recording(audit, independent=True)
     if audit.get('status') == 'preliminary_match' and (not after_catalog or not accepted):
         raise SourceReview('Use the independent recording matches to check the named edition first.')
+    if after_catalog and recording_tags.supported_spelling(audit, title, artist):
+        return bool(accepted), False, None
     proof = recording_tags.supported_labels(audit, title, artist, album)
     if proof:
         if not after_catalog and (proof['title'] != title or proof['artist'] != artist):
@@ -475,6 +477,7 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
                 supported_pairs.add(path)
         spellings = versions.verified_spellings(audits)
         heard = confirmed_cue_tracks(cues, by_path, source_manifest)
+        corroborated = False
         if match_recordings:
             from ingest import album_match
             if cues or pairs or not allow_preliminary:
@@ -483,7 +486,13 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
             if not aliases:
                 return None
         else:
-            aliases, editions = mixie_delivery_context.complete_album(album, by_path, edition_ids, cues, heard)
+            aliases, editions = {}, []
+            if allow_preliminary and not (cues or pairs or purchased or filing) and edition_ids:
+                from ingest import source_sequence
+                aliases, editions = source_sequence.corroborate(album, by_path, edition_ids)
+                corroborated = bool(aliases)
+            if not aliases:
+                aliases, editions = mixie_delivery_context.complete_album(album, by_path, edition_ids, cues, heard)
         complete_delivery = bool(aliases) and not match_recordings
         if not aliases:
             aliases, editions = mixie_edition_labels.edition_labels(album, by_path, edition_ids)
@@ -576,7 +585,14 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
             return None
         rows = organized
         normalized = [lookup.normalize_title(v) for v in titles.values()]
-        if len(set(normalized)) != len(rows) or (not complete_delivery and len(rows) > 1 and any(re.search(r'\(single\)$', t) for t in normalized)):
+        if not corroborated and len(set(normalized)) != len(rows):
+            repeated = {label for label, count in Counter(normalized).items() if count > 1}
+            if reasons is not None:
+                reasons.append(review.TrackReviewProblems([
+                    (path, f'{title} appears more than once. Check the copies and disc positions.')
+                    for path, title in titles.items() if lookup.normalize_title(title) in repeated]))
+            return None
+        if not complete_delivery and len(rows) > 1 and any(re.search(r'\(single\)$', t) for t in normalized):
             raise SourceReview('Overlapping song titles or an extra single needs separate release assignment.')
         single_release = None
         if filing:
@@ -655,7 +671,9 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
                               **({'printed_title_editions':editions} if editions else {}),
                               **({'tag_tracklist':True} if local_sequence else {}),
                               **({'paired_masters':len(supported_pairs)} if supported_pairs else {}),
-                              **({'whole_delivery_timing':True} if complete_delivery else {}),
+                              **({'whole_delivery_timing':True} if complete_delivery and not corroborated else {}),
+                              **({'supplied_sequence': True,
+                                  'timing_only': sum(p['timing_only'] for p in aliases.values())} if corroborated else {}),
                               **({'recording_sequence':True} if match_recordings else {}),
                               **({'purchased_track_edition':purchased[2]} if purchased else {}),
                               **({'listening_confirmations':[heard[p] for p in sorted(heard)]} if heard else {}),
