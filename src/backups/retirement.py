@@ -128,6 +128,8 @@ def _old_source(folder, coverage):
 def _old_albums(root, albums, pins, coverage, queue):
     # Legacy versions and retained ZIPs may contain music that is no longer
     # present. Current or missing albums are handled by retention, never here.
+    from backups.artist_folders import records
+    artist_pins = {info['previous'] for move in records() for info in move['albums'].values()}
     single_pins = set()
 
     def retained(path, reason):
@@ -162,6 +164,9 @@ def _old_albums(root, albums, pins, coverage, queue):
                     stem = json.loads(saved.read(backup.MANIFEST))['album']
             if inventory[backup.MANIFEST] in single_pins:
                 retained(path, 'single receipt dependency')
+                continue
+            if inventory[backup.MANIFEST] in artist_pins:
+                retained(path, 'artist folder receipt dependency')
                 continue
             files = albums.get((artist, stem))
             if not files or not coverage.same_album(path, inventory, files):

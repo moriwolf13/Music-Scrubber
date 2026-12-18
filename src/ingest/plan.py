@@ -65,6 +65,7 @@ def plan_album(
         tracklist = prepared["release_tracks"]
         identities = deepcopy(prepared["identities"])
         common = prepared["common"]
+        folder_identity = prepared.get('folder_identity')
         compatible_ids = [interpretation["release_id"]] if interpretation.get("release_id") else []
         manual_fields = tag.validate_manual_metadata(manual_fields)
         if any(field in prepared["manual_fields"] and prepared["manual_fields"][field] != value
@@ -754,7 +755,8 @@ def plan_album(
         tracklist = [{**track, "disc": str(int(track["disc"])), "number": str(int(track["number"]))}
                      for track in evaluation["tracklist"]]
         matched = {(str(disc), str(number)): Path(path).resolve() for (disc, number), path in evaluation["matched"].items()}
-        common = service._online_album_call(lookup.common_release_metadata, audits, evaluations, compatible_ids)
+        common = dict(service._online_album_call(lookup.common_release_metadata, audits, evaluations, compatible_ids))
+        folder_identity = common.pop('folder_identity', None)
         if len(paths) == 1 and not (common.get("album") and common.get("album_artist")):
             raise review.AlbumReviewRequired(review.issue_details(audits, evaluations, "Single-track release editions disagree."))
         # Personal library convention: an independently verified one-track
@@ -1034,6 +1036,7 @@ def plan_album(
         **({"catalog_search": {**choice_summary, "evaluated": sum(bool(e.get("release_id")) for e in evaluations)}}
            if locals().get("choice_summary") else {}),
         "auto_album_fields": auto_album_fields,
+        **({'folder_identity': folder_identity} if folder_identity else {}),
         "artwork": artwork,
         "matched": matched,
         "compatible_ids": compatible_ids,

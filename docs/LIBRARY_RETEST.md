@@ -16,6 +16,39 @@ MIXIE reads the music and artwork once, then checks the ZIP checksum for albums 
 
 The check compares current files against earlier verification. It does not test new matching rules, make cleanup decisions or mark reviews complete.
 
+## Keep one artist folder
+
+MIXIE keeps folder names separate from album and performer credits. A single MusicBrainz album artist can reuse a previous folder when an earlier import with that artist ID still verifies. On a library retest, MIXIE can also recognize the original album through its source files and staging transaction. Conflicting IDs or several possible folders stop automatic filing. A similar name alone is insufficient.
+
+### Correct an existing compilation folder
+
+New compilations use `Various Artists`. If the old spelling already exists, MIXIE keeps using it until you run the offline repair. Close MIXIE and preview the changes from the launcher folder.
+
+```sh
+.venv/bin/python src/mixie_retest.py --artist-folders
+```
+
+The preview lists affected albums, including any identical copies. Check the list, then apply it.
+
+```sh
+.venv/bin/python src/mixie_retest.py --artist-folders --apply
+```
+
+This corrects compilation capitalization on case-sensitive drives. It can also reconcile an established spelling when both artist folders exist. It leaves your chosen single artist folder in place. The repair checks only affected albums, keeps the original ZIPs in `.backups/Retained/`, verifies current ZIPs under `.backups/Library/`, and preserves the original import records. A duplicate album can be consolidated only when every filename and checksum matches, including artwork and extras. Different files or editions stop the repair. Audio files and tags stay unchanged.
+
+If interrupted, resolve any reported disk or permission problem and repeat the apply command before importing more music. Quick library check can verify the result without a retest.
+
+### Remember an artist's other name
+
+If you already consolidated two artist names by hand, set a preference for future imports. Use the other credited name first and the exact existing folder name second. Replace both example names.
+
+```sh
+.venv/bin/python src/mixie_retest.py --artist-alias "Other credit" "Folder to keep"
+.venv/bin/python src/mixie_retest.py --artist-alias "Other credit" "Folder to keep" --apply
+```
+
+The first command previews the choice. The second saves it for this Music Library. It moves no existing files. The destination must exist, and the other name must have no folder of its own. Keep `.mixie_state/artist-folders/` with the installation so old import records can follow repaired paths.
+
 ## Remove a confirmed extra track offline
 
 If an earlier ingest grouped two copies but both are still in the library, close MIXIE and preview the affected album from the launcher folder. Replace `Artist/Album` with its folder names under Music Library.

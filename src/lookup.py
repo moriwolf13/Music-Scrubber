@@ -712,8 +712,10 @@ def get_release_metadata(release_id):
         raise ValueError("Malformed MusicBrainz release type.")
     import mixie_config
     territories = mixie_config.release_countries(release)
+    artist = mixie_versions.release_artist(release)
     return {
         "release_id": release_id,
+        **({'folder_identity': artist} if artist else {}),
         **({'countries': territories} if release.get('release-event-list') and territories else {}),
         "album": release.get("title"),
         **({"disambiguation":release["disambiguation"]} if isinstance(release.get("disambiguation"), str) else {}),
@@ -740,6 +742,9 @@ def common_release_metadata(release_ids):
         values = [release.get(field) for release in releases]
         if all(values) and len(set(values)) == 1:
             common[field] = values[0]
+    identities = [release.get('folder_identity') for release in releases]
+    if common.get('album_artist') and identities[0] and all(item == identities[0] for item in identities):
+        common['folder_identity'] = identities[0]
     # Prefer the independently reported original album-group date, even when
     # every candidate happens to share a later retail pressing date.
     # Different/unknown groups or inconsistent original dates prove nothing.

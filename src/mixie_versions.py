@@ -126,6 +126,28 @@ def compilation_credit(value):
     return value
 
 
+def release_artist(details):
+    """Return the ID and both names of a single, unambiguous release artist."""
+    entries = details.get('artist-credit')
+    if not isinstance(entries, (list, tuple)) or len(entries) != 1:
+        return None
+    item = entries[0]
+    if not isinstance(item, dict) or item.get('joinphrase'):
+        return None
+    artist = item.get('artist')
+    if not isinstance(artist, dict):
+        return None
+    mbid, name = artist.get('id'), artist.get('name')
+    credited = item.get('name') or name
+    phrase = details.get('artist-credit-phrase') or credited
+    if (not isinstance(mbid, str) or not re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', mbid)
+            or any(not isinstance(v, str) or not v.strip() or compilation_credit(v) == 'Various Artists'
+                   for v in (name, credited))
+            or not isinstance(phrase, str) or credit_key(phrase) != credit_key(credited)):
+        return None
+    return dict(id=mbid.lower(), name=name, credit=credited)
+
+
 def compilation_changes(tags):
     """Only replace a whole credit. Never collapse a list of performers."""
     changes = {}

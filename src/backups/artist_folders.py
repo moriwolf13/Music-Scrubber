@@ -1,0 +1,309 @@
+"""Offline, resumable artist-folder repair. The caller holds the engine lock."""
+from functools import lru_cache
+from pathlib import Path
+import os
+
+import constants
+import mixie_archive_layout as layout
+from backups import library as backup, singles
+from ingest.artist_folders import COMPILATION, _links_path, _valid
+from mixie_versions import compilation_credit, preferred_credit
+import sort
+
+
+def _target(name):
+    return sort.safe_path_part(preferred_credit(name))
+
+
+def _directory(root):
+    return _links_path(root).with_suffix('')
+
+
+def _record(root, old):
+    import hashlib
+    return _directory(root) / (hashlib.sha256(os.fsencode(old)).hexdigest() + '.json')
+
+
+def records():
+    root = Path(sort.music_library_folder)
+    directory = sort._safe_directory(_directory(root), missing_ok=True)
+    if directory.exists():
+        for path in sorted(directory.glob('*.json')):
+            yield _read(path, backup._stamp(path), root)
+
+
+def require_ready():
+    if any(not data['done'] for data in records()):
+        raise RuntimeError('Resume the interrupted artist folder repair with --artist-folders --apply.')
+
+
+@lru_cache(maxsize=16)
+def _read(path, stamp, root):
+    data = layout.read(path)
+    old, new = data['old'], data['new']
+    if (data.get('library') != str(root) or path != _record(root, old)
+            or not _valid(old) or not _valid(new) or _target(old) != new or old == new
+            or type(data.get('done')) is not bool or not isinstance(data.get('albums'), dict)):
+        raise ValueError('Invalid artist move record.')
+    for album, info in data['albums'].items():
+        if (not _valid(album) or not sort._is_sha256(info['previous']) or not info['files']
+                or type(info.get('duplicate')) is not bool
+                or data['done'] and not all(sort._is_sha256(info.get(k)) for k in ('current', 'manifest'))):
+            raise ValueError('Invalid album in artist move record.')
+        sort._validate_payload_manifest(info['files'], case_sensitive=True)
+    return data
+
+
+def _move_for(folder):
+    root = Path(sort.music_library_folder)
+    if not folder.is_relative_to(root) or len(folder.relative_to(root).parts) != 2:
+        return None
+    old = folder.parent.name
+    if preferred_credit(old) == old:
+        return None
+    record = _record(root, old)
+    if not os.path.lexists(record):
+        return None
+    data = _read(record, backup._stamp(record), root)
+    if not data['done']:
+        raise RuntimeError('Resume the interrupted artist folder repair with --artist-folders --apply.')
+    info = data['albums'].get(folder.name)
+    if not info or os.path.lexists(folder):
+        return None
+    new = root/data['new']/folder.name
+    sort._safe_directory(folder.parent, missing_ok=True)
+    sort._safe_directory(new, missing_ok=True)
+    return new, info
+
+
+def live_folder(folder):
+    move = _move_for(folder)
+    return move[0] if move else folder
+
+
+def historical_zip(root, row, retired):
+    """Resolve the original ZIP only for a recorded move under this library."""
+    if not row.get('library_root'):
+        return None
+    old = Path(row['library_root'])
+    move = _move_for(old)
+    if not move:
+        return None
+    folder, info = move
+    expected = root/'Library'/old.parent.name/(old.name + '.zip')
+    if str(expected) != row['library']['path']:
+        return None
+    retained = root/backup.RETAINED/old.parent.name/backup._retained_name(old.name, info['previous'])
+    if _checked(retained, info['files'], retained=True)[0] != info['previous']:
+        raise ValueError('Previous artist backup changed.')
+    from mixie_partial_folders import live_path
+    folder = live_path(folder)
+    current = root/'Library'/folder.parent.name/(folder.name + '.zip')
+    inventory, _, _ = backup.inspect_zip(current)
+    still_owned = {n:h for n,h in info['files'].items() if retired.get(folder/n) != h}
+    if not still_owned.items() <= inventory.items():
+        raise ValueError('Current artist ZIP no longer covers the moved files.')
+    return retained
+
+
+def current_row(root, row):
+    """Project a moved album for Quick check. Never edit the saved receipt."""
+    if not row.get('library_root'):
+        return row
+    old = Path(row['library_root'])
+    move = _move_for(old)
+    if not move:
+        return row
+    folder, info = move
+    if (not info.get('current') or row.get('library_hashes') != info['files']
+            or (row.get('library') or {}).get('entries', {}).get(backup.MANIFEST) != info['previous']):
+        return row
+    current = dict(path=str(root/'Library'/folder.parent.name/(folder.name+'.zip')),
+                   file_sha256=info['current'], entries={**info['files'], backup.MANIFEST:info['manifest']})
+    return {**row, 'library_root':str(folder), 'library':current}
+
+
+def _checked(path, files, *, retained=False):
+    sort._safe_directory(path.parent)
+    inventory, _, stamp = backup.inspect_zip(path, retained=retained)
+    if {n:h for n,h in inventory.items() if n != backup.MANIFEST} != files:
+        raise ValueError(f'Backup differs from the album. Kept both copies of {path.stem}.')
+    return inventory[backup.MANIFEST], stamp
+
+
+def _publish(root, folder, files):
+    return backup.publish(root, folder.parent.name, folder.name,
+                          {n:(folder/n, digest) for n,digest in files.items()})
+
+
+def _scan(root, old, new, *, apply):
+    sort._safe_directory(old)
+    sort._safe_directory(new, missing_ok=True)
+    if new.exists() and old.samefile(new):
+        raise ValueError('Case-only artist repair needs a case-sensitive Music Library.')
+    if any(p != old and p != new and _target(p.name) == new.name
+           for p in old.parent.iterdir() if _valid(p.name)):
+        raise ValueError('More than one alternative artist spelling. Kept all artist folders.')
+    for artist in (old.name, new.name):
+        sort._safe_directory(root/'Library'/artist, missing_ok=True)
+    sort._safe_directory(root/backup.RETAINED/old.name, missing_ok=True)
+    albums = {}
+    size = members = 0
+    for folder in sorted(old.iterdir()):
+        if not _valid(folder.name) or not folder.is_dir() or folder.is_symlink():
+            raise ValueError(f'Unexpected item in artist folder. Kept {folder}')
+        target = new/folder.name
+        if (any(n.casefold() == folder.name.casefold() for n in albums)
+                or new.exists() and any(p.name != folder.name and p.name.casefold() == folder.name.casefold()
+                                        for p in new.iterdir())):
+            raise ValueError(f'Ambiguous album spelling. Kept {folder}')
+        files = sort.file_manifest(folder)
+        if not any(Path(n).suffix.lower() in constants.music_file_types for n in files):
+            raise ValueError(f'No supported music in {folder}. Kept this folder.')
+        for name in files:
+            layout.regular(folder/name)
+        if any(os.path.lexists(singles._record(root, item)) for item in (folder, target)):
+            raise ValueError(f'This album has earlier recording cleanup history. Kept {folder}')
+        duplicate = os.path.lexists(target)
+        if duplicate and sort.file_manifest(target) != files:
+            raise ValueError(f'Conflicting editions or artwork. Kept both copies of {folder.name}.')
+        if duplicate:
+            for name in files:
+                layout.regular(target/name)
+        for item in (folder, target):
+            archive = root/'Library'/item.parent.name/(item.name+'.zip')
+            if os.path.lexists(archive):
+                _checked(archive, files)
+            else:
+                size += sum((folder/name).stat().st_size for name in files)
+                members += len(files) + 1
+        albums[folder.name] = dict(files=files, duplicate=duplicate)
+    if members:
+        backup.require_space(root, size, members)
+    data = dict(library=str(old.parent), old=old.name, new=new.name, albums=albums, done=False)
+    if apply:
+        # Seal each original under its own name before changing any directory.
+        for album, info in albums.items():
+            source = old/album
+            previous = root/'Library'/old.name/(album+'.zip')
+            if not os.path.lexists(previous):
+                _publish(root, source, info['files'])
+            info['previous'], _ = _checked(previous, info['files'])
+            saved = root/backup.RETAINED/old.name/backup._retained_name(album, info['previous'])
+            if os.path.lexists(saved):
+                raise ValueError(f'Existing recovery ZIP needs inspection. Kept {source}')
+    return data
+
+
+def _resume(root, path, data):
+    library = Path(sort.music_library_folder)
+    old, new = library/data['old'], library/data['new']
+    sort._safe_directory(old, missing_ok=True)
+    sort._safe_directory(new, create=True)
+    for name, info in data['albums'].items():
+        source, target, files = old/name, new/name, info['files']
+        current = root/'Library'/new.name/(name+'.zip')
+        previous = root/'Library'/old.name/(name+'.zip')
+        retained = root/backup.RETAINED/old.name/backup._retained_name(name, info['previous'])
+        saved = os.path.lexists(retained)
+        if saved == os.path.lexists(previous):
+            raise RuntimeError('Ambiguous previous backup. Stopped artist folder repair.')
+        ident, stamp = _checked(retained if saved else previous, files, retained=saved)
+        if ident != info['previous']:
+            raise RuntimeError('The previous album backup changed.')
+        if os.path.lexists(current):
+            _checked(current, files)
+        if os.path.lexists(source) and not info['duplicate']:
+            if os.path.lexists(target) or sort.file_manifest(source) != files:
+                raise RuntimeError(f'Artist folder changed. Kept {source}.')
+            layout.rename_noreplace(source, target)
+            sort._sync_directory(new)
+            sort._sync_directory(old)
+        if sort.file_manifest(target) != files:
+            raise RuntimeError(f'Album changed during artist folder repair: {target}')
+        _, checksum, entries = _publish(root, target, files)
+        manifest, current_stamp = _checked(current, files)
+        if manifest != entries[backup.MANIFEST] or sort.file_checksum(current).hex() != checksum:
+            raise RuntimeError('The new backup did not verify.')
+        info.update(current=checksum, manifest=manifest)
+        sort._atomic_json(path, data)
+        if not saved:
+            sort._safe_directory(retained.parent, create=True)
+            if backup._stamp(previous) != stamp or backup._stamp(current) != current_stamp:
+                raise RuntimeError('Backup changed during artist folder repair.')
+            layout.rename_noreplace(previous, retained)
+            sort._sync_directory(retained.parent)
+            sort._sync_directory(previous.parent)
+        _, retained_stamp = _checked(retained, files, retained=True)
+        if info['duplicate'] and os.path.lexists(source):
+            # Never merge near matches or sweep up an unverified extra.
+            remaining = sort.file_manifest(source)
+            if not remaining.items() <= files.items() or sort.file_manifest(target) != files:
+                raise RuntimeError('The duplicate album changed. Cleanup deferred.')
+            for item, digest in remaining.items():
+                duplicate, keeper = source/item, target/item
+                revisions = backup._stamp(duplicate), backup._stamp(keeper)
+                if (sort.file_checksum(keeper).hex() != digest or sort.file_checksum(duplicate).hex() != digest
+                        or revisions != (backup._stamp(duplicate), backup._stamp(keeper))
+                        or backup._stamp(current) != current_stamp or backup._stamp(retained) != retained_stamp):
+                    raise RuntimeError('Music or backup changed. Cleanup deferred.')
+                duplicate.unlink()
+                sort._sync_directory(duplicate.parent)
+            for directory, _, _ in os.walk(source, topdown=False):
+                Path(directory).rmdir()
+            sort._sync_directory(old)
+        if sort.file_manifest(target) != files or sort.file_checksum(current).hex() != checksum:
+            raise RuntimeError('Artist folder verification failed.')
+        print(f'  Verified {target.relative_to(library)} and its current ZIP.', flush=True)
+    for directory in (old, root/'Library'/old.name):
+        sort._safe_directory(directory, missing_ok=True)
+        if directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
+            sort._sync_directory(directory.parent)
+    if os.path.lexists(old):
+        raise RuntimeError('Unexpected files remain in the original artist folder.')
+    sort._sync_directory(library)
+    data['done'] = True
+    sort._atomic_json(path, data)
+
+
+def repair(*, apply=False):
+    import mixie_finalizer as final
+    library = sort._safe_directory(sort.music_library_folder)
+    root = final._root()
+    directory = sort._safe_directory(_directory(library), missing_ok=True)
+    pending = {data['old']:data for data in records() if not data['done']}
+    pairs = {}
+    for path in library.iterdir():
+        if not _valid(path.name) or not (path.is_dir() or path.is_symlink()):
+            continue
+        preferred = _target(path.name)
+        if path.name != preferred and (compilation_credit(path.name) == COMPILATION
+                                       or os.path.lexists(library/preferred)):
+            pairs[path.name] = preferred
+    pairs.update({old:d['new'] for old,d in pending.items()})
+    for original, preferred in sorted(pairs.items()):
+        old, new = library/original, library/preferred
+        path = _record(library, original)
+        if not _valid(original) or not _valid(preferred):
+            raise ValueError('Invalid artist folder spelling.')
+        if original in pending:
+            from copy import deepcopy
+            data = deepcopy(pending[original])
+        else:
+            if os.path.lexists(path):
+                raise ValueError(f'A previously corrected artist folder reappeared. Kept {old}.')
+            data = _scan(root, old, new, apply=apply)
+        print(f'{"Repair" if apply else "Would repair"} {original} → {preferred} · {len(data["albums"])} albums')
+        if not apply:
+            for name, info in data['albums'].items():
+                action = 'Consolidate identical copies' if info['duplicate'] else 'Move album'
+                print(f'  {action} · {name}')
+        if apply:
+            if original not in pending:
+                sort._safe_directory(directory, create=True)
+                sort._atomic_json(path, data)
+            _resume(root, path, data)
+    if not pairs:
+        print('No artist folders need a verified spelling repair.')
+    return len(pairs)

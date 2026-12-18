@@ -234,6 +234,22 @@ class AudioCopies(StagedFixture):
         self.assertEqual(state, final._state())
         self.check_repaired()
 
+    def test_repaired_artist_spelling_keeps_the_existing_copy_proof(self):
+        import mixie_versions
+        self.existing_copy()
+        target = self.library/'Bänd'/'Sky'
+        target.parent.mkdir()
+        with patch.dict(mixie_versions._PREFERRED, {'band':'Bänd'}):
+            rt.cli(['--artist-folders', '--apply'])
+            self.assertEqual(report.quick_check()['albums'][0]['extra'], ['Extra.flac'])
+            self.assertEqual(library_copies.reconcile({target}, apply=True), 1)
+            self.assertEqual(2, len(list(target.rglob('*.flac'))))
+            self.assertEqual(singles.verified_members(target), {'Extra.flac':self.digest})
+            self.assertEqual(1, report.quick_check()['unchanged'])
+            row, = final._state()['finalized'].values()
+            final._validate_archives(row)
+            self.assertEqual(0, library_copies.reconcile({target}, apply=True))
+
     def test_copy_cleanup_cannot_remove_music_when_zip_publication_fails(self):
         self.existing_copy()
         before, zips = sort.file_manifest(self.library), sort.file_manifest(self.backup)

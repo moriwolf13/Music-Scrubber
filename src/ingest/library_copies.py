@@ -32,10 +32,10 @@ def _candidates(row, folder):
     hashes = row['library_hashes']
     for key, mapping in entry['input_map'].items():
         leaf = Path(key).relative_to(prefix).as_posix()
-        winner = Path(mapping['destination'])
+        winner = final.live_path(mapping['destination'])
         name = winner.relative_to(folder).as_posix()
         if ('..' in winner.parts or not sort._is_sha256(hashes.get(name))
-                or row['receipt'].get(str(winner)) != hashes[name]
+                or row['receipt'].get(mapping['destination']) != hashes[name]
                 or mapping['destination_sha256'] != hashes[name]
                 or mapping['source_sha256'] != plan['payload_hashes'][leaf]):
             raise ValueError('Grouped track has no verified library destination.')
@@ -52,8 +52,9 @@ def _candidates(row, folder):
             # Earlier passes also group byte-identical audio with different
             # tags before fingerprinting. Both paths require a fresh audio check.
             owners[digest].add(name)
+    outputs = {final.live_path(p) for p in row['receipt']}
     return {name: next(iter(owners[digest])) for name, digest in hashes.items()
-            if len(owners.get(digest, ())) == 1 and str(folder / name) not in row['receipt']
+            if len(owners.get(digest, ())) == 1 and folder / name not in outputs
             and Path(name).suffix.lower() in constants.music_file_types}
 
 
@@ -192,6 +193,7 @@ def _repair(row, folder, copies, live, *, apply):
 
 def reconcile(folders, *, apply=False, deferred=None):
     """Caller holds the ingest lock. Limit work to albums with grouped inputs."""
+    from backups.artist_folders import current_row
     state = final._state()
     if state['active']:
         if deferred is not None:
@@ -199,8 +201,10 @@ def reconcile(folders, *, apply=False, deferred=None):
             return 0
         raise RuntimeError('Finish the active cleanup before reconciling library copies.')
     by_folder = defaultdict(list)
+    root = final._root()
     for row in state['finalized'].values():
         if row.get('library_root'):
+            row = current_row(root, row)
             by_folder[Path(row['library_root'])].append(row)
     library = sort._safe_directory(sort.music_library_folder)
     total = 0

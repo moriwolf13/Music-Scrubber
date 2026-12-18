@@ -399,6 +399,7 @@ def edition_info(plan,album):
 
 
 def edition_folder(service, parent, name, info):
+    from mixie_partial_folders import live_path
     if not info:
         return name
     if not parent.is_dir() or not any(p.name==name or p.name.startswith(name+' [') for p in parent.iterdir()):
@@ -415,7 +416,7 @@ def edition_folder(service, parent, name, info):
         parts=Path(dest).relative_to(root).parts
         if len(parts)<3:
             continue
-        folder=root.joinpath(*parts[:2])
+        folder=live_path(root.joinpath(*parts[:2]))
         if folder.parent==parent and (folder.name==name or folder.name.startswith(name+' [')) and folder.is_dir():
             by_folder[folder].append(prior)
     def compatible(old):

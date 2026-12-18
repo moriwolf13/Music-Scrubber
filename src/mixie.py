@@ -71,6 +71,8 @@ def ingest_session(*, archive_maintenance=False):
                     raise ValueError("Unsafe ingest lock file.")
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 _require_installed(root)
+                from backups.artist_folders import require_ready
+                require_ready()
                 import mixie_archive_layout as layout
                 if not archive_maintenance and os.path.lexists(layout.state(archive.backup_folder) / layout.PENDING):
                     raise RuntimeError('Archive migration is pending. Resume it offline with mixie.py --repair-archives.')

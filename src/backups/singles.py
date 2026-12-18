@@ -49,7 +49,8 @@ def reduced_snapshots(root, album, files, rows):
 
 
 def _verify_owner(root, library, album, proof, *, member=None, previous=None, checked=None):
-    owner = Path(proof['owner'])
+    from mixie_partial_folders import live_path
+    owner = live_path(proof['owner'])
     same_album = proof.get('kind') == 'album_copy'
     if (not owner.is_relative_to(library) or '..' in owner.parts or owner.is_relative_to(album) != same_album
             or len(owner.relative_to(library).parts) < 3):

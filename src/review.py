@@ -419,6 +419,8 @@ def _plan(inventory, decision, release_tracks=None, metadata=None):
             "missing": missing, "release_tracks_provenance": "musicbrainz" if online else "user_supplied",
             "retain_existing_totals": decision.get("retain_existing_totals", False)}
     result.update(_numbering_totals(inventory, decision, release_tracks, metadata))
+    if online and metadata and metadata.get('folder_identity'):
+        result['folder_identity'] = metadata['folder_identity']
     return result
 
 

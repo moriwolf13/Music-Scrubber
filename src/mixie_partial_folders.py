@@ -27,20 +27,25 @@ def _next_name(old, target):
 
 
 def live_path(path):
-    """Follow only recorded, increasing coverage within this artist and parent album."""
+    """Follow recorded artist moves and increasing coverage of the same album."""
     path = Path(path)
     root = Path(sort.music_library_folder)
     if not path.is_relative_to(root) or '..' in path.parts:
         return path
     rel = path.relative_to(root)
-    if len(rel.parts) < 2 or not COUNTED.fullmatch(rel.parts[1]):
+    if len(rel.parts) < 2:
         return path
+    from backups.artist_folders import live_folder
     current = root.joinpath(*rel.parts[:2])
     while COUNTED.fullmatch(current.name):
         record = _record(current)
         sort._safe_directory(record.parent, missing_ok=True)
         if not os.path.lexists(record):
-            break
+            moved = live_folder(current)
+            if moved == current:
+                break
+            current = moved
+            continue
         if record.is_symlink() or not record.is_file() or record.stat().st_nlink != 1:
             raise ValueError('Unsafe partial-album folder record.')
         data = json.loads(record.read_bytes())
@@ -55,7 +60,7 @@ def live_path(path):
                 raise ValueError('Both the historical partial and its successor exist.')
             break  # A sealed rename intent can safely be retried from the original directory.
         current = target
-    return current.joinpath(*rel.parts[2:])
+    return live_folder(current).joinpath(*rel.parts[2:])
 
 
 def recovery_matches(folder, current, fingerprint):

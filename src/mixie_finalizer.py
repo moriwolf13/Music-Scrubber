@@ -522,12 +522,19 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
                     or not sort._is_sha256(record.get('file_sha256'))):
                 raise RuntimeError('Invalid finalization archive record.')
             path = Path(record['path'])
-            sort._safe_directory(path.parent)
+            sort._safe_directory(path.parent, missing_ok=key == 'library')
             if layout.active(_root()) and len(path.relative_to(_root() / category).parts) != 2:
                 raise RuntimeError(f'{category} ZIP is outside its artist folder.')
             if (not path.is_absolute() or '..' in path.parts or not path.is_relative_to(_root() / category)
                     or path.suffix != '.zip' or path.is_symlink()):
                 raise RuntimeError(f'Unsafe finalization {key} archive.')
+            moved = None
+            if key == 'library' and not os.path.lexists(path):
+                from backups.artist_folders import historical_zip
+                moved = historical_zip(_root(), row, retired)
+                if moved:
+                    path = moved
+                    refreshed = {**record, 'path': str(path)}
             if _sha(path) == record['file_sha256']:
                 if _zip_inventory(path) != record['entries']:
                     raise RuntimeError(f'Finalization {key} archive no longer verifies.')
@@ -537,7 +544,7 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
                 if key != 'library' or not row.get('library_hashes'):
                     raise RuntimeError(f'Finalization {key} archive no longer verifies.')
                 import backups.library as mixie_library_backup
-                inventory, compressed, _ = mixie_library_backup.inspect_zip(path)
+                inventory, compressed, _ = mixie_library_backup.inspect_zip(path, retained=bool(moved))
                 accepted = _verified_revisions(row)
                 effective = {**row['library_hashes'], **accepted}
                 if retired:
@@ -546,7 +553,7 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
                         {k: v for k, v in record['entries'].items() if k != MANIFEST_NAME} != row['library_hashes']
                         or not effective.items() <= inventory.items()):
                     raise RuntimeError('Replacement ZIP does not cover this album receipt.')
-                refreshed = {**record, 'entries': inventory}
+                refreshed = {**record, 'path': str(path), 'entries': inventory}
         revised_files = {}
         if row.get('library_root') is not None:
             original_root = live_path(row['library_root'])
@@ -580,7 +587,8 @@ def _validate_archives(transaction, batch=None, *, prepare_revisions=False):
                 revised_files.update({library_root / name: digest for name, digest in revisions.items()})
                 if row['library'].get('scope') != 'library_snapshot':
                     accepted.update(revisions)
-                    refreshed = {**row['library'], 'entries': _zip_inventory(Path(row['library']['path']))}
+                    archive = refreshed or row['library']
+                    refreshed = {**archive, 'entries': _zip_inventory(Path(archive['path']))}
         for target, digest in row['receipt'].items():
             path = _proof_path(target)
             if path in retired and retired[path] == digest:

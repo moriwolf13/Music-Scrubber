@@ -579,7 +579,19 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
                 "album": verified_tracks[0]["album"]
             })
 
-        parent = sort.filing_directory(sort.music_library_folder, verified_tracks[0]["album_artist"])
+        from ingest import artist_folders
+        from mixie_versions import credit_key
+        label_artist = verified_tracks[0]['album_artist']
+        identity = plan.get('folder_identity')
+        if identity and credit_key(label_artist) not in {credit_key(identity['name']), credit_key(identity['credit'])}:
+            identity = None
+        parent = artist_folders.choose(sort.music_library_folder, label_artist,
+            identity=identity, entries=service._verified_imports().values() if identity else (),
+            manifest=source_manifest, album=verified_tracks[0]['album'])
+        for row in verified_tracks + verified_assets:
+            row['folder_artist'] = parent.name
+        if parent.name != sort.safe_path_part(label_artist):
+            service.print(f'Using existing artist folder {parent.name} for {label_artist}.')
         base_label = sort.filing_directory(parent,verified_tracks[0]["album"]).name
         import ingest.ownership as ownership
         edition = ownership.edition_info(plan,album) if auto else None
@@ -594,6 +606,8 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
                     and not plan.get('interpretation') and len(verified_assets) == 1 and artwork == plan['artwork']):
                 exact=ownership.full_copy_receipt(service,album,parent/base_label,edition,copies,plan)
                 if exact is not None:
+                    if identity:
+                        exact.evidence['folder_identity'] = identity
                     service.print('Confirmed duplicate edition. Existing album and incoming files verified.')
                     return exact
         partial_name = re.compile(re.escape(base_label) + r" \(Incomplete, [0-9]+ of (?:[0-9]+|unknown)\)", re.I)
@@ -777,6 +791,8 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
         service.print(f"Library destinations verified: {len(sorting_plan)}")
         service.print(f"Album artwork destination: {artwork_plan[0]['destination']}")
 
+        if any(not Path(item['destination']).is_relative_to(parent) for item in sorting_plan + artwork_plan):
+            raise RuntimeError('The artist folder changed during planning.')
         # Confirm original staged files were not modified
         for source, expected_hash in original_hashes.items():
             current_hash = sort.file_checksum(source)
@@ -926,6 +942,8 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
                                 "numbering_totals": approved_totals}
                     if edition:
                         evidence['edition'] = edition
+                    if identity:
+                        evidence['folder_identity'] = identity
                     if purchase:
                         import mixie_album_purchase
                         mixie_album_purchase.preserved(purchase_folder, purchase_before, files, purchase_repairs)

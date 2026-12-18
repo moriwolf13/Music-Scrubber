@@ -77,7 +77,7 @@ def _json(path: Path, default):
 
 
 @contextmanager
-def _engine_lock():
+def _engine_lock(*, artist_recovery=False):
     """Interoperate with MIXIE's existing process-wide, non-blocking lock."""
     lock = ROOT / '.mixie-ingest.lock'
     descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -91,6 +91,9 @@ def _engine_lock():
             raise RuntimeError('MIXIE is already processing an operation.') from error
         from mixie import _require_installed
         _require_installed(ROOT)
+        if not artist_recovery:
+            from backups.artist_folders import require_ready
+            require_ready()
         if os.path.lexists(layout.state(BACKUP) / layout.PENDING):
             raise RuntimeError('Archive migration must be recovered before retesting.')
         import mixie_legacy_snapshots as snapshots
@@ -713,6 +716,22 @@ def undo_interrupted(confirmation):
 def cli(args):
     import mixie_full_retest as full
     import mixie_progress as progress
+    repair = args[:1] == ['--artist-folders'] and args[1:] in ([], ['--apply'])
+    alias = args[:1] == ['--artist-alias'] and len(args) >= 3 and args[3:] in ([], ['--apply'])
+    if repair or alias:
+        from backups import artist_folders
+        from ingest.artist_folders import link
+        apply = len(args) == (2 if repair else 4)
+        with _engine_lock(artist_recovery=repair), progress.task('Artist folders', 'Music Library'):
+            if os.path.lexists(MARKER) or finalizer._state()['active'] is not None:
+                raise RuntimeError('Finish retest recovery and pending finalization before changing artist folders.')
+            if repair:
+                artist_folders.repair(apply=apply)
+            else:
+                link(args[1], args[2], apply=apply)
+            if not apply:
+                print('Preview only. Add --apply to save these changes.')
+        return 0
     if args[:1] == ['--library-copies'] and len(args) >= 2 and args[2:] in ([], ['--apply']):
         from ingest import library_copies
         parts = args[1].split('/')
@@ -753,7 +772,8 @@ def cli(args):
     if args == ['--undo-interrupted', 'UNDO INTERRUPTED RETEST']:
         undo_interrupted('UNDO INTERRUPTED RETEST')
         return 0
-    print('Use --check-library, --library-copies "Artist/Album" [--apply], --preview-full-library, '
+    print('Use --check-library, --artist-folders [--apply], --artist-alias "Credit" "Folder" [--apply], '
+          '--library-copies "Artist/Album" [--apply], --preview-full-library, '
           '--prepare-full-library "RESET FOR RETEST" or --retest-results.')
     print('Legacy recovery remains available with --restore-full-library "RESTORE PREVIOUS LIBRARY".')
     return 2

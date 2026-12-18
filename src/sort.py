@@ -927,6 +927,9 @@ def scan_import_assets(import_folder):
 def filing_directory(parent, label):
     """Use one existing spelling on disk while keeping the verified spelling in the tags."""
     parent = Path(parent)
+    if parent == Path(music_library_folder):
+        from ingest.artist_folders import choose
+        return choose(parent, label)
     name = safe_path_part(label)
     if parent.is_dir():
         matches = [p for p in parent.iterdir() if p.name.casefold() == name.casefold()]
@@ -1018,7 +1021,7 @@ def plan_album_assets(verified_assets, source_root):
             raise ValueError("Unsafe asset path")
         album = safe_path_part(asset["album"])
         folder_album = safe_path_part(asset.get("folder_album") or asset["album"])
-        artist_folder = filing_directory(music_library_folder, asset["album_artist"])
+        artist_folder = filing_directory(music_library_folder, asset.get("folder_artist") or asset["album_artist"])
         album_folder = filing_directory(artist_folder, folder_album)
 
         # Source may already be organized in a library extras folder.
@@ -1124,7 +1127,7 @@ def plan_library_sort(verified_tracks, approved=False, source_root=None, check_e
                 raise ValueError("Unsupported audio format")
 
             # Build the final library destination
-            artist_folder = filing_directory(music_library_folder, track["album_artist"])
+            artist_folder = filing_directory(music_library_folder, track.get("folder_artist") or track["album_artist"])
             destination_folder = filing_directory(artist_folder, track.get("folder_album") or track["album"])
 
             # Check whether this album needs disc folders

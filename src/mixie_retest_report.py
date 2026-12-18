@@ -46,7 +46,7 @@ def _check_album(folder, files, rows, archive):
             target = item.get('destination')
             checksum = item.get('destination_sha256')
             if sort._is_sha256(checksum) and receipt.get(target) == checksum:
-                covered.add((target, checksum))
+                covered.add((str(rt.finalizer.live_path(target)), checksum))
     if not covered:
         return 'ZIP or receipt differs', []
     extra = [name for name, value in files.items()
@@ -58,15 +58,18 @@ def _check_album(folder, files, rows, archive):
 
 def quick_check():
     """Offline comparison only. This result never approves an import or cleanup."""
+    from backups.artist_folders import current_row
     with rt._engine_lock(), progress.task('Quick library check', 'Music Library'):
         data = full.inventory()
         library = data['library']
         state = rt.finalizer._state()
         by_folder = defaultdict(list)
         for row in state['finalized'].values():
+            row = current_row(rt.BACKUP, row)
             by_folder[row.get('library_root')].append(row)
         for batch in state['completed'].values():
             for row in batch.get('albums') or [batch]:
+                row = current_row(rt.BACKUP, row)
                 by_folder[row.get('library_root')].append(row)
         root = sort._safe_directory(rt.BACKUP / 'Library', missing_ok=True)
         albums, outside, seen = [], [], set()
