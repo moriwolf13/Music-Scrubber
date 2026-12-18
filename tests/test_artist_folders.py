@@ -3,7 +3,8 @@ import shutil
 from unittest.mock import patch
 
 from mutagen import File
-from backups import artist_folders as moves, library as backup
+from backups import artist_folders as moves, library as backup, retirement
+from backups.coverage import Coverage
 from ingest import artist_folders as folders
 import lookup
 import mixie
@@ -16,6 +17,7 @@ import mixie_versions as versions
 import sort
 import tag
 from test_staged_completion import StagedFixture
+from support import make_audio
 
 
 class ArtistFolders(StagedFixture):
@@ -41,6 +43,117 @@ class ArtistFolders(StagedFixture):
             self.song('Download', f'{i}.flac', 'Collection', artist, title, f'edition-{i}', str(i) + '/2')
         self.ingest()
         self.assertFalse(mixie.load_review_queue(), self.log.getvalue()[-1600:])
+
+    def numbered_zip(self, folder, edit=None):
+        prior = self.new/folder.name
+        shutil.copytree(folder, prior)
+        for i, track in enumerate(sorted(prior.rglob('*.flac')), 1):
+            track.rename(track.with_name(f'{i:02d} - {track.name}'))
+        if edit:
+            edit(prior)
+        moves._publish(self.backup, prior, sort.file_manifest(prior))
+        shutil.rmtree(self.new)
+        return self.backup/'Library'/self.new.name/(folder.name+'.zip')
+
+    def test_numbered_destination_is_a_separate_backup_not_a_conflicting_live_album(self):
+        self.old.mkdir()
+        self.ingest_artist('VARIOUS ARTISTS')
+        folder = self.old/'Collection'
+        files = sort.file_manifest(folder)
+        state = final._state()
+        target_zip = self.numbered_zip(folder)
+        source_zip = self.backup/'Library'/self.old.name/target_zip.name
+        original, numbered = source_zip.read_bytes(), target_zip.read_bytes()
+        before = sort.file_manifest(self.backup)
+        rt.cli(['--artist-folders'])
+        self.assertIn('Verified 2 renamed tracks', self.log.getvalue())
+        self.assertEqual(before, sort.file_manifest(self.backup))
+        self.assertFalse(self.new.exists())
+        rt.cli(['--artist-folders','--apply'])
+        self.assertEqual(files, sort.file_manifest(self.new/folder.name))
+        self.assertFalse(self.old.exists())
+        self.assertEqual({original, numbered}, {p.read_bytes() for p in (self.backup/backup.RETAINED).rglob('*.zip')})
+        self.assertEqual(files, {n:h for n,h in backup.inspect_zip(target_zip)[0].items() if n != backup.MANIFEST})
+        self.assertEqual(1, report.quick_check()['unchanged'])
+        self.assertEqual(state, final._state())
+        row, = state['finalized'].values()
+        final._validate_archives(row)
+        self.assertEqual(2, layout.audit(self.backup, deep=True)['retained_zips'])
+        hashes = sort.file_manifest(self.library)
+        retirement._old_albums(self.backup, backup.groups(self.library, hashes), '',
+                               Coverage(self.library, hashes), lambda *args: self.fail('History must stay pinned'))
+        after = sort.file_manifest(self.backup)
+        rt.cli(['--artist-folders','--apply'])
+        self.assertEqual(after, sort.file_manifest(self.backup))
+
+    def test_changed_tags_and_track_prefixes_require_identical_encoded_audio(self):
+        folder = self.old/'Partial (Incomplete, 2 of 9)'
+        make_audio(folder/'song.flac', title='Current title')
+        def retag(prior):
+            track = File(prior/'01 - song.flac')
+            track['title'] = ['Previous title']
+            track.save()
+        target_zip = self.numbered_zip(folder, retag)
+        archived = target_zip.read_bytes()
+        live = sort.file_manifest(folder)
+        rt.cli(['--artist-folders','--apply'])
+        self.assertIn('1 identical audio stream', self.log.getvalue())
+        self.assertEqual(live, sort.file_manifest(self.new/folder.name))
+        retained, = (self.backup/backup.RETAINED/self.new.name).glob('*.zip')
+        self.assertEqual(archived, retained.read_bytes())
+
+    def test_different_recording_blocks_even_with_the_expected_name_and_duration(self):
+        folder = self.old/'Title'
+        make_audio(folder/'song.flac', title='Song')
+        def change_recording(prior):
+            track = prior/'01 - song.flac'
+            data = bytearray(track.read_bytes())
+            data[-1] ^= 1
+            track.write_bytes(data)
+        archive = self.numbered_zip(folder, change_recording)
+        before = sort.file_manifest(self.library), sort.file_manifest(self.backup)
+        with self.assertRaisesRegex(ValueError, 'Backup differs') as caught:
+            rt.cli(['--artist-folders','--apply'])
+        for detail in (str(archive), '01 - song.flac', 'Only in folder', 'Only in ZIP'):
+            self.assertIn(detail, str(caught.exception))
+        self.assertEqual(before, (sort.file_manifest(self.library), sort.file_manifest(self.backup)))
+        self.assertFalse(list(moves.records()))
+
+    def test_one_recording_cannot_cover_two_and_changed_artwork_still_blocks(self):
+        folder = self.album(self.old)
+        (folder/'other.flac').write_bytes(b'other')
+        def repeat(prior):
+            (prior/'01 - other.flac').write_bytes(b'original')
+        archive = self.numbered_zip(folder, repeat)
+        with self.assertRaisesRegex(ValueError, 'Backup differs'):
+            rt.cli(['--artist-folders','--apply'])
+        archive.unlink()
+        self.numbered_zip(folder, lambda p: (p/'cover.jpg').write_bytes(b'different'))
+        with self.assertRaisesRegex(ValueError, 'Changed .*cover.jpg'):
+            rt.cli(['--artist-folders','--apply'])
+        self.assertTrue(folder.exists())
+
+    def test_resume_after_protecting_numbered_zip_verifies_history_again(self):
+        folder = self.album(self.old)
+        files = sort.file_manifest(folder)
+        moves._publish(self.backup, folder, files)
+        archive = self.numbered_zip(folder)
+        earlier = archive.read_bytes()
+        with patch.object(backup,'publish',side_effect=OSError('full disk')):
+            with self.assertRaisesRegex(OSError, 'full disk'):
+                rt.cli(['--artist-folders','--apply'])
+        retained, = (self.backup/backup.RETAINED/self.new.name).glob('*.zip')
+        self.assertEqual(earlier, retained.read_bytes())
+        self.assertFalse(archive.exists())
+        retained.write_bytes(earlier + b'changed')
+        with self.assertRaisesRegex(RuntimeError, 'retained destination ZIP'):
+            rt.cli(['--artist-folders','--apply'])
+        retained.write_bytes(earlier)
+        rt.cli(['--artist-folders','--apply'])
+        self.assertEqual(files, sort.file_manifest(self.new/folder.name))
+        self.assertEqual(earlier, retained.read_bytes())
+        backup.inspect_zip(archive)
+        self.assertFalse(self.old.exists())
 
     def test_compilation_repair_preserves_actual_import_and_archive_receipts(self):
         self.old.mkdir()

@@ -129,7 +129,12 @@ def _old_albums(root, albums, pins, coverage, queue):
     # Legacy versions and retained ZIPs may contain music that is no longer
     # present. Current or missing albums are handled by retention, never here.
     from backups.artist_folders import records
-    artist_pins = {info['previous'] for move in records() for info in move['albums'].values()}
+    artist_pins = set()
+    for move in records():
+        for info in move['albums'].values():
+            artist_pins.add(info['previous'])
+            if 'earlier' in info:
+                artist_pins.add(info['earlier']['manifest'])
     single_pins = set()
 
     def retained(path, reason):

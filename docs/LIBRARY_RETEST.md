@@ -28,13 +28,15 @@ New compilations use `Various Artists`. If the old spelling already exists, MIXI
 .venv/bin/python src/mixie_retest.py --artist-folders
 ```
 
-The preview lists affected albums, including any identical copies. Check the list, then apply it.
+The preview lists affected albums, including any identical copies. If a backup differs, the message names the ZIP and shows files found on only one side or changed under the same name. Check the list, then apply it.
 
 ```sh
 .venv/bin/python src/mixie_retest.py --artist-folders --apply
 ```
 
 This corrects compilation capitalization on case-sensitive drives. It can also reconcile an established spelling when both artist folders exist. It leaves your chosen single artist folder in place. The repair checks only affected albums, keeps the original ZIPs in `.backups/Retained/`, verifies current ZIPs under `.backups/Library/`, and preserves the original import records. A duplicate album can be consolidated only when every filename and checksum matches, including artwork and extras. Different files or editions stop the repair. Audio files and tags stay unchanged.
+
+The ZIP under the original artist spelling must match the live folder exactly. A ZIP under the new spelling might come from an earlier filename format, such as `01 - Title.flac` instead of `Title.flac`. MIXIE accepts renamed tracks only when each file matches one recording on the other side. It checks file hashes first, then all encoded audio frames for retagged FLAC or MP3 tracks. Artwork, extras and files with unchanged names must match exactly. MIXIE keeps the earlier destination ZIP intact in `.backups/Retained/` and verifies it before publishing the current ZIP.
 
 If interrupted, resolve any reported disk or permission problem and repeat the apply command before importing more music. Quick library check can verify the result without a retest.
 

@@ -51,6 +51,11 @@ def _read(path, stamp, root):
                 or data['done'] and not all(sort._is_sha256(info.get(k)) for k in ('current', 'manifest'))):
             raise ValueError('Invalid album in artist move record.')
         sort._validate_payload_manifest(info['files'], case_sensitive=True)
+        if 'earlier' in info:
+            earlier = info['earlier']
+            if not isinstance(earlier, dict) or not all(sort._is_sha256(earlier.get(key))
+                                                       for key in ('manifest', 'sha256')):
+                raise ValueError('Invalid destination ZIP in artist move record.')
     return data
 
 
@@ -123,17 +128,85 @@ def current_row(root, row):
     return {**row, 'library_root':str(folder), 'library':current}
 
 
+def _difference(path, saved, files):
+    """Identify the actual ZIP and the members that blocked a repair."""
+    changed = {n for n in saved.keys() & files.keys() if saved[n] != files[n]}
+    details = []
+    for label, names in (('Only in ZIP', saved.keys() - files.keys()),
+                         ('Only in folder', files.keys() - saved.keys()), ('Changed', changed)):
+        if names:
+            sample = ', '.join(sorted(names)[:5])
+            details.append(f'  {label} ({len(names)}) · {sample}' + (' …' if len(names) > 5 else ''))
+    return ValueError('\n'.join([f'Backup differs from the album. Kept {path}', *details]))
+
+
 def _checked(path, files, *, retained=False):
     sort._safe_directory(path.parent)
     inventory, _, stamp = backup.inspect_zip(path, retained=retained)
-    if {n:h for n,h in inventory.items() if n != backup.MANIFEST} != files:
-        raise ValueError(f'Backup differs from the album. Kept both copies of {path.stem}.')
-    return inventory[backup.MANIFEST], stamp
+    manifest = inventory.pop(backup.MANIFEST)
+    if inventory != files:
+        raise _difference(path, inventory, files)
+    return manifest, stamp
+
+
+def _history_path(root, archive, earlier):
+    return root/backup.RETAINED/archive.parent.name/backup._retained_name(archive.stem, earlier['manifest'])
+
+
+def _destination_history(root, archive, folder, files):
+    """An older destination ZIP may have a different track naming convention."""
+    saved, _, stamp = backup.inspect_zip(archive)
+    manifest = saved.pop(backup.MANIFEST)
+    if saved == files:
+        return None
+    removed, added = saved.keys() - files.keys(), files.keys() - saved.keys()
+    if (not removed or len(removed) != len(added)
+            or any(saved[n] != files[n] for n in saved.keys() & files.keys())
+            or any(Path(n).suffix.lower() not in constants.music_file_types for n in removed | added)):
+        raise _difference(archive, saved, files)
+    # Pair exact bytes first, then compare all encoded frames for renamed,
+    # retagged FLAC/MP3 files. Each archived and live file is usable once.
+    exact, unmatched = backup._compare_names(saved, files)
+    sources = {n:(folder/n, digest) for n,digest in files.items()}
+    retagged = backup._retagged_tracks(archive, saved, sources, exact, unmatched)
+    pairs = exact + retagged
+    if ({a for a,b in pairs} != removed or {b for a,b in pairs} != added
+            or any(Path(a).suffix.lower() != Path(b).suffix.lower() for a,b in pairs)):
+        raise _difference(archive, saved, files)
+    earlier = dict(manifest=manifest, sha256=sort.file_checksum(archive).hex())
+    if backup._stamp(archive) != stamp:
+        raise RuntimeError(f'Destination ZIP changed while comparing recordings. Kept {archive}')
+    kept = _history_path(root, archive, earlier)
+    sort._safe_directory(kept.parent, missing_ok=True)
+    if os.path.lexists(kept):
+        raise ValueError(f'Existing retained ZIP needs inspection. Kept {archive}')
+    print(f'  Verified {len(pairs)} renamed tracks in {archive.parent.name}/{archive.name} '
+          f'({len(exact)} identical files, {len(retagged)} identical audio streams).')
+    print(f'  Retain the earlier ZIP in {kept.relative_to(root)} before publishing the new ZIP.')
+    return earlier
+
+
+def _preserve_destination(root, archive, earlier):
+    """Retry safely on either side of the no-replace rename, before publishing."""
+    kept = _history_path(root, archive, earlier)
+    sort._safe_directory(kept.parent, create=True)
+    if not os.path.lexists(kept):
+        stamp = backup._stamp(archive)
+        if sort.file_checksum(archive).hex() != earlier['sha256'] or backup._stamp(archive) != stamp:
+            raise RuntimeError('The earlier destination ZIP changed. Stopped before replacing it.')
+        layout.rename_noreplace(archive, kept)
+        sort._sync_directory(kept.parent)
+        sort._sync_directory(archive.parent)
+    inventory, _, stamp = backup.inspect_zip(kept, retained=True)
+    if (inventory[backup.MANIFEST] != earlier['manifest']
+            or sort.file_checksum(kept).hex() != earlier['sha256'] or backup._stamp(kept) != stamp):
+        raise RuntimeError('The retained destination ZIP did not verify.')
+    return kept, stamp
 
 
 def _publish(root, folder, files):
     return backup.publish(root, folder.parent.name, folder.name,
-                          {n:(folder/n, digest) for n,digest in files.items()})
+                          {n:(folder/n, digest) for n,digest in files.items()}, require_match=True)
 
 
 def _scan(root, old, new, *, apply):
@@ -170,14 +243,19 @@ def _scan(root, old, new, *, apply):
         if duplicate:
             for name in files:
                 layout.regular(target/name)
+        info = albums[folder.name] = dict(files=files, duplicate=duplicate)
         for item in (folder, target):
             archive = root/'Library'/item.parent.name/(item.name+'.zip')
             if os.path.lexists(archive):
-                _checked(archive, files)
-            else:
-                size += sum((folder/name).stat().st_size for name in files)
-                members += len(files) + 1
-        albums[folder.name] = dict(files=files, duplicate=duplicate)
+                if item == folder:
+                    _checked(archive, files)
+                    continue
+                earlier = _destination_history(root, archive, folder, files)
+                if not earlier:
+                    continue
+                info['earlier'] = earlier
+            size += sum((folder/name).stat().st_size for name in files)
+            members += len(files) + 1
     if members:
         backup.require_space(root, size, members)
     data = dict(library=str(old.parent), old=old.name, new=new.name, albums=albums, done=False)
@@ -211,6 +289,8 @@ def _resume(root, path, data):
         ident, stamp = _checked(retained if saved else previous, files, retained=saved)
         if ident != info['previous']:
             raise RuntimeError('The previous album backup changed.')
+        if 'earlier' in info:
+            earlier_path, earlier_stamp = _preserve_destination(root, current, info['earlier'])
         if os.path.lexists(current):
             _checked(current, files)
         if os.path.lexists(source) and not info['duplicate']:
@@ -225,6 +305,8 @@ def _resume(root, path, data):
         manifest, current_stamp = _checked(current, files)
         if manifest != entries[backup.MANIFEST] or sort.file_checksum(current).hex() != checksum:
             raise RuntimeError('The new backup did not verify.')
+        if 'earlier' in info and backup._stamp(earlier_path) != earlier_stamp:
+            raise RuntimeError('Retained destination ZIP changed during artist folder repair.')
         info.update(current=checksum, manifest=manifest)
         sort._atomic_json(path, data)
         if not saved:

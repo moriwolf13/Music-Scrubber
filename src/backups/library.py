@@ -144,7 +144,7 @@ def _check_files(files):
                 meter.done()
 
 
-def publish(root, artist, album, files, *, existing_only=False, grouped_copies=None):
+def publish(root, artist, album, files, *, existing_only=False, grouped_copies=None, require_match=False):
     import archive
     if Path(root) != Path(archive.backup_folder) or Path(root).name != '.backups':
         raise ValueError('Library ZIPs must stay in the configured .backups folder.')
@@ -171,6 +171,8 @@ def publish(root, artist, album, files, *, existing_only=False, grouped_copies=N
     kept = None
     if os.path.lexists(path):
         old, compressed, before = inspect_zip(path)
+        if require_match and old != expected:
+            raise RuntimeError(f'Unexpected ZIP during artist folder repair. Kept {path}')
         if grouped_copies and old != expected:
             prior = {k:v for k,v in old.items() if k != MANIFEST}
             if prior != {**hashes, **grouped_copies} or hashes.keys() & grouped_copies.keys():
