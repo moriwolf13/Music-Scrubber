@@ -127,9 +127,11 @@ def queue():
             ready, problem = desk.apply_queue_state(issue)
             waiting = details.get('kind') == 'provider_unavailable' and not archived and not ready
             issue_id = desk.review_revision([folder, sorted(paths)])
-            event_id = mixie_events.album_key(dict(album=issue['album'], tracks=[
-                {'path': desk.ROOT/'.staging'/relative} for relative in paths]))
-            result.append(dict(id=issue_id, event_id=event_id, revision=desk.review_revision(issue), name=issue['album'],
+            album = dict(album=issue['album'], tracks=[
+                {'path': desk.ROOT/'.staging'/relative} for relative in paths])
+            event_id = mixie_events.album_key(album)
+            result.append(dict(id=issue_id, event_id=event_id, revision=desk.review_revision(issue),
+                               name=mixie_events.display_album(album),
                                count=len(paths), choices=len(missing), ready=bool(ready and not missing and not archived),
                                blocked=problem, provider_waiting=waiting,
                                backup=archived, cleanup=details.get('phase') == 'source_cleanup', folder=folder, tracks=paths, reason=issue.get('reason') or '',

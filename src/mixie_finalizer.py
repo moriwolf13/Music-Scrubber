@@ -688,7 +688,7 @@ def _check_retained_source(source, *, stage_only=False):
     _check_source_item(Path(source['stage']), source['stage_hashes'], kind='directory')
 
 
-def _cleanup_items(txn, quarantined):
+def _cleanup_items(txn, quarantined, *, working=None):
     items, names = [], {'inbox': set(), 'stage': set()}
     for source in txn['sources']:
         _check_source_record(source)
@@ -703,6 +703,11 @@ def _cleanup_items(txn, quarantined):
             names[category].add(leaf)
             items.append((Path(source[path_field]), quarantined / category / leaf,
                           source[expected_field], kind))
+    if working is not None:
+        names['working'] = working.finished
+        for leaf in sorted(working.finished):
+            items.append((working.view / leaf, quarantined / 'working' / leaf,
+                          {leaf: working.plan['payload_hashes'][leaf]}, 'file'))
     _check_quarantine(quarantined, names)
     return items
 
@@ -769,13 +774,20 @@ def _resume_transaction(state, *, allow_source_cleanup=False):
     if txn.get('scope') == 'album_folders':
         from ingest.album_cleanup import resume
         return resume(state)
-    if 'scope' in txn:
+    working = None
+    if txn.get('scope') == 'loose_files':
+        from ingest import loose_cleanup
+        working = loose_cleanup.resume_view(state)
+    elif 'scope' in txn:
         raise RuntimeError('Unknown cleanup scope.')
     _validate_archives(txn)
     _check_cleanup_claims(txn)
     quarantined = _quarantine_root(txn['id'])
-    items = _cleanup_items(txn, quarantined)
-    _purge_items(state, quarantined, items)
+    items = _cleanup_items(txn, quarantined, working=working)
+    categories = ('inbox', 'stage', 'working') if working else ('inbox', 'stage')
+    _purge_items(state, quarantined, items, categories=categories)
+    if working:
+        loose_cleanup.finish(working, txn['albums'])
     fields = ('id', 'sources', 'albums') if txn.get('albums') else ('id', 'originals', 'library', 'receipt', 'sources')
     state['completed'][txn['id']] = {key: deepcopy(txn[key]) for key in fields}
     if txn.get('stage_only'):
@@ -1237,23 +1249,29 @@ def _recover_verified_albums(service, albums, records):
     return result
 
 
-def _cleanup_sources(sources, rows, *, allow_source_cleanup):
+def _cleanup_id(sources, rows):
+    return hashlib.sha256(json.dumps({'sources': sources, 'albums': rows},
+                    sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
+def _cleanup_sources(sources, rows, *, allow_source_cleanup, loose_files=False):
     if not allow_source_cleanup:
         return
     sources = sorted(sources, key=lambda source: (source['source_name'], source['name']))
     state = _state()
     if state['active'] is not None:
         raise RuntimeError('Previous cleanup transaction has not recovered.')
-    identity = hashlib.sha256(json.dumps({'sources': sources, 'albums': rows},
-                    sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+    identity = _cleanup_id(sources, rows)
     transaction = {'id': identity, 'phase': 'prepared', 'sources': sources, 'albums': rows}
+    if loose_files:
+        transaction['scope'] = 'loose_files'
     stage_only = {s['name'] for s in sources if not os.path.lexists(s['source'])}
     stage_only.update(name for row in rows for name, ref in row['originals'].get('deliveries', {}).items()
                       if ref.get('unavailable') == 'inbox_absent')
     if stage_only:
         transaction['stage_only'] = sorted(stage_only)
     _check_cleanup_claims(transaction)
-    _validate_archives(transaction, prepare_revisions=True)
+    _validate_archives(transaction, prepare_revisions=not loose_files)
     for source in sources:
         _check_retained_source(source, stage_only=source['name'] in stage_only)
     state['active'] = transaction

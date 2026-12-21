@@ -25,6 +25,8 @@ For a standalone track with a blank, `Unknown`, or `Unknown Album` tag, MIXIE ch
 
 If AcoustID or MusicBrainz drops out, MIXIE finishes the other albums and retries the interrupted checks once. Albums still waiting for a service stay in staging. You can see them in **Review → Awaiting provider** and try again with the next scan.
 
+Loose songs placed directly in Inbox can share the `Unsorted` staging folder. When MIXIE can trace each song to a separate file, it clears verified downloads and their staging copies after checking the Library files and ZIPs. Songs still waiting for review or a provider stay put. To finish an earlier batch offline, open **Workstation → Finish verified backups and cleanup**. This checks all pending verified imports without starting a new scan.
+
 To stage downloads offline, run `.venv/bin/python mixie.py --stage-only`. To see which albums are waiting for review or verification, run `.venv/bin/python mixie.py --queue-status`.
 
 ## Review an album

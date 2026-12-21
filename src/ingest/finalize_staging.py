@@ -5,7 +5,7 @@ import os
 import subprocess
 
 import constants
-from ingest import album_cleanup
+from ingest import album_cleanup, loose_cleanup
 import mixie_staging as staging
 import sort
 
@@ -177,6 +177,7 @@ def finish(service, albums, records, plans, batch, allow_cleanup, progress, *, s
                     staging.retire(component.values())
                 continue
             members = [album for (name, _), album in albums.items() if name in names]
+            errors_before = len(errors)
             rows = _receipts(state, component)
             archived = {row['fingerprint'] for row in rows}
             sources = {s['name']: s for row in rows for s in row['sources']}
@@ -190,15 +191,19 @@ def finish(service, albums, records, plans, batch, allow_cleanup, progress, *, s
                     plan = component[issue['import_name']]
                     import mixie_events
                     import mixie_progress
-                    mixie_events.emit('backup_album', album=plan['album'], scope='Album backup')
-                    with mixie_progress.task(plan['album'],'Album backup'):
+                    label = plan['album']
+                    if plan.get('unfiled') and len(issue['tracks']) == 1:
+                        label = final._relative_output(entry)[1]
+                        issue = {**issue, 'album': label}
+                    mixie_events.emit('backup_album', album=label, scope='Album backup')
+                    with mixie_progress.task(label, 'Album backup'):
                         claims = claims_for(plan, issue['tracks'])
                         for source, paths in claims.items():
                             if source not in sources:
                                 sources[source] = final._complete_source(source, paths, allow_partial=True)
                         _check_copies(plan, issue['tracks'], sources)
                         if progress:
-                            progress('Verifying library backup for ' + plan['album'])
+                            progress('Verifying library backup for ' + label)
                         row, created = final._archive_album(service, issue, fingerprint, entry,
                             [sources[n] for n in claims], claims, batch=batch, delivery_artist=plan['artist'])
                     archived.add(fingerprint)
@@ -218,6 +223,14 @@ def finish(service, albums, records, plans, batch, allow_cleanup, progress, *, s
                     n + '/' + path for path in s['stage_hashes'] if Path(path).suffix.lower() in constants.music_file_types}
                     for n, s in sources.items()):
                 if allow_cleanup:
+                    loose = len(errors) == errors_before and loose_cleanup.select(service, component, rows, records)
+                    if loose:
+                        final._cleanup_sources([row['sources'][0] for row in rows], rows,
+                                               allow_source_cleanup=True, loose_files=True)
+                        if progress:
+                            progress(f"Cleared {len(loose.finished)} verified loose file(s). "
+                                     f"Kept {len(loose.remaining['tracks'])} unresolved file(s).")
+                        continue
                     selection = album_cleanup.select(component, rows)
                     if selection:
                         album_cleanup.clean(selection, rows, apply=True, progress=progress)
@@ -233,8 +246,11 @@ def finish(service, albums, records, plans, batch, allow_cleanup, progress, *, s
                                 if row['import_name'] == name:
                                     final._validate_archives(row, batch=batch)
                             staging.park(plan)
-                labels = ', '.join(sorted(s['source_name'] for s in sources.values()))
-                errors.append(CleanupNotice(f"{labels} ({len(names)} album folders): {final.SHARED_UNRESOLVED}", names))
+                if len(sources) > 3:
+                    labels = f"{min(names)} ({len(sources)} verified downloads)"
+                else:
+                    labels = ', '.join(sorted(s['source_name'] for s in sources.values()))
+                errors.append(CleanupNotice(f"{labels}: {final.SHARED_UNRESOLVED}", names))
                 continue
             if allow_cleanup:
                 for plan in component.values():

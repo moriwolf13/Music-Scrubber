@@ -402,7 +402,9 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
         # originals. Decide once which bytes to publish and which to file as extras.
         album_source = service.album_asset_root(album, matched=plan["matched"])
         if album_source is None:
-            service.print("Shared import extras require album assignment.")
+            if any(Path(path).suffix.lower() not in constants.music_file_types
+                   for path in source_manifest.get('payload_hashes', {})):
+                service.print("Shared import extras require album assignment.")
             supplied_assets = []
         else:
             supplied_assets = sort.scan_import_assets(album_source)

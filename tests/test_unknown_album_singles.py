@@ -2,13 +2,18 @@
 from pathlib import Path
 import os
 import subprocess
+import sys
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from mutagen.flac import FLAC, Picture
 
 import lookup
 import mixie
 import mixie_events
+import mixie_finalizer as final
+import mixie_staging as staging
+from ingest import loose_cleanup
 import sort
 import tag
 from test_recording_tag_corrections import recording
@@ -147,6 +152,149 @@ class UnknownAlbumSingles(StagedFixture):
         self.assertFalse(mixie.load_review_queue(), self.log.getvalue())
         self.assertTrue((self.library / 'Band/Opening (Single)').is_dir())
 
+    def mixed_batch(self):
+        self.loose('Ready', filename='a.flac')
+        self.loose('Waiting', filename='b.flac')
+        search = mixie._nominate_named_album_releases
+        calls = []
+
+        def lookup_album(title, artist, audits):
+            calls.append(title)
+            if title == 'Waiting' or calls.count(title) > 1:
+                raise HTTPError('offline', 503, 'Unavailable', {}, None)
+            return search(title, artist, audits)
+
+        with patch.object(mixie, '_nominate_named_album_releases', side_effect=lookup_album):
+            self.ingest()
+        self.assertCountEqual(['Ready', 'Waiting', 'Waiting'], calls, self.log.getvalue())
+
+    def retained_batch(self):
+        # Recreate a previous release's verified but unpurged shared view.
+        with patch.object(loose_cleanup, 'select', return_value=None):
+            self.mixed_batch()
+        self.assertEqual(2, len(list(self.inbox.iterdir())))
+        self.assertEqual(2, len(list(self.stage.rglob('*.flac'))))
+        row, = final._state()['finalized'].values()
+        return row
+
+    def check_waiting(self):
+        self.assertEqual(['b.flac'], [p.name for p in self.inbox.iterdir()], self.log.getvalue())
+        self.assertEqual(['b.flac'], [p.name for p in self.stage.rglob('*.flac')])
+        issue, = mixie.load_review_queue()
+        self.assertEqual('provider_unavailable', issue['details']['kind'])
+        self.assertEqual(['Unsorted/b.flac'], issue['tracks'])
+        self.assertEqual(mixie.review_fingerprint(issue), issue['source_fingerprint'])
+        self.assertEqual(issue['source_fingerprint'], issue['details']['source_fingerprint'])
+        self.assertEqual(1, len(list(self.library.rglob('*.flac'))))
+        self.assertTrue((self.backup/'Library/Band/Ready (Single).zip').is_file())
+        self.assertIsNone(final._state()['active'])
+
+    def test_verified_loose_track_clears_while_provider_waits_then_only_retries_sibling(self):
+        events = []
+        with mixie_events.observe(events.append):
+            self.mixed_batch()
+        self.check_waiting()
+        summary, = [e for e in events if e['type'] == 'run_summary']
+        self.assertEqual((1, 0, 1, 0), tuple(summary[k] for k in
+                         ('purged', 'awaiting_cleanup', 'provider_waiting', 'errors')))
+        self.assertNotIn('Shared import extras require', self.log.getvalue())
+        self.assertNotIn('Scanning: Unknown Album', self.log.getvalue())
+        self.assertIn('Ready (Single)', [e['album'] for e in events if e['type'] == 'backup_album'])
+        search = mixie._nominate_named_album_releases
+        with patch.object(mixie, '_nominate_named_album_releases', wraps=search) as retried:
+            self.ingest()
+        self.assertEqual(['Waiting'], [c.args[0] for c in retried.call_args_list])
+        self.assertFalse(mixie.load_review_queue(), self.log.getvalue())
+        self.assertFalse(list(self.inbox.iterdir()))
+        self.assertFalse(list(self.stage.rglob('*.flac')))
+        self.assertEqual(2, len(list(self.library.rglob('*.flac'))))
+        self.assertEqual(2, len(list(self.backup.rglob('*.zip'))))
+
+    def test_finish_previous_loose_batch_offline_without_reimport_or_new_backup(self):
+        row = self.retained_batch()
+        before = sort.file_manifest(self.library)
+        saved = Path(row['library']['path']).stat().st_mtime_ns
+        with patch.object(mixie, 'preview_album', side_effect=AssertionError('unexpected scan')), \
+             patch.object(sys, 'argv', ['mixie.py', '--finalize-verified', '--allow-source-cleanup']):
+            mixie.main()
+            mixie.main()
+        self.check_waiting()
+        self.assertEqual(before, sort.file_manifest(self.library))
+        self.assertEqual(saved, Path(row['library']['path']).stat().st_mtime_ns)
+        self.assertEqual(row, final._state()['finalized'][row['fingerprint']])
+
+    def test_loose_cleanup_requires_authorization_and_preserves_review_choices(self):
+        self.retained_batch()
+        mixie.finalize_verified_imports()
+        self.assertTrue((self.inbox/'a.flac').is_file())
+        issue, = mixie.load_review_queue()
+        issue['manual_fields'] = {'title': 'My decision'}
+        mixie.save_review_queue([issue])
+        mixie.finalize_verified_imports(allow_source_cleanup=True)
+        self.assertTrue((self.inbox/'a.flac').is_file())
+        self.assertEqual(issue['manual_fields'], mixie.load_review_queue()[0]['manual_fields'])
+
+    def test_finish_backlog_keeps_unresolved_song_and_retires_only_newly_backed_up_track(self):
+        with patch.object(final, '_write_zip', side_effect=OSError('disk full')):
+            self.mixed_batch()
+        self.assertEqual(2, len(list(self.inbox.iterdir())))
+        self.assertTrue(any(mixie._archive_pending(q) for q in mixie.load_review_queue()))
+        self.assertEqual((1, []), mixie.finalize_verified_imports(allow_source_cleanup=True))
+        self.check_waiting()
+
+    def test_manual_review_survives_independent_cleanup(self):
+        self.loose('Ready', filename='a.flac')
+        self.loose('Overture', filename='part.flac', position='1/8')
+        self.ingest()
+        self.assertEqual(['part.flac'], [p.name for p in self.inbox.iterdir()], self.log.getvalue())
+        issue, = mixie.load_review_queue()
+        self.assertEqual('needs_review', issue['status'])
+        self.assertEqual(mixie.review_fingerprint(issue), issue['source_fingerprint'])
+        self.assertTrue((self.stage/'Unsorted/part.flac').is_file())
+        self.assertEqual(1, len(list(self.library.rglob('*.flac'))))
+
+    def test_loose_cleanup_checks_every_copy_before_moving(self):
+        row = self.retained_batch()
+        for path in (self.inbox/'a.flac', Path(row['sources'][0]['stage'])/'a.flac',
+                     self.stage/'Unsorted/a.flac', self.stage/'Unsorted/b.flac',
+                     next(self.library.rglob('*.flac')), Path(row['library']['path'])):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                # Trailing data alone can leave all ZIP members intact.
+                path.write_bytes(b'corrupt' if path.suffix == '.zip' else original + b'changed')
+                _, problems = mixie.finalize_verified_imports(allow_source_cleanup=True)
+                self.assertTrue(problems)
+                self.assertIsNone(final._state()['active'])
+                self.assertEqual(2, len(list(self.inbox.iterdir())))
+                self.assertEqual(2, len(list(self.stage.rglob('*.flac'))))
+                path.write_bytes(original)
+
+    def test_loose_cleanup_resumes_from_quarantine_and_interrupted_index_update(self):
+        row = self.retained_batch()
+        rename = os.rename
+        def interrupt(source, target):
+            rename(source, target)
+            if Path(target).parent.name == 'working':
+                raise OSError('power lost')
+
+        with patch.object(os, 'rename', side_effect=interrupt):
+            _, problems = mixie.finalize_verified_imports(allow_source_cleanup=True)
+        self.assertTrue(problems)
+        self.assertEqual('prepared', final._state()['active']['phase'])
+        self.assertFalse(final.resume_cleanup())
+        path = Path(row['library']['path'])
+        data = path.read_bytes()
+        path.write_bytes(b'damaged')
+        with self.assertRaises(final.FINALIZATION_ERRORS):
+            final.resume_cleanup(allow_source_cleanup=True)
+        path.write_bytes(data)
+        with patch.object(staging, '_save', side_effect=OSError('interrupted index')), \
+             self.assertRaisesRegex(OSError, 'interrupted index'):
+            final.resume_cleanup(allow_source_cleanup=True)
+        self.assertEqual('purging', final._state()['active']['phase'])
+        self.assertTrue(final.resume_cleanup(allow_source_cleanup=True))
+        self.check_waiting()
+
     def test_workstation_displays_the_single_only_after_verification(self):
         try:
             from PySide6.QtWidgets import QApplication
@@ -167,7 +315,7 @@ class UnknownAlbumSingles(StagedFixture):
             if event['type'] == 'tag_changes':
                 node, = window.ingest.albums.values()
                 observed[event['status']] = node.text(0)
-        self.assertEqual('Unknown Album', observed['proposed'])
+        self.assertEqual('Opening', observed['proposed'])
         self.assertEqual('Opening (Single)', observed['library_verified'])
 
     def test_two_untagged_songs_supplied_as_one_album_stay_together(self):

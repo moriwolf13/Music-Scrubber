@@ -50,6 +50,15 @@ def _tag(row, field):
     return str(value) if value else ''
 
 
+def display_album(album, resolved=None):
+    """Name a loose track without changing its source tags or review identity."""
+    name = str(album.get('album') or 'Unknown album')
+    rows = album.get('tracks') or []
+    if len(rows) == 1 and name.strip().casefold() in ('', 'unknown album', 'unknown'):
+        return resolved or _tag(rows[0], 'title') or Path(rows[0].get('path') or '').stem or name
+    return name
+
+
 def album_snapshot(album):
     """A copy of the local metadata, not online proof of any of these tags."""
     rows = album.get('tracks') or []
@@ -67,7 +76,7 @@ def album_snapshot(album):
         summary[field] = (all_values[0] if len(unique) == 1 else '[mixed]' if unique else '')
     if summary['album'] in ('', '[mixed]'):
         summary['album'] = str(album.get('album') or summary['album'])
-    return {'album_id': album_key(album), 'album': str(album.get('album') or 'Unknown album'),
+    return {'album_id': album_key(album), 'album': display_album(album),
             'tags': summary, 'tracks': tracks, 'track_count': len(tracks)}
 
 
