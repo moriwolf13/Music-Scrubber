@@ -298,6 +298,142 @@ class ArtistFolders(StagedFixture):
         with self.assertRaises(ValueError):
             folders.choose(self.library,'New Name')
 
+    def test_features_file_with_lead_without_splitting_band_names_or_compilations(self):
+        lead = self.library/'Lead'
+        lead.mkdir()
+        for label in ('LEAD feat. Guest', 'Lead FEAT Guest', 'lead ft. A & B',
+                      'Lead (featuring Guest)', 'Lead [Ft. Guest]', 'Lead feat. A feat. B'):
+            self.assertEqual(lead, sort.filing_directory(self.library, label), label)
+        for name in ('Earth, Wind & Fire', 'Simon & Garfunkel', 'Jill and Jack', 'Duo x Duo',
+                     'Feature', 'Various Artists feat. Band', 'The Features'):
+            self.assertEqual(self.library/name, folders.choose(self.library, name))
+        self.assertEqual(lead/'Song feat. Guest', sort.filing_directory(lead, 'Song feat. Guest'))
+        self.assertEqual(self.library/'Earth, Wind & Fire', folders.choose(self.library, 'Earth, Wind & Fire feat. Guest'))
+
+    def test_group_thirty_credits_offline_and_remember_only_whole_artist_names(self):
+        credits = ['mobiius', 'mobiius & Auxthentic', 'Circuit Preacher x mobiius',
+                   'Kerala, mobiius, Taylor Tuke', 'Lucille Croft, mobiius', 'mobiius and Auxthentic',
+                   'mobiius, Urbanstep, PR1ME', 'Guest × MOBIIUS', 'mobiius feat. Band',
+                   'Other (featuring mobiius)'] + [f'mobiius x Guest {i}' for i in range(20)]
+        for i, name in enumerate(credits):
+            self.album(self.library/name, f'Song {i} (Single)', f'track {i}'.encode())
+        other = self.album(self.library/'Notmobiius x Musician')
+        unrelated = self.album(self.library/'Lead feat. Guest')
+        args = ['--artist-folders', '--group', 'Mobiius', 'Conquer Divide', 'Halestorm']
+        before = sort.file_manifest(self.library)
+        self.assertEqual(0, rt.cli(args))
+        self.assertEqual(before, sort.file_manifest(self.library))
+        self.assertEqual([], folders.group_settings(self.library))
+        self.assertFalse(list(self.backup.rglob('*.zip')))
+        with patch.object(mixie, 'preview_album', side_effect=AssertionError('unnecessary rescan')):
+            self.assertEqual(0, rt.cli(args + ['--apply']))
+        target = self.library/'Mobiius'
+        self.assertEqual(30, len(list(target.iterdir())))
+        for i, name in enumerate(credits):
+            folder = f'Song {i} (Single)'
+            self.assertFalse((self.library/name).exists())
+            self.assertEqual(f'track {i}'.encode(), (target/folder/'song.flac').read_bytes())
+            self.assertEqual(target/folder, moves.live_folder(self.library/name/folder))
+            moves._checked(self.backup/'Library/Mobiius'/(folder+'.zip'), sort.file_manifest(target/folder))
+        self.assertTrue(other.exists() and unrelated.exists())
+        for name in ('mobiius + New Artist', 'Another x mobiius', 'A, MOBIIUS & B', 'mobiius with Someone'):
+            self.assertEqual(target, folders.choose(self.library, name))
+        for name in ('Mobiius II', 'NotMobiius', 'Other feat. Mobiius II', 'A & B', 'Mobiius Project, B'):
+            self.assertNotEqual(target, folders.choose(self.library, name))
+        self.assertEqual(self.library/'Conquer Divide', folders.choose(self.library, 'Conquer Divide & Guest'))
+        self.assertEqual(self.library/'Halestorm', folders.choose(self.library, 'Guest x Halestorm'))
+        self.assertEqual(self.inbox/'Guest x Halestorm', folders.choose(self.inbox, 'Guest x Halestorm'))
+        self.assertEqual(0, rt.cli(args + ['--apply']))
+        self.assertEqual(30, len(list((self.backup/backup.RETAINED).rglob('*.zip'))))
+
+    def test_verified_collaboration_move_preserves_tags_history_and_quick_check(self):
+        self.ingest_artist('Guest x Lead')
+        original = self.library/'Guest x Lead'
+        before = sort.file_manifest(original)
+        receipts = final._state()
+        self.assertEqual(0, rt.cli(['--artist-folders','--group','Lead','--apply']))
+        self.assertEqual(before, sort.file_manifest(self.library/'Lead'))
+        self.assertEqual(receipts, final._state())
+        self.assertFalse(original.exists())
+        for row in receipts['finalized'].values():
+            final._validate_archives(row)
+            self.assertTrue(final.is_album_finalized(mixie, row, expected_fingerprint=row['fingerprint']))
+        self.assertEqual(1, report.quick_check()['unchanged'])
+        layout.audit(final._root(), deep=True)
+        for track in (self.library/'Lead').rglob('*.flac'):
+            self.assertEqual(['Guest x Lead'], File(track)['artist'])
+            self.assertEqual(['Guest x Lead'], File(track)['albumartist'])
+
+    def test_competing_collaborations_block_before_first_move_and_never_save_preference(self):
+        self.album(self.library/'Artist and Alpha', payload=b'first')
+        self.album(self.library/'Artist & Beta', payload=b'second')
+        before = sort.file_manifest(self.library)
+        for flags in ([], ['--apply']):
+            with self.assertRaisesRegex(ValueError, 'Conflicting albums'):
+                rt.cli(['--artist-folders','--group','Artist',*flags])
+            self.assertEqual(before, sort.file_manifest(self.library))
+            self.assertFalse(list(self.backup.rglob('*.zip')))
+            self.assertEqual([], folders.group_settings(self.library))
+
+    def test_two_missing_lead_folders_do_not_create_case_variants_or_duplicate_albums(self):
+        for artist in ('Band feat. One', 'band ft. Two'):
+            self.album(self.library/artist)
+        self.assertEqual(0, rt.cli(['--artist-folders','--apply']))
+        self.assertEqual(['Band'], [p.name for p in self.library.iterdir()])
+        self.assertEqual(1, len(list(self.library.rglob('*.flac'))))
+        self.assertEqual(1, len(list((self.backup/'Library').rglob('*.zip'))))
+        self.assertEqual(2, len(list((self.backup/backup.RETAINED).rglob('*.zip'))))
+
+    def test_alias_and_group_preferences_survive_each_other(self):
+        kept = self.library/'Stage Name'
+        kept.mkdir()
+        folders.link('Another Name', kept.name, apply=True)
+        rt.cli(['--artist-folders','--group','Lead','--apply'])
+        folders.link('Third Name', kept.name, apply=True)
+        self.assertEqual(kept, folders.choose(self.library, 'Another Name'))
+        self.assertEqual(kept, folders.choose(self.library, 'Third Name'))
+        self.assertEqual(self.library/'Lead', folders.choose(self.library, 'Guest & Lead'))
+        self.assertEqual(self.library/'Lead', folders.choose(self.library, 'Guest', single_credit='Guest feat. Lead'))
+        self.assertEqual(self.new, folders.choose(self.library, 'Various Artists', single_credit='Guest feat. Lead'))
+
+    def test_older_feature_move_then_new_casing_keeps_import_proof(self):
+        with patch.object(folders, 'credit_owner', side_effect=lambda name, groups=(): name):
+            self.ingest_artist('lead feat. Guest')
+        self.assertTrue((self.library/'lead feat. Guest').is_dir())
+        rt.cli(['--artist-folders', '--apply'])
+        self.assertTrue((self.library/'lead').is_dir())
+        rt.cli(['--artist-folders', '--group', 'Lead', '--apply'])
+        row, = final._state()['finalized'].values()
+        final._validate_archives(row)
+        self.assertEqual(self.library/'Lead/Collection', moves.live_folder(self.library/'lead feat. Guest/Collection'))
+        self.assertEqual(1, report.quick_check()['unchanged'])
+
+    def test_interrupted_grouping_recovers_without_rescanning_or_losing_credits(self):
+        for artist in ('Main x A', 'Main & B'):
+            self.album(self.library/artist, artist)
+        publish = moves._publish
+        def stop(root, folder, files):
+            if folder.parent.name == 'Main':
+                raise OSError('interrupted publication')
+            return publish(root, folder, files)
+        args = ['--artist-folders', '--group', 'Main', '--apply']
+        with patch.object(moves, '_publish', side_effect=stop), self.assertRaisesRegex(OSError, 'interrupted'):
+            rt.cli(args)
+        with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+            moves.require_ready()
+        self.assertEqual(0, rt.cli(args))
+        moves.require_ready()
+        self.assertEqual({'Main & B', 'Main x A'}, {p.name for p in (self.library/'Main').iterdir()})
+        self.assertEqual(2, len(list((self.backup/'Library/Main').glob('*.zip'))))
+
+    def test_unsafe_group_requests_do_not_move_music(self):
+        self.album(self.library/'Lead ft. Guest')
+        for args in ([], ['../Lead'], ['Various Artists'], ['Lead feat. Other'], ['Lead', 'LEAD'], ['--typo']):
+            with self.assertRaises(ValueError):
+                rt.cli(['--artist-folders', '--group', *args, '--apply'])
+        self.assertTrue((self.library/'Lead ft. Guest').exists())
+        self.assertEqual([], folders.group_settings(self.library))
+
     def test_artist_spelling_is_distinct_from_album_title_and_unrelated_accents(self):
         kept = self.library/'Mötley Crüe'
         kept.mkdir()

@@ -114,6 +114,27 @@ class UnknownAlbumSingles(StagedFixture):
         self.assertTrue(mixie.load_review_queue(), self.log.getvalue())
         self.assertFalse(list(self.library.rglob('*.flac')))
 
+    def test_singles_share_the_selected_artist_folder_without_rewriting_performers(self):
+        from ingest import artist_folders
+        artist_folders.group_settings(self.library, ['Lead'], apply=True)
+        credits = ['lead x A', 'B, Lead, C', 'D feat. lead', 'Lead and E', 'F & Lead']
+        for i, credit in enumerate(credits):
+            path = self.loose(f'Song {i}', filename=f'track-{i}.flac')
+            track = FLAC(path)
+            track['artist'] = credit
+            track.save()
+        self.ingest()
+        self.assertFalse(mixie.load_review_queue(), self.log.getvalue()[-1600:])
+        self.assertEqual(['Lead'], [p.name for p in self.library.iterdir()])
+        for i, credit in enumerate(credits):
+            album = f'Song {i} (Single)'
+            path, = (self.library/'Lead'/album).glob('*.flac')
+            self.assertEqual([credit], FLAC(path)['artist'])
+            self.assertEqual([album], FLAC(path)['album'])
+            self.assertTrue((self.backup/'Library/Lead'/(album+'.zip')).is_file())
+        self.assertFalse(list(self.inbox.iterdir()))
+        self.assertFalse(list(self.stage.rglob('*.flac')))
+
     def test_named_parent_is_preserved(self):
         self.loose('Opening', 'An Actual Album', position='1/8')
         self.ingest()

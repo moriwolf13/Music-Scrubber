@@ -584,16 +584,21 @@ def prepare_or_publish(service, plan, album, commit=False, auto=False, *, same_b
         from ingest import artist_folders
         from mixie_versions import credit_key
         label_artist = verified_tracks[0]['album_artist']
+        single_credit = (verified_tracks[0]['artist'] if len(verified_tracks) == 1 and not plan.get('partial')
+                         and verified_tracks[0]['album'].casefold().endswith(' (single)') else None)
         identity = plan.get('folder_identity')
-        if identity and credit_key(label_artist) not in {credit_key(identity['name']), credit_key(identity['credit'])}:
-            identity = None
+        if identity:
+            owner = artist_folders.filing_credit(sort.music_library_folder, label_artist, single_credit=single_credit)
+            if (credit_key(label_artist) not in {credit_key(identity['name']), credit_key(identity['credit'])}
+                    or credit_key(owner) != credit_key(sort.safe_path_part(label_artist))):
+                identity = None
         parent = artist_folders.choose(sort.music_library_folder, label_artist,
             identity=identity, entries=service._verified_imports().values() if identity else (),
-            manifest=source_manifest, album=verified_tracks[0]['album'])
+            manifest=source_manifest, album=verified_tracks[0]['album'], single_credit=single_credit)
         for row in verified_tracks + verified_assets:
             row['folder_artist'] = parent.name
         if parent.name != sort.safe_path_part(label_artist):
-            service.print(f'Using existing artist folder {parent.name} for {label_artist}.')
+            service.print(f'Using artist folder {parent.name} for {label_artist}.')
         base_label = sort.filing_directory(parent,verified_tracks[0]["album"]).name
         import ingest.ownership as ownership
         edition = ownership.edition_info(plan,album) if auto else None

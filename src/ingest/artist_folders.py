@@ -3,6 +3,7 @@ from collections import defaultdict
 import hashlib
 import os
 from pathlib import Path
+import re
 import unicodedata
 
 import mixie_archive_layout as layout
@@ -10,6 +11,11 @@ from mixie_versions import compilation_credit, credit_key, preferred_credit
 import sort
 
 COMPILATION = 'Various Artists'
+
+# Explicit features name a lead. Joint credits may be a band's actual name
+# and need a library-specific choice before they can be split.
+_FEATURE = re.compile(r'(?:\s+|(?=[(\[]))[(\[]?\s*(?:featuring|feat|ft)(?:\.\s*|\s+)(?=\S)', re.I)
+_JOIN = re.compile(r'\s*[,;&×]\s*|\s+(?:and|with|x|\+|vs\.?)\s+', re.I)
 
 
 def _key(name):
@@ -26,11 +32,11 @@ def _links_path(root):
     return Path(sort.script_folder) / '.mixie_state' / 'artist-folders' / (key + '.json')
 
 
-def preferences(root):
+def _settings(root):
     path = _links_path(root)
     sort._safe_directory(path.parent, missing_ok=True)
     if not os.path.lexists(path):
-        return {}
+        return {}, []
     data = layout.read(path)
     links = data.get('links') if isinstance(data, dict) else None
     if (not isinstance(links, dict) or data.get('library') != str(root)
@@ -38,7 +44,73 @@ def preferences(root):
                    or COMPILATION in (compilation_credit(a), compilation_credit(b))
                    for a,b in links.items())):
         raise ValueError('Invalid artist folder preferences.')
-    return links
+    groups = data.get('groups', [])
+    if not isinstance(groups, list) or groups != checked_groups(groups, links):
+        raise ValueError('Invalid artist grouping preferences.')
+    return links, groups
+
+
+def preferences(root):
+    return _settings(root)[0]
+
+
+def checked_groups(groups, links):
+    result = {}
+    for name in groups:
+        if (not _valid(name) or compilation_credit(name) == COMPILATION or _FEATURE.search(name)
+                or _key(name) in links or name.startswith('--')):
+            raise ValueError(f'Choose a single valid artist folder name: {name}')
+        key = credit_key(name)
+        if key in result and result[key] != name:
+            raise ValueError('Choose one spelling per artist folder.')
+        result[key] = name
+    return list(result.values())
+
+
+def group_settings(root, requested=(), *, apply=False):
+    """Remember selected collaboration owners only for this Music Library."""
+    links, saved = _settings(root)
+    groups = checked_groups([*saved, *requested], links)
+    if apply and groups != saved:
+        path = _links_path(root)
+        sort._safe_directory(path.parent, create=True)
+        sort._atomic_json(path, dict(library=str(root), links=links, groups=groups))
+    return groups
+
+
+def credit_owner(name, groups=()):
+    """Use whole artist credits only. Never match substrings or album titles."""
+    lead, *features = _FEATURE.split(name)
+    lead = lead.strip().rstrip(',;').rstrip() if features else lead.strip()
+    if not lead or compilation_credit(lead) == COMPILATION:
+        return name
+    if groups:
+        parts = [lead, *(v.strip().rstrip(')]').strip() for v in features)]
+        # A configured full band name wins over any of its individual words.
+        owners = {credit_key(g): g for g in groups}
+        for part in parts:
+            if credit_key(part) in owners:
+                return owners[credit_key(part)]
+            for artist in _JOIN.split(part):
+                if credit_key(artist) in owners:
+                    return owners[credit_key(artist)]
+    return lead if features and _valid(lead) else name
+
+
+def filing_credit(root, label, *, single_credit=None):
+    name = sort.safe_path_part(compilation_credit(label))
+    links, groups = _settings(root)
+    if _key(name) in links:
+        return name
+    owner = credit_owner(name, groups)
+    if (single_credit and groups and owner not in groups and compilation_credit(name) != COMPILATION
+            and credit_key(name) == credit_key(credit_owner(single_credit))):
+        # A loose single can inherit just the lead in ALBUMARTIST even when
+        # ARTIST still contains the requested performer as a featured guest.
+        selected = credit_owner(single_credit, groups)
+        if selected in groups:
+            return selected
+    return owner
 
 
 def _unique(matches):
@@ -80,7 +152,9 @@ def link(source, destination, *, apply=False):
             or COMPILATION in (compilation_credit(source), compilation_credit(destination))
             or _key(source) == _key(destination)):
         raise ValueError('Choose two distinct artist folder names.')
-    links = preferences(root)
+    links, groups = _settings(root)
+    if _key(source) in {_key(g) for g in groups} or credit_owner(destination, groups) != destination:
+        raise ValueError('Artist folder link conflicts with an existing grouping.')
     if _key(destination) in links or _key(source) in {_key(v) for v in links.values()}:
         raise ValueError('Artist folder links cannot be chained.')
     existing = _unique(p for p in root.iterdir() if _key(p.name) in {_key(source), _key(destination)})
@@ -91,7 +165,7 @@ def link(source, destination, *, apply=False):
         path = _links_path(root)
         sort._safe_directory(path.parent, create=True)
         links[_key(source)] = existing.name
-        sort._atomic_json(path, dict(library=str(root), links=links))
+        sort._atomic_json(path, dict(library=str(root), links=links, groups=groups))
 
 
 def _catalog_folders(root, entries, identity, candidates):
@@ -173,9 +247,13 @@ def _original_artist(root, manifest, album, target):
     return parent
 
 
-def choose(root, label, *, identity=None, entries=(), manifest=None, album=None):
+def choose(root, label, *, identity=None, entries=(), manifest=None, album=None, single_credit=None):
     root = Path(root)
-    target = _named(root, label)
+    owner = filing_credit(root, label, single_credit=single_credit)
+    target = _named(root, owner)
+    if credit_key(owner) != credit_key(sort.safe_path_part(label)):
+        # A collaboration's ID and previous shared folder cannot claim the lead.
+        return target
     if compilation_credit(label) == COMPILATION:
         return target
     candidates = [target] if os.path.lexists(target) else []

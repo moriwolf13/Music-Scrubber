@@ -20,6 +20,26 @@ The check compares current files against earlier verification. It does not test 
 
 MIXIE keeps folder names separate from album and performer credits. A single MusicBrainz album artist can reuse a previous folder when an earlier import with that artist ID still verifies. On a library retest, MIXIE can also recognize the original album through its source files and staging transaction. Conflicting IDs or several possible folders stop automatic filing. A similar name alone is insufficient.
 
+### Group an artist's collaborations
+
+New imports with an explicit feature such as `Lead feat. Guest` use the lead artist's folder. The full performer credit stays on the song. MIXIE keeps joint names like `Earth, Wind & Fire` together by default.
+
+To collect a particular artist's joint credits under one folder, close MIXIE and run the preview from the launcher folder. Replace the example names with the folder names you want to use.
+
+```sh
+.venv/bin/python src/mixie_retest.py --artist-folders --group "Lead" "Another Artist"
+```
+
+The preview lists the affected albums and checks their backups offline. Check the proposed moves, especially for band names containing commas, `&`, `x` or `and`. If the destinations look right, apply the same selection.
+
+```sh
+.venv/bin/python src/mixie_retest.py --artist-folders --group "Lead" "Another Artist" --apply
+```
+
+This saves the choices for this library, including future imports. For example, `Lead & Guest`, `Guest x Lead` and `Guest, Lead, Third` all file under `Lead`. Matching uses whole names and ignores case. If several chosen artists share a credit, the first matching performer in the credit gets the album. A track guest on a multi-song album does not move the album. The command looks at artist folders, so a word in an album or track title alone never selects music to move.
+
+MIXIE moves whole albums with their artwork, verifies the ZIPs in the new location, and retains prior ZIPs for recovery. It preserves the audio, tags and existing import receipts. Two copies with the same destination must have identical files, including artwork. If they differ, the check stops before moving either copy. After an interruption, repeat the apply command to resume. This operation needs no full library retest.
+
 ### Correct an existing compilation folder
 
 New compilations use `Various Artists`. If the old spelling already exists, MIXIE keeps using it until you run the offline repair. Close MIXIE and preview the changes from the launcher folder.
@@ -34,7 +54,7 @@ The preview lists affected albums, including any identical copies. If a backup d
 .venv/bin/python src/mixie_retest.py --artist-folders --apply
 ```
 
-This corrects compilation capitalization on case-sensitive drives. It can also reconcile an established spelling when both artist folders exist. It leaves your chosen single artist folder in place. The repair checks only affected albums, keeps the original ZIPs in `.backups/Retained/`, verifies current ZIPs under `.backups/Library/`, and preserves the original import records. A duplicate album can be consolidated only when every filename and checksum matches, including artwork and extras. Different files or editions stop the repair. Audio files and tags stay unchanged.
+Without `--group`, the command checks compilation capitalization, established spellings, explicit featured credits and saved collaboration preferences. Case-only changes require a case-sensitive drive. The repair checks only affected albums, keeps the original ZIPs in `.backups/Retained/`, verifies current ZIPs under `.backups/Library/`, and preserves the original import records. A duplicate album can be consolidated only when every filename and checksum matches, including artwork and extras. Different files or editions stop the repair. Audio files and tags stay unchanged.
 
 The ZIP under the original artist spelling must match the live folder exactly. A ZIP under the new spelling might come from an earlier filename format, such as `01 - Title.flac` instead of `Title.flac`. MIXIE accepts renamed tracks only when each file matches one recording on the other side. It checks file hashes first, then all encoded audio frames for retagged FLAC or MP3 tracks. Artwork, extras and files with unchanged names must match exactly. MIXIE keeps the earlier destination ZIP intact in `.backups/Retained/` and verifies it before publishing the current ZIP.
 

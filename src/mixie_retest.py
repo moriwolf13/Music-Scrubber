@@ -716,17 +716,21 @@ def undo_interrupted(confirmation):
 def cli(args):
     import mixie_full_retest as full
     import mixie_progress as progress
-    repair = args[:1] == ['--artist-folders'] and args[1:] in ([], ['--apply'])
+    repair = args[:1] == ['--artist-folders']
     alias = args[:1] == ['--artist-alias'] and len(args) >= 3 and args[3:] in ([], ['--apply'])
     if repair or alias:
         from backups import artist_folders
         from ingest.artist_folders import link
-        apply = len(args) == (2 if repair else 4)
+        apply = args[-1] == '--apply' if repair else len(args) == 4
+        options = args[1:-1] if apply else args[1:]
+        if repair and options and (options[0] != '--group' or len(options) < 2):
+            raise ValueError('Use --artist-folders [--group "Artist" ...] [--apply].')
+        group = options[1:] if repair else []
         with _engine_lock(artist_recovery=repair), progress.task('Artist folders', 'Music Library'):
             if os.path.lexists(MARKER) or finalizer._state()['active'] is not None:
                 raise RuntimeError('Finish retest recovery and pending finalization before changing artist folders.')
             if repair:
-                artist_folders.repair(apply=apply)
+                artist_folders.repair(apply=apply, group=group)
             else:
                 link(args[1], args[2], apply=apply)
             if not apply:
@@ -772,7 +776,7 @@ def cli(args):
     if args == ['--undo-interrupted', 'UNDO INTERRUPTED RETEST']:
         undo_interrupted('UNDO INTERRUPTED RETEST')
         return 0
-    print('Use --check-library, --artist-folders [--apply], --artist-alias "Credit" "Folder" [--apply], '
+    print('Use --check-library, --artist-folders [--group "Artist" ...] [--apply], --artist-alias "Credit" "Folder" [--apply], '
           '--library-copies "Artist/Album" [--apply], --preview-full-library, '
           '--prepare-full-library "RESET FOR RETEST" or --retest-results.')
     print('Legacy recovery remains available with --restore-full-library "RESTORE PREVIOUS LIBRARY".')
