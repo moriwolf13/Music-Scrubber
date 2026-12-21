@@ -1240,6 +1240,8 @@ def _nominate_named_album_releases(album_name, album_artist, audits):
         except AssertionError:
             raise
         except (OSError, ValueError, TypeError, KeyError, lookup.musicbrainzngs.MusicBrainzError):
+            if query_single and not found and tag._normalize_label(source_album) in ('', 'unknown', 'unknown album'):
+                raise  # An interrupted single search cannot establish an empty catalog result.
             continue
         for candidate in discovered:
             if isinstance(candidate, str) and candidate and candidate not in found:

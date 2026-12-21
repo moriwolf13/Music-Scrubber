@@ -11,6 +11,7 @@ import tag
 
 
 SOURCE = 'audio_recording_labels'
+EMPTY_SINGLE_SEARCH = object()
 _FEATURE = re.compile(r'\s+(?:feat\.?|ft\.?|featuring)\s+(.+)$', re.I)
 _TITLE_FEATURE = re.compile(r'\s*[\[(](?:feat\.?|ft\.?|featuring)\s+([^\[\]()]+)[\])]$', re.I)
 _ORIGIN = re.compile(r'''\s*[\[(]from\s+["“][^"”\r\n]+["”][\])]$''', re.I)
@@ -369,6 +370,9 @@ def official_filing(audit, title, artist, album, search=None):
     A separately named parent always wins. A multi-track single can provide one
     song and its actual position. The decision classifies this download without
     asserting which physical pressing supplied the audio.
+
+    EMPTY_SINGLE_SEARCH distinguishes a completed search with no candidates
+    from conflicting or incomplete evidence (None).
     """
     if not isinstance(title, str) or not title.strip() or not isinstance(artist, str) or not artist.strip():
         return None
@@ -435,8 +439,14 @@ def official_filing(audit, title, artist, album, search=None):
     if not found and search is not None:
         try:
             extra = search(artist, _base_title(title))
-        except (ValueError, OSError, RuntimeError, lookup.musicbrainzngs.MusicBrainzError):
-            extra = []
+        except (ValueError, OSError, RuntimeError, TypeError, KeyError, lookup.musicbrainzngs.MusicBrainzError) as error:
+            if not album and lookup.provider_error_evidence('musicbrainz', error)['retryable']:
+                raise
+            return None
+        if not isinstance(extra, (list, tuple)):
+            return None
+        if not album and not tried and not extra:
+            return EMPTY_SINGLE_SEARCH
         found = [v for rid in extra[:5] if rid not in tried and (v := eligible(rid))]
     return min(found, key=lambda v: (not v['linked'], len(v['tracks']), v['country'] != 'US',
                                       v['release_id'])) if found else None

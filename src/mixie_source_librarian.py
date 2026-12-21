@@ -20,6 +20,7 @@ import mixie_delivery_context
 import mixie_edition_labels
 import mixie_recording_tags as recording_tags
 import tag
+from ingest import pairing
 
 
 _SINGLE_SUFFIX = re.compile(r'\s*(?:\(single\)|[-–—]\s*single)\s*$', re.I)
@@ -452,8 +453,10 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
         name = tag._normalize_label(album_label)
         filing = None
         purchased = None
+        loose = pairing.unfiled_single(album)
+        local_single = False
         if not allow_preliminary and len(rows) == 1 and (
-                name in ('','unknown','unknown album','untitled') or
+                loose or name in ('','unknown','unknown album','untitled') or
                 name == tag._normalize_label(_single(rows[0], 'title') or '')):
             if isinstance((audits[0].get('evidence') or {}).get('matches'), list):
                 raise SourceReview('Check the official single before assuming an unspecified parent release.')
@@ -461,7 +464,10 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
             first = rows[0]
             if len(first.get('album') or ()) <= 1:
                 filing = recording_tags.official_filing(by_path.get(Path(first['path']).resolve(), {}),
-                    _single(first, 'title'), _single(first, 'artist'), album_label, search_singles)
+                    _single(first, 'title'), _single(first, 'artist'), '' if loose else album_label, search_singles)
+                if filing is recording_tags.EMPTY_SINGLE_SEARCH:
+                    filing = None
+                    local_single = loose
         if allow_preliminary and len(rows) == 1 and edition_ids:
             audit = by_path[Path(rows[0]['path']).resolve()]
             accepted = lookup._accepted_recording(audit, independent=True) or {}
@@ -472,8 +478,9 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
             if purchased and purchased[1]:
                 filing = purchased[1]
         if filing:
+            local_single = False
             album_label = filing['album'] if filing.get('parent') else filing['album'] + ' (Single)'
-        if not filing and name in ('', 'unknown album', 'unknown', 'untitled'):
+        elif not local_single and (loose or name in ('', 'unknown album', 'unknown', 'untitled')):
             raise SourceReview('The source does not identify a parent album.')
         cues = mixie_cue.album_tracks(album, source_manifest, asset_root) if len(rows) > 1 else {}
         pairs = versions.paired_tracks(rows) if allow_preliminary else {}
@@ -536,7 +543,10 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
                                    tag._normalize_label(_SINGLE_SUFFIX.sub('', album['album'])))
                     if same_parent and not filing and _SINGLE_SUFFIX.search(label):
                         album_label = label
-                if not title or len(title) > 500 or not artist or (not label and not filing) or (label and not same_parent):
+                parent_ok = same_parent if label else bool(filing)
+                if loose and (local_single or filing):
+                    parent_ok = True
+                if not title or len(title) > 500 or not artist or not parent_ok:
                     missing = [f for f,v in (('title',title),('artist',artist),('album',label)) if not v]
                     reason = ('missing ' + ', '.join(missing) if missing else
                               f'album tag {label!r}; this staged album is {album["album"]!r}' if not same_parent else
@@ -588,8 +598,15 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
                             previous=repairs.get('artist', {}).get('previous', tuple(row.get('artist') or ())),
                             source='source_album_labels', verified=False)
                         row['artist'] = (canonical,)
-                changes.extend(repairs.values())
                 titles[path] = proof['title'] if proof else title
+                if local_single:
+                    # This is a local filing label, never a catalog identity. Use the
+                    # title that will actually be written and preserve version text.
+                    base = pairing.SINGLE.sub('', titles[path]).strip()
+                    album_label = f'{base} (Single)'
+                    repairs['album'] = dict(path=path, field='album', value=album_label,
+                        previous=tuple(rows[0].get('album') or ()), source='source_album_labels', verified=False)
+                changes.extend(repairs.values())
                 display_rows.append({**row, 'artist': (proof['artist'],)} if proof else row)
             except SourceReview as error:
                 problems.append((path, str(error)))
@@ -620,7 +637,7 @@ def propose_source_album(album, audits, source_manifest, fingerprint, asset_root
                 independently_verified=True, independently_verified_totals=True)
             single_release = filing['release_id']
         else:
-            if (len(rows) == 1 and checks[0][2] and not _SINGLE_SUFFIX.search(album['album'])
+            if (len(rows) == 1 and not local_single and checks[0][2] and not _SINGLE_SUFFIX.search(album['album'])
                     and _number(rows[0], 'track_number') in (1, None)
                     and _totals(rows[0], 'track') <= {1} and _number(rows[0], 'disc_number') in (1, None)
                     and _totals(rows[0], 'disc') <= {1}):

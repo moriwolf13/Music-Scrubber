@@ -21,6 +21,8 @@ Open the desktop app with `.venv/bin/python mixie.py --gui` or the terminal menu
 2. Put your downloads in the Inbox. In **Auto-Ingest**, select **Scan inbox & staging**. The track list shows what MIXIE is scanning and which albums need a decision. **View transcript** opens the run log.
 3. Open **Review** for any albums that need attention. A new Auto-Ingest rebuilds this list from the current Inbox and staging folders, so apply any review decisions you want to keep before starting another scan.
 
+For a standalone track with a blank, `Unknown`, or `Unknown Album` tag, MIXIE checks for a matching release first. If the search finds none, MIXIE uses `Track Name (Single)` for the album tag and Library folder. The track title stays separate. Numbering such as `3/12` keeps a song from being mistaken for a standalone single.
+
 If AcoustID or MusicBrainz drops out, MIXIE finishes the other albums and retries the interrupted checks once. Albums still waiting for a service stay in staging. You can see them in **Review → Awaiting provider** and try again with the next scan.
 
 To stage downloads offline, run `.venv/bin/python mixie.py --stage-only`. To see which albums are waiting for review or verification, run `.venv/bin/python mixie.py --queue-status`.
