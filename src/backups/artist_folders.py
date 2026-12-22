@@ -6,13 +6,20 @@ import os
 import constants
 import mixie_archive_layout as layout
 from backups import library as backup, singles
+from ingest import artist_folders as folders
 from ingest.artist_folders import COMPILATION, _links_path, _valid
-from mixie_versions import compilation_credit, preferred_credit
+from mixie_versions import compilation_credit, credit_key, preferred_credit
 import sort
 
 
 def _target(name):
     return sort.safe_path_part(preferred_credit(name))
+
+
+def _credit_move(old, new):
+    """Check a saved move using its names, independent of later preferences."""
+    return (compilation_credit(new) != COMPILATION and folders.credit_owner(old, [new]) == new
+            and folders.credit_owner(new) == new)
 
 
 def _directory(root):
@@ -33,8 +40,24 @@ def records():
 
 
 def require_ready():
-    if any(not data['done'] for data in records()):
+    for data in records():
+        if data['done']:
+            continue
+        if 'alias' in data:
+            import shlex
+            args = shlex.join(['--artist-alias', data['old'], data['new'], '--merge', '--apply'])
+            raise RuntimeError(f'Resume the interrupted artist alias merge with {args}.')
         raise RuntimeError('Resume the interrupted artist folder repair with --artist-folders --apply.')
+
+
+def _valid_direction(data, old, new):
+    if 'alias' in data:
+        # Unlike spelling corrections, aliases can be unrelated names. Require
+        # the explicit pair in the journal and the same request on every retry.
+        return ('credit' not in data and data['alias'] == [old, new]
+                and folders._key(old) != folders._key(new)
+                and COMPILATION not in (compilation_credit(old), compilation_credit(new)))
+    return _credit_move(old, new) if data.get('credit') is True else _target(old) == new
 
 
 @lru_cache(maxsize=16)
@@ -42,7 +65,8 @@ def _read(path, stamp, root):
     data = layout.read(path)
     old, new = data['old'], data['new']
     if (data.get('library') != str(root) or path != _record(root, old)
-            or not _valid(old) or not _valid(new) or _target(old) != new or old == new
+            or not _valid(old) or not _valid(new) or old == new
+            or not _valid_direction(data, old, new)
             or type(data.get('done')) is not bool or not isinstance(data.get('albums'), dict)):
         raise ValueError('Invalid artist move record.')
     for album, info in data['albums'].items():
@@ -64,7 +88,7 @@ def _move_for(folder):
     if not folder.is_relative_to(root) or len(folder.relative_to(root).parts) != 2:
         return None
     old = folder.parent.name
-    if preferred_credit(old) == old:
+    if os.path.lexists(folder):
         return None
     record = _record(root, old)
     if not os.path.lexists(record):
@@ -73,7 +97,7 @@ def _move_for(folder):
     if not data['done']:
         raise RuntimeError('Resume the interrupted artist folder repair with --artist-folders --apply.')
     info = data['albums'].get(folder.name)
-    if not info or os.path.lexists(folder):
+    if not info:
         return None
     new = root/data['new']/folder.name
     sort._safe_directory(folder.parent, missing_ok=True)
@@ -82,8 +106,13 @@ def _move_for(folder):
 
 
 def live_folder(folder):
-    move = _move_for(folder)
-    return move[0] if move else folder
+    seen = set()
+    while move := _move_for(folder):
+        if folder in seen:
+            raise ValueError('Cyclic artist folder move.')
+        seen.add(folder)
+        folder = move[0]
+    return folder
 
 
 def historical_zip(root, row, retired):
@@ -115,17 +144,19 @@ def current_row(root, row):
     """Project a moved album for Quick check. Never edit the saved receipt."""
     if not row.get('library_root'):
         return row
-    old = Path(row['library_root'])
-    move = _move_for(old)
-    if not move:
-        return row
-    folder, info = move
-    if (not info.get('current') or row.get('library_hashes') != info['files']
-            or (row.get('library') or {}).get('entries', {}).get(backup.MANIFEST) != info['previous']):
-        return row
-    current = dict(path=str(root/'Library'/folder.parent.name/(folder.name+'.zip')),
-                   file_sha256=info['current'], entries={**info['files'], backup.MANIFEST:info['manifest']})
-    return {**row, 'library_root':str(folder), 'library':current}
+    seen = set()
+    while move := _move_for(Path(row['library_root'])):
+        folder, info = move
+        if folder in seen:
+            raise ValueError('Cyclic artist folder move.')
+        seen.add(folder)
+        if (not info.get('current') or row.get('library_hashes') != info['files']
+                or (row.get('library') or {}).get('entries', {}).get(backup.MANIFEST) != info['previous']):
+            break
+        current = dict(path=str(root/'Library'/folder.parent.name/(folder.name+'.zip')),
+                       file_sha256=info['current'], entries={**info['files'], backup.MANIFEST:info['manifest']})
+        row = {**row, 'library_root':str(folder), 'library':current}
+    return row
 
 
 def _difference(path, saved, files):
@@ -209,7 +240,7 @@ def _publish(root, folder, files):
                           {n:(folder/n, digest) for n,digest in files.items()}, require_match=True)
 
 
-def _scan(root, old, new, *, apply):
+def _scan(root, old, new):
     sort._safe_directory(old)
     sort._safe_directory(new, missing_ok=True)
     if new.exists() and old.samefile(new):
@@ -256,21 +287,24 @@ def _scan(root, old, new, *, apply):
                 info['earlier'] = earlier
             size += sum((folder/name).stat().st_size for name in files)
             members += len(files) + 1
-    if members:
-        backup.require_space(root, size, members)
     data = dict(library=str(old.parent), old=old.name, new=new.name, albums=albums, done=False)
-    if apply:
-        # Seal each original under its own name before changing any directory.
-        for album, info in albums.items():
-            source = old/album
-            previous = root/'Library'/old.name/(album+'.zip')
-            if not os.path.lexists(previous):
-                _publish(root, source, info['files'])
-            info['previous'], _ = _checked(previous, info['files'])
-            saved = root/backup.RETAINED/old.name/backup._retained_name(album, info['previous'])
-            if os.path.lexists(saved):
-                raise ValueError(f'Existing recovery ZIP needs inspection. Kept {source}')
-    return data
+    return data, size, members
+
+
+def _seal(root, old, albums):
+    """Pin the original ZIP before changing any directory, including on a retry."""
+    sort._safe_directory(old)
+    if {p.name for p in old.iterdir()} != set(albums):
+        raise RuntimeError(f'Album inventory changed during repair. Kept {old}.')
+    for album, info in albums.items():
+        source = old/album
+        previous = root/'Library'/old.name/(album+'.zip')
+        if not os.path.lexists(previous):
+            _publish(root, source, info['files'])
+        info['previous'], _ = _checked(previous, info['files'])
+        saved = root/backup.RETAINED/old.name/backup._retained_name(album, info['previous'])
+        if os.path.lexists(saved):
+            raise ValueError(f'Existing recovery ZIP needs inspection. Kept {source}')
 
 
 def _resume(root, path, data):
@@ -345,47 +379,147 @@ def _resume(root, path, data):
     if os.path.lexists(old):
         raise RuntimeError('Unexpected files remain in the original artist folder.')
     sort._sync_directory(library)
+    if 'alias' in data:
+        # Keep recovery active until the preference has been saved too. A
+        # retry with no old directory rechecks all target files and archives.
+        folders.link(old.name, new.name, apply=True)
     data['done'] = True
     sort._atomic_json(path, data)
 
 
-def repair(*, apply=False):
-    import mixie_finalizer as final
-    library = sort._safe_directory(sort.music_library_folder)
-    root = final._root()
-    directory = sort._safe_directory(_directory(library), missing_ok=True)
-    pending = {data['old']:data for data in records() if not data['done']}
+def _pairs(library, groups, requested):
     pairs = {}
-    for path in library.iterdir():
+    links = folders.preferences(library)
+    linked = set(links) | {folders._key(v) for v in links.values()}
+    spellings = {}
+    for path in sorted(library.iterdir()):
         if not _valid(path.name) or not (path.is_dir() or path.is_symlink()):
+            continue
+        owner = folders.credit_owner(path.name, groups)
+        if requested and owner not in requested:
+            continue
+        if owner != path.name:
+            if folders._key(path.name) in linked:
+                raise ValueError(f'An existing artist alias conflicts with {path.name}.')
+            preferred = owner if owner in groups else folders._named(library, owner).name
+            preferred = spellings.setdefault(folders._key(preferred), preferred)
+            if not _credit_move(path.name, preferred):
+                raise ValueError(f'Conflicting artist preference for {path.name}.')
+            pairs[path.name] = preferred
+            continue
+        if requested or path.name in groups:
             continue
         preferred = _target(path.name)
         if path.name != preferred and (compilation_credit(path.name) == COMPILATION
                                        or os.path.lexists(library/preferred)):
             pairs[path.name] = preferred
-    pairs.update({old:d['new'] for old,d in pending.items()})
-    for original, preferred in sorted(pairs.items()):
+    return pairs
+
+
+def _alias_pairs(library, alias, pending):
+    source, destination = alias
+    old, links, _ = folders.checked_alias(library, source, destination)
+    key = folders._key(source)
+    if pending:
+        if len(pending) != 1 or any('alias' not in data or folders._key(data['old']) != key
+                                    or data['new'] != destination for data in pending.values()):
+            require_ready()
+        original, = pending
+        if old and old.name != original:
+            raise ValueError('The original artist spelling changed during the merge.')
+    elif old:
+        original = old.name
+    elif links.get(key) == destination:
+        print(f'Already linked {source} → {destination}.')
+        return {}
+    else:
+        raise ValueError('The source artist folder is missing. To link future imports, omit --merge.')
+    if key in links and links[key] != destination:
+        raise ValueError('The source artist already links to a different folder.')
+    return {original: destination}
+
+
+def repair(*, apply=False, group=(), alias=None):
+    import mixie_finalizer as final
+    library = sort._safe_directory(sort.music_library_folder)
+    root = final._root()
+    directory = sort._safe_directory(_directory(library), missing_ok=True)
+    pending = {data['old']:data for data in records() if not data['done']}
+    if alias is not None:
+        if group:
+            raise ValueError('An alias merge handles one artist pair at a time.')
+        pairs = _alias_pairs(library, alias, pending)
+        groups = ()
+    else:
+        if any('alias' in data for data in pending.values()):
+            require_ready()
+        groups = folders.group_settings(library, group)
+        if group and any(data['new'] not in group for data in pending.values()):
+            raise RuntimeError('Finish the interrupted repair with --artist-folders --apply first.')
+        pairs = _pairs(library, groups, group)
+        pairs.update({old:d['new'] for old,d in pending.items()})
+    if set(pairs) & set(pairs.values()):
+        raise ValueError('Artist moves would form a chain. Check the intended artist names.')
+    # A target album may be absent today but proposed by two different
+    # collaborations. Check those collisions before moving the first folder.
+    planned = {}
+    previews = {}
+    size = members = 0
+    for original in sorted(pairs, key=lambda name: (name not in pending, name)):
+        preferred = pairs[original]
         old, new = library/original, library/preferred
         path = _record(library, original)
         if not _valid(original) or not _valid(preferred):
             raise ValueError('Invalid artist folder spelling.')
         if original in pending:
-            from copy import deepcopy
-            data = deepcopy(pending[original])
+            data = pending[original]
+            if data.get('credit') and credit_key(folders.credit_owner(original, groups)) != credit_key(preferred):
+                raise ValueError('The saved collaboration move conflicts with the current artist preferences.')
         else:
             if os.path.lexists(path):
                 raise ValueError(f'A previously corrected artist folder reappeared. Kept {old}.')
-            data = _scan(root, old, new, apply=apply)
+            data, needed, count = _scan(root, old, new)
+            size += needed
+            members += count
+        for name, info in data['albums'].items():
+            key = (folders._key(preferred), folders._key(name))
+            proposed = (preferred, name, info['files'])
+            if key in planned:
+                if planned[key] != proposed:
+                    raise ValueError(f'Conflicting albums would share {preferred}/{name}. Kept both copies.')
+                if original not in pending:
+                    info['duplicate'] = True
+            planned[key] = proposed
+        previews[original] = data
+    if members:
+        backup.require_space(root, size, members)
+    if group:
+        print(f'{"Remember" if apply else "Would remember"} for future collaborations: ' + ', '.join(group))
+        if apply:
+            folders.group_settings(library, group, apply=True)
+    for original, data in previews.items():
+        preferred = data['new']
+        path = _record(library, original)
         print(f'{"Repair" if apply else "Would repair"} {original} → {preferred} · {len(data["albums"])} albums')
         if not apply:
             for name, info in data['albums'].items():
                 action = 'Consolidate identical copies' if info['duplicate'] else 'Move album'
                 print(f'  {action} · {name}')
+            if alias is not None:
+                print(f'  Would link {original} → {preferred} for future imports. Tags unchanged.')
         if apply:
-            if original not in pending:
+            if original in pending:
+                from copy import deepcopy
+                data = deepcopy(data)
+            else:
+                _seal(root, library/original, data['albums'])
+                if alias is not None:
+                    data['alias'] = [original, preferred]
+                elif _target(original) != preferred:
+                    data['credit'] = True
                 sort._safe_directory(directory, create=True)
                 sort._atomic_json(path, data)
             _resume(root, path, data)
     if not pairs:
-        print('No artist folders need a verified spelling repair.')
+        print('No artist folders need moving.')
     return len(pairs)

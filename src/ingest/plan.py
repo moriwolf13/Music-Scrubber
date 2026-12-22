@@ -55,7 +55,8 @@ def plan_album(
     text = [item for item in decisions if item.get("field") not in tag._NUMBERING_FIELDS]
     common_decisions = [item for item in text if item.get("field") not in ("artist", "title")]
     terminal.publish_album_snapshot(album)
-    terminal.header(f"Scanning: {album['album']}", f"{len(paths)} tracks")
+    display_name = terminal.mixie_events.display_album(album)
+    terminal.header(f"Scanning: {display_name}", f"{len(paths)} track" + ('' if len(paths) == 1 else 's'))
     terminal.pass_status(1, "Audio fingerprint identification")
     evaluations, audits, prepared = [], [], {}
     overrides = {}
@@ -149,7 +150,7 @@ def plan_album(
                 if proposed:
                     terminal.album_stage('Supported track tag changes await album verification')
                     terminal.show_proposed_changes(album['tracks'], {}, proposed, {'album': {}, 'tracks': {}},
-                                                   tag_service=tag, artist=service._suggest_album_artist(album['tracks']), album=album['album'])
+                                                   tag_service=tag, artist=service._suggest_album_artist(album['tracks']), album=display_name)
                     reported_held_labels = True
             if source_plan is not None:
                 terminal.pass_status(2, 'Source album consistency and artwork')
@@ -183,7 +184,7 @@ def plan_album(
                 terminal.pass_status(3, 'Metadata corrections proposed (not written)')
                 terminal.show_proposed_changes(album['tracks'], {}, source_plan['proposals'],
                                                {'album': {}, 'tracks': {}}, tag_service=tag,
-                                               album=album['album'],
+                                               album=display_name,
                                                artist=source_plan['_batch_common']['album_artist'])
                 terminal.final_status(len(source_plan['matched']))
             return source_plan
@@ -1016,7 +1017,7 @@ def plan_album(
     proposals.extend(label_changes)
     terminal.pass_status(3, "Metadata corrections proposed (not written)")
     terminal.show_proposed_changes(album["tracks"], identities, proposals, edits,
-                                   tag_service=tag, album=album['album'], artist=artist)
+                                   tag_service=tag, album=display_name, artist=artist)
     # Select verified artwork for this album
     service.print("\nSelecting album artwork...")
     artwork = saved_cover or service.select_album_art(

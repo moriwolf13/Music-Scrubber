@@ -4,6 +4,7 @@ from itertools import chain
 from pathlib import Path
 import archive
 import lookup
+import mixie_recording_tags as recording_tags
 import mixie_terminal as terminal
 import os
 import review
@@ -280,21 +281,22 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
 
     for album_index, (key, album) in enumerate(chain(ordered_albums, retry_albums())):
         inspection_cache = {}
+        label = terminal.mixie_events.display_album(album)
         retrying = album_index >= len(ordered_albums)
         if retrying:
             pending, inspection_cache = retries[key]
             owner = None
             position = album_index - len(ordered_albums) + 1
-            service.print(f"Retrying online verification {position}/{len(retries)} · {album['album']}")
+            service.print(f"Retrying online verification {position}/{len(retries)} · {label}")
             terminal.mixie_events.emit('provider_retry', album_id=terminal.mixie_events.album_key(album),
-                                       index=position, total=len(retries), album=album['album'])
+                                       index=position, total=len(retries), album=label)
         elif auto_ingest:
             owner = duplicate_index.source(key) if duplicate_index else None
             if owner is None:
                 unique_index += 1
                 service.print(terminal.color(f"\nAlbum {unique_index}/{unique_count}", "header"))
             else:
-                service.print(terminal.color(f"\n  DUPLICATE DELIVERY  ·  {album['album']}", "gold"))
+                service.print(terminal.color(f"\n  DUPLICATE DELIVERY  ·  {label}", "gold"))
                 service.print("  Verified identical audio samples; no second online scan or duplicate review.")
         if target and album["album"].casefold() != target:
             continue
@@ -344,7 +346,7 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                         or service.is_review_complete(source_issue, completed_entries)):
                     service.print(
                         f"Previously imported; identification skipped: "
-                        f"{album['album']} (archive status checked at finalization)"
+                        f"{label} (archive status checked at finalization)"
                     )
                     terminal.publish_album_snapshot(album)
                     terminal.publish_album_result(album, 'already_imported',
@@ -370,7 +372,7 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                     if valid and has_approval:
                         # Older advanced approvals also belong in the Apply list.
                         saved_issue["review_status"] = "reviewed"
-                        service.print(f"Saved review awaiting explicit Apply: {album['album']}")
+                        service.print(f"Saved review awaiting explicit Apply: {label}")
                         terminal.publish_album_result(album, "awaiting_apply", reason="Approval saved in Review")
                         review_queue.append(deepcopy(saved_issue))
                         continue
@@ -402,7 +404,7 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                     recorded_count += 1
                     rescanned.add((key[0],tuple(sorted(issue['tracks']))))
                     terminal.publish_album_result(album,'already_imported',reason='Recording verified in its album')
-                    service.print(f"Album copy verified. Archiving standalone delivery: {album['album']}")
+                    service.print(f"Album copy verified. Archiving standalone delivery: {label}")
                     continue
             # Bind diagnostics to the payload present BEFORE provider work.
             # A later error cannot authorize evidence for changed source bytes.
@@ -415,22 +417,23 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                 inspection_cache = album.setdefault('_fingerprint_cache', {})
             if retrying:
                 retry_attempts += 1
-            scanning = True
-            plan = service.preview_album(album, api_key, reviewed_decision=None, artwork_decision=None,
-                                         manual_fields=None, interpretation=None, auto_mode=auto_ingest)
-            scanning = False
-
-            if test_copies or commit or auto_ingest:
+            with recording_tags.single_search_session():
+                scanning = True
+                plan = service.preview_album(album, api_key, reviewed_decision=None, artwork_decision=None,
+                                             manual_fields=None, interpretation=None, auto_mode=auto_ingest)
+                scanning = False
                 if auto_ingest:
-                    with terminal.compact_operation(f"Verifying and importing {album['album']}", root=tag.script_folder):
+                    label = terminal.mixie_events.display_album(album, (plan.get('_batch_common') or {}).get('album'))
+                    with terminal.compact_operation(f"Verifying and importing {label}", root=tag.script_folder):
                         receipt = service.test_album_plan(
                             plan, album, commit=True, auto=True,
                             same_batch_receipts=tuple(completed.values()),
                         )
-                else:
-                    receipt = service.test_album_plan(plan, album, commit=commit, auto=False)
+                elif test_copies or commit:
+                    service.test_album_plan(plan, album, commit=commit, auto=False)
 
-                if auto_ingest and receipt:
+            if auto_ingest:
+                if receipt:
                     # Only VERIFIED successful imports supersede a prior review
                     # without a fresh failure diagnostic. A scan mock/no-op or
                     # interrupted commit must leave human drafts recoverable.
@@ -445,12 +448,12 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                         recorded_count += 1
                         recorded_keys.add(key)
                     terminal.show_confirmed_changes(plan.get("_verified_changes", []),
-                                                    album=album['album'],
+                                                    album=label,
                                                     artist=(plan.get('_batch_common') or {}).get('album_artist'))
                     completed[key] = receipt
                     if retrying:
                         recovered += 1
-                        service.print(f"Online verification recovered: {album['album']}")
+                        service.print(f"Online verification recovered: {label}")
                     terminal.publish_album_result(album, 'library_verified',
                                                   reason='Archive verification follows')
                 elif retrying:
@@ -544,7 +547,7 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
             if deferred:
                 retries[key] = issue, inspection_cache
             title = 'Awaiting provider' if _waiting(issue) else 'Needs review'
-            service.print(f"\n{title}: {album['album']}")
+            service.print(f"\n{title}: {label}")
             service.print(f"Reason: {issue['reason']}")
             if deferred:
                 service.print("Will retry after the remaining albums.")
@@ -587,6 +590,9 @@ def run(service, selection=None, *, allow_source_cleanup=False, discoveries=None
                 service, albums, duplicate_index,
                 allow_source_cleanup=allow_source_cleanup, progress=_archive_progress, selected_only=True)
         retention_suffix = mixie_finalizer.SHARED_UNRESOLVED
+        if proofs.get('loose_pins'):
+            from ingest import loose_cleanup
+            loose_cleanup.rebind(service, review_queue, proofs['loose_pins'])
         cleaned.extend(proofs['quarantined'])
         purged.extend(proofs['purged'])
         retained_sources = {n.removesuffix(retention_suffix).removesuffix(': ') for n in finalization_errors

@@ -215,6 +215,10 @@ class Ingest(QWidget):
                     item.setText(2,str(ev['reason']))
         elif kind == 'tag_changes':
             for change in ev.get('changes') or []:
+                if (ev.get('status') == 'library_verified' and change.get('field') == 'album'
+                        and change.get('new') and len(self.tracks) == 1 and self.current in self.albums):
+                    self.albums[self.current].setText(0, change['new'])
+                    self.album.setText(change['new'])
                 item = self.tracks.get(change.get('id'))
                 if item is not None:
                     note = f"{change.get('field','Tag')} · {change.get('old','')} → {change.get('new','')}"

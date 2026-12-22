@@ -45,7 +45,8 @@ def single(album):
         return False
     title,_=next(iter(identities))
     bare=stage.pairing.SINGLE.sub('',album['album'])
-    return bool(title and words(bare)==title)
+    return bool(title and (words(bare) == title or
+                           (album.get('organized') and stage.pairing.unfiled_single(album))))
 
 
 def same_audio(left,right):

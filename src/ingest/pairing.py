@@ -45,6 +45,31 @@ def song(metadata):
     return title, max(int(number or 1), int(disc or 1), max(totals, default=1)) <= 1
 
 
+def unfiled_single(album):
+    """A loose song can have a provisional folder name but no supplied release."""
+    tracks = album.get('tracks') or ()
+    if len(tracks) != 1:
+        return False
+    row = tracks[0]
+    unknown = {'', 'unknown', 'unknown album'}
+    if not album.get('provisional_album') and tag._normalize_label(album.get('album') or '') not in unknown:
+        return False
+    if (any(tag._normalize_label(v) not in unknown for v in row.get('album') or ())
+            or row.get('local_release_id') or row.get('catalog_number')):
+        return False
+    titles = row.get('title') or ()
+    if len(titles) != 1 or tag._normalize_label(SINGLE.sub('', titles[0])) in (
+            '', 'unknown', 'unknown title', 'unknown track'):
+        return False
+    # A named single can override inherited numbering. An inferred one cannot.
+    for kind in ('track', 'disc'):
+        if any(not re.fullmatch(r'0*1(?:\s*/\s*0*1)?', v.strip()) for v in row.get(kind + '_number') or ()):
+            return False
+        if any(not re.fullmatch(r'0*1', v.strip()) for v in row.get(kind + '_total') or ()):
+            return False
+    return True
+
+
 def _one_typo(a, b):
     if len(a) != len(b):
         return False

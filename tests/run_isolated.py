@@ -34,6 +34,7 @@ SOURCE_FILES = (
     "gui/window.py",
     "ingest/__init__.py",
     "ingest/album_cleanup.py",
+    "ingest/loose_cleanup.py",
     "ingest/album_match.py",
     "ingest/artist_folders.py",
     "ingest/cleanup.py",
