@@ -62,14 +62,25 @@ If interrupted, resolve any reported disk or permission problem and repeat the a
 
 ### Remember an artist's other name
 
-If you already consolidated two artist names by hand, set a preference for future imports. Use the other credited name first and the exact existing folder name second. Replace both example names.
+Use the alternate credit first and the exact folder name to keep second. Replace both example names. An alias changes where MIXIE files music. It leaves artist and album artist tags intact.
+
+**If both folders exist**, close MIXIE and preview this pair with `--merge`. Review the listed albums, then add `--apply` to consolidate them and remember the alias.
+
+```sh
+.venv/bin/python src/mixie_retest.py --artist-alias "Other credit" "Folder to keep" --merge
+.venv/bin/python src/mixie_retest.py --artist-alias "Other credit" "Folder to keep" --merge --apply
+```
+
+MIXIE checks the source albums and the destination for conflicts before moving music. It consolidates byte-identical copies, including artwork and extras. A different album with the same folder name blocks the merge and leaves both copies in place. MIXIE verifies the current ZIPs, retains the old ZIPs for recovery and saves the alias after the move. If interrupted, repeat the same merge command with `--apply`. This works offline and only processes the two named artists.
+
+**If only the destination exists**, save the alias without a merge.
 
 ```sh
 .venv/bin/python src/mixie_retest.py --artist-alias "Other credit" "Folder to keep"
 .venv/bin/python src/mixie_retest.py --artist-alias "Other credit" "Folder to keep" --apply
 ```
 
-The first command previews the choice. The second saves it for this Music Library. It moves no existing files. The destination must exist, and the other name must have no folder of its own. Keep `.mixie_state/artist-folders/` with the installation so old import records can follow repaired paths.
+The first command previews the choice. The second saves it for this Music Library. Neither moves existing files. Keep `.mixie_state/artist-folders/` with the installation so old import records can follow repaired paths.
 
 ## Remove a confirmed extra track offline
 

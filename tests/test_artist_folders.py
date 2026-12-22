@@ -298,6 +298,115 @@ class ArtistFolders(StagedFixture):
         with self.assertRaises(ValueError):
             folders.choose(self.library,'New Name')
 
+    def test_merge_existing_alias_preview_apply_and_reimport_preserves_old_receipts(self):
+        source, kept = self.library/'SAMURAI (Refused)', self.library/'SAMURAI'
+        self.ingest_artist(source.name)
+        kept.mkdir()
+        before = sort.file_manifest(source)
+        original = final._state()
+        args = ['--artist-alias', source.name, kept.name]
+        with self.assertRaisesRegex(ValueError, '--merge'):
+            rt.cli(args + ['--apply'])
+        self.assertEqual(0, rt.cli(['--artist-folders', '--group', kept.name]))
+        saved = sort.file_manifest(self.backup)
+        args.append('--merge')
+        self.assertEqual(0, rt.cli(args))
+        self.assertEqual(saved, sort.file_manifest(self.backup))
+        self.assertEqual(before, sort.file_manifest(source))
+        self.assertFalse(folders.preferences(self.library))
+        self.assertFalse(list(moves.records()))
+        self.assertEqual(0, rt.cli(args + ['--apply']))
+        self.assertFalse(source.exists())
+        self.assertEqual(before, sort.file_manifest(kept))
+        self.assertEqual(kept, folders.choose(self.library, 'SAMURAI (refused)'))
+        self.assertEqual(self.library/'Refused', folders.choose(self.library, 'Refused'))
+        self.assertEqual(original, final._state())
+        for row in original['finalized'].values():
+            final._validate_archives(row)
+        self.assertEqual(1, report.quick_check()['unchanged'])
+        for track in kept.rglob('*.flac'):
+            self.assertEqual([source.name], File(track)['artist'])
+        self.assertTrue((self.backup/'Library'/kept.name/'Collection.zip').is_file())
+        self.assertEqual(1, len(list((self.backup/backup.RETAINED/source.name).glob('*.zip'))))
+        saved = sort.file_manifest(self.backup)
+        self.assertEqual(0, rt.cli(args + ['--apply']))
+        self.assertEqual(saved, sort.file_manifest(self.backup))
+        self.release('another', 'Another', source.name, ['New song', 'Ending'])
+        for i, title in enumerate(['New song', 'Ending'], 1):
+            self.song('New', f'new-{i}.flac', 'Another', source.name, title, f'another-{i}', str(i) + '/2')
+        self.ingest()
+        self.assertFalse(mixie.load_review_queue(), self.log.getvalue()[-1200:])
+        self.assertTrue((kept/'Another').is_dir())
+        self.assertFalse(source.exists())
+        self.assertEqual(2, report.quick_check()['unchanged'])
+
+    def test_merge_scopes_changes_to_the_requested_pair_and_keeps_equal_files_once(self):
+        for name in ('Alias', 'Keeper', 'Refused', 'Unrelated feat. Guest'):
+            self.album(self.library/name)
+        self.album(self.library/'Alias', 'Move')
+        self.album(self.library/'Keeper', 'Stay')
+        folders.group_settings(self.library, ['Keeper'], apply=True)
+        self.assertEqual(0, rt.cli(['--artist-alias', 'alias', 'Keeper', '--merge', '--apply']))
+        self.assertEqual({'Move','Stay','Title'}, {p.name for p in (self.library/'Keeper').iterdir()})
+        self.assertEqual(3, len(list((self.library/'Keeper').rglob('*.flac'))))
+        self.assertEqual({'Keeper','Refused','Unrelated feat. Guest'}, {p.name for p in self.library.iterdir()})
+        self.assertEqual(['Keeper'], folders.group_settings(self.library))
+        self.assertEqual({'alias':'Keeper'}, folders.preferences(self.library))
+        identity = {'name':'Refused', 'credit':'Alias', 'id':'catalog-id'}
+        self.assertEqual(self.library/'Keeper', folders.choose(self.library,'Alias',identity=identity))
+        self.assertEqual(self.library/'Refused', folders.choose(self.library,'Refused'))
+
+    def test_alias_merge_conflict_never_moves_an_earlier_album_or_saves_a_link(self):
+        self.album(self.library/'Alias', 'Earlier')
+        self.album(self.library/'Alias', 'Same title', b'first')
+        self.album(self.library/'Keeper', 'Same title', b'other edition')
+        before = sort.file_manifest(self.library)
+        for flags in ([], ['--apply']):
+            with self.assertRaisesRegex(ValueError, 'Conflicting editions'):
+                rt.cli(['--artist-alias','Alias','Keeper','--merge',*flags])
+        self.assertEqual(before, sort.file_manifest(self.library))
+        self.assertFalse(folders.preferences(self.library))
+        self.assertFalse(list(self.backup.rglob('*.zip')))
+        self.assertFalse(list(moves.records()))
+
+    def test_alias_merge_resumes_after_move_and_rechecks_the_destination_before_linking(self):
+        self.album(self.library/'Source')
+        kept = self.library/'Keeper'
+        kept.mkdir()
+        args = ['--artist-alias', 'Source', 'Keeper', '--merge', '--apply']
+        with patch.object(folders, 'link', side_effect=OSError('interrupted')), self.assertRaises(OSError):
+            rt.cli(args)
+        self.assertFalse((self.library/'Source').exists())
+        self.assertFalse(folders.preferences(self.library))
+        with self.assertRaisesRegex(RuntimeError, '--artist-alias'):
+            rt.cli(['--artist-folders','--apply'])
+        (self.library/'Elsewhere').mkdir()
+        with self.assertRaisesRegex(RuntimeError, '--artist-alias'):
+            rt.cli(['--artist-alias','Source','Elsewhere','--merge','--apply'])
+        song = kept/'Title/song.flac'
+        payload = song.read_bytes()
+        song.write_bytes(b'changed')
+        with self.assertRaisesRegex(RuntimeError, 'Album changed'):
+            rt.cli(args)
+        self.assertFalse(folders.preferences(self.library))
+        song.write_bytes(payload)
+        rt.cli(args)
+        moves.require_ready()
+        self.assertEqual(kept, folders.choose(self.library, 'Source'))
+
+    def test_alias_merge_rejects_ambiguous_unsafe_and_missing_folders(self):
+        self.album(self.library/'Source')
+        (self.library/'Keeper').mkdir()
+        (self.library/'SOURCE').mkdir()
+        (self.library/'Link').symlink_to(self.library/'Source', target_is_directory=True)
+        for a,b in [('Source','Keeper'),('Keeper','keeper'),('Link','Keeper'),
+                    ('../Other','Keeper'),('Keeper','Missing'),('Missing','Keeper'),
+                    ('Various Artists','Keeper'),('Keeper','Various Artists')]:
+            with self.subTest(source=a, destination=b), self.assertRaises(ValueError):
+                rt.cli(['--artist-alias',a,b,'--merge','--apply'])
+        self.assertFalse(folders.preferences(self.library))
+        self.assertFalse(list(moves.records()))
+
     def test_features_file_with_lead_without_splitting_band_names_or_compilations(self):
         lead = self.library/'Lead'
         lead.mkdir()

@@ -40,8 +40,24 @@ def records():
 
 
 def require_ready():
-    if any(not data['done'] for data in records()):
+    for data in records():
+        if data['done']:
+            continue
+        if 'alias' in data:
+            import shlex
+            args = shlex.join(['--artist-alias', data['old'], data['new'], '--merge', '--apply'])
+            raise RuntimeError(f'Resume the interrupted artist alias merge with {args}.')
         raise RuntimeError('Resume the interrupted artist folder repair with --artist-folders --apply.')
+
+
+def _valid_direction(data, old, new):
+    if 'alias' in data:
+        # Unlike spelling corrections, aliases can be unrelated names. Require
+        # the explicit pair in the journal and the same request on every retry.
+        return ('credit' not in data and data['alias'] == [old, new]
+                and folders._key(old) != folders._key(new)
+                and COMPILATION not in (compilation_credit(old), compilation_credit(new)))
+    return _credit_move(old, new) if data.get('credit') is True else _target(old) == new
 
 
 @lru_cache(maxsize=16)
@@ -50,7 +66,7 @@ def _read(path, stamp, root):
     old, new = data['old'], data['new']
     if (data.get('library') != str(root) or path != _record(root, old)
             or not _valid(old) or not _valid(new) or old == new
-            or not (_credit_move(old, new) if data.get('credit') is True else _target(old) == new)
+            or not _valid_direction(data, old, new)
             or type(data.get('done')) is not bool or not isinstance(data.get('albums'), dict)):
         raise ValueError('Invalid artist move record.')
     for album, info in data['albums'].items():
@@ -363,6 +379,10 @@ def _resume(root, path, data):
     if os.path.lexists(old):
         raise RuntimeError('Unexpected files remain in the original artist folder.')
     sort._sync_directory(library)
+    if 'alias' in data:
+        # Keep recovery active until the preference has been saved too. A
+        # retry with no old directory rechecks all target files and archives.
+        folders.link(old.name, new.name, apply=True)
     data['done'] = True
     sort._atomic_json(path, data)
 
@@ -396,17 +416,48 @@ def _pairs(library, groups, requested):
     return pairs
 
 
-def repair(*, apply=False, group=()):
+def _alias_pairs(library, alias, pending):
+    source, destination = alias
+    old, links, _ = folders.checked_alias(library, source, destination)
+    key = folders._key(source)
+    if pending:
+        if len(pending) != 1 or any('alias' not in data or folders._key(data['old']) != key
+                                    or data['new'] != destination for data in pending.values()):
+            require_ready()
+        original, = pending
+        if old and old.name != original:
+            raise ValueError('The original artist spelling changed during the merge.')
+    elif old:
+        original = old.name
+    elif links.get(key) == destination:
+        print(f'Already linked {source} → {destination}.')
+        return {}
+    else:
+        raise ValueError('The source artist folder is missing. To link future imports, omit --merge.')
+    if key in links and links[key] != destination:
+        raise ValueError('The source artist already links to a different folder.')
+    return {original: destination}
+
+
+def repair(*, apply=False, group=(), alias=None):
     import mixie_finalizer as final
     library = sort._safe_directory(sort.music_library_folder)
     root = final._root()
     directory = sort._safe_directory(_directory(library), missing_ok=True)
     pending = {data['old']:data for data in records() if not data['done']}
-    groups = folders.group_settings(library, group)
-    if group and any(data['new'] not in group for data in pending.values()):
-        raise RuntimeError('Finish the interrupted repair with --artist-folders --apply first.')
-    pairs = _pairs(library, groups, group)
-    pairs.update({old:d['new'] for old,d in pending.items()})
+    if alias is not None:
+        if group:
+            raise ValueError('An alias merge handles one artist pair at a time.')
+        pairs = _alias_pairs(library, alias, pending)
+        groups = ()
+    else:
+        if any('alias' in data for data in pending.values()):
+            require_ready()
+        groups = folders.group_settings(library, group)
+        if group and any(data['new'] not in group for data in pending.values()):
+            raise RuntimeError('Finish the interrupted repair with --artist-folders --apply first.')
+        pairs = _pairs(library, groups, group)
+        pairs.update({old:d['new'] for old,d in pending.items()})
     if set(pairs) & set(pairs.values()):
         raise ValueError('Artist moves would form a chain. Check the intended artist names.')
     # A target album may be absent today but proposed by two different
@@ -454,13 +505,17 @@ def repair(*, apply=False, group=()):
             for name, info in data['albums'].items():
                 action = 'Consolidate identical copies' if info['duplicate'] else 'Move album'
                 print(f'  {action} · {name}')
+            if alias is not None:
+                print(f'  Would link {original} → {preferred} for future imports. Tags unchanged.')
         if apply:
             if original in pending:
                 from copy import deepcopy
                 data = deepcopy(data)
             else:
                 _seal(root, library/original, data['albums'])
-                if _target(original) != preferred:
+                if alias is not None:
+                    data['alias'] = [original, preferred]
+                elif _target(original) != preferred:
                     data['credit'] = True
                 sort._safe_directory(directory, create=True)
                 sort._atomic_json(path, data)

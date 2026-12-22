@@ -101,7 +101,9 @@ def filing_credit(root, label, *, single_credit=None):
     name = sort.safe_path_part(compilation_credit(label))
     links, groups = _settings(root)
     if _key(name) in links:
-        return name
+        # Check both spellings before following an explicit alias. Its catalog
+        # identity must not claim the destination for other, unrelated credits.
+        return _named(Path(root), name).name
     owner = credit_owner(name, groups)
     if (single_credit and groups and owner not in groups and compilation_credit(name) != COMPILATION
             and credit_key(name) == credit_key(credit_owner(single_credit))):
@@ -145,9 +147,8 @@ def _named(root, label):
     return existing or root / preferred
 
 
-def link(source, destination, *, apply=False):
-    """An explicit alias affects future filing only. Never rewrite printed names."""
-    root = sort._safe_directory(sort.music_library_folder)
+def checked_alias(root, source, destination):
+    """Validate the requested direction and resolve each name independently."""
     if (not all(_valid(s) for s in (source, destination))
             or COMPILATION in (compilation_credit(source), compilation_credit(destination))
             or _key(source) == _key(destination)):
@@ -157,14 +158,25 @@ def link(source, destination, *, apply=False):
         raise ValueError('Artist folder link conflicts with an existing grouping.')
     if _key(destination) in links or _key(source) in {_key(v) for v in links.values()}:
         raise ValueError('Artist folder links cannot be chained.')
-    existing = _unique(p for p in root.iterdir() if _key(p.name) in {_key(source), _key(destination)})
+    existing = _unique(p for p in root.iterdir() if _key(p.name) == _key(destination))
     if not existing or existing.name != destination:
-        raise ValueError('Keep one existing destination artist folder before linking this spelling.')
-    print(f'{"Link" if apply else "Would link"} {source} → {existing.name} for future imports. Tags unchanged.')
+        raise ValueError('Choose the exact spelling of one existing destination artist folder.')
+    old = _unique(p for p in root.iterdir() if _key(p.name) == _key(source))
+    return old, links, groups
+
+
+def link(source, destination, *, apply=False):
+    """An explicit alias affects future filing only. Never rewrite printed names."""
+    root = sort._safe_directory(sort.music_library_folder)
+    old, links, groups = checked_alias(root, source, destination)
+    if old:
+        raise ValueError(f'Both artist folders exist: {old.name}, {destination}. '
+                         'Preview their consolidation with --merge and leave off --apply.')
+    print(f'{"Link" if apply else "Would link"} {source} → {destination} for future imports. Tags unchanged.')
     if apply:
         path = _links_path(root)
         sort._safe_directory(path.parent, create=True)
-        links[_key(source)] = existing.name
+        links[_key(source)] = destination
         sort._atomic_json(path, dict(library=str(root), links=links, groups=groups))
 
 
