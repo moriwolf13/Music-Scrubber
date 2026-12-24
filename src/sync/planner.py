@@ -9,6 +9,7 @@ import hashlib
 import re
 
 from mixie_versions import preferred_credit
+from sync.credits import lead_artists, player_tags
 
 from mutagen import MutagenError
 
@@ -71,6 +72,8 @@ class Plan:
     free: int = 0
     minimum: int = 0
     library_id: tuple = ()
+    artist_groups: dict = field(default_factory=dict)
+    moved_sources: dict = field(default_factory=dict)
 
     @property
     def library_key(self):
@@ -101,7 +104,8 @@ class Plan:
             track=None, active=False, old_hash='', cover=False):
         track = track or self.tracks.get(key)
         group = track.edition if track else ''
-        artist = norm(track.credit) if track else ''
+        display = track.on_player if track else None
+        artist = norm(display.credit) if display else ''
         cover_bytes = 0
         if cover and kind in ('Copy', 'Update', 'Replace'):
             try:
@@ -112,9 +116,11 @@ class Plan:
             old = str(existing.path.relative_to(self.device.root))
             if old != target:
                 reason += f' · From {old}'
+        if not cover and track and track.player_tags and kind in ('Copy', 'Update', 'Replace'):
+            reason += f' · {display.artist} — {display.title} · Album artist {display.credit}'
         self.actions.append(Action(kind, key, target, reason, group, artist, source, existing,
                                    active, old_hash, cover, cover_bytes,
-                                   track.credit if track else '', track.album if track else ''))
+                                   display.credit if display else '', track.album if track else ''))
 
 
 def batch_space(actions):
@@ -138,6 +144,8 @@ def policy(track, options, cover=False):
     fields = [options.artwork, options.resolution, options.omit_single_disc, track.discs]
     if track.compilation_fix:
         fields.append('Various Artists')
+    if track.player_tags:
+        fields.append(track.player_tags)
     if options.replaygain:
         from sync.loudness import VERSION
         fields.append(VERSION)
@@ -160,7 +168,10 @@ def fingerprint(entry, track=None):
 def track_summary(entry, track):
     if not track:
         return None
-    values = {key: value for key, value in vars(track).items() if key != 'file'}
+    # Cache actual tags only. Profile and artist preferences can change independently.
+    values = {key: value for key, value in vars(track).items() if key not in ('file', 'player_tags')}
+    values['extra_artists'] = list(track.extra_artists)
+    values['extra_credits'] = list(track.extra_credits)
     # Album-level disc counts are recomputed even if another disc was removed.
     values['discs'] = track.file_discs
     return dict(revision=list(entry.revision), tags=values, check=digest([entry.revision, values]))
@@ -170,14 +181,18 @@ def cached_track(entry, summary):
     if not isinstance(summary, dict) or summary.get('revision') != list(entry.revision):
         return None
     values = summary.get('tags')
-    if not isinstance(values, dict) or summary.get('check') != digest([entry.revision, values]):
+    # An older summary kept only the first artist. Never reuse it as a
+    # complete credit, including after a run with guest titles disabled.
+    if (not isinstance(values, dict) or 'player_tags' in values or 'extra_artists' not in values
+            or summary.get('check') != digest([entry.revision, values])):
         return None
     try:
         t = Track(file=entry, **values)
         if 'compilation_fix' not in values and 'Various Artists' in (t.artist, t.credit):
             # Old inventories kept the display spelling, not the actual tag.
             return None
-        return replace(t, credit=preferred_credit(t.credit), artist=preferred_credit(t.artist))
+        return replace(t, credit=preferred_credit(t.credit), artist=preferred_credit(t.artist),
+                       extra_artists=tuple(t.extra_artists), extra_credits=tuple(t.extra_credits))
     except TypeError:
         return None
 
@@ -277,6 +292,38 @@ def _pending(plan):
     return index
 
 
+def _match_artist_moves(plan):
+    """Match a change of library artist directory, leaving the saved inventory intact.
+
+    A candidate still needs the original source and device checksums before
+    any update. Never choose between multiple copies of an album.
+    """
+    previous = plan.prior['files']
+    if not plan.options.featured_titles or not previous:
+        return previous
+    old = defaultdict(list)
+    new = defaultdict(list)
+    for key, row in previous.items():
+        parts = Path(key).parts
+        if (len(parts) >= 3 and not key.startswith('@cover/') and key not in plan.files
+                and row.get('library') == plan.library_key):
+            old[parts[1:], row.get('group')].append(key)
+    for key, track in plan.tracks.items():
+        parts = Path(key).parts
+        if len(parts) >= 3 and key not in previous and track.player_tags:
+            new[parts[1:], track.edition].append(key)
+    previous = dict(previous)
+    for signature in old.keys() & new.keys():
+        if len(old[signature]) == len(new[signature]) == 1:
+            source, = new[signature]
+            former, = old[signature]
+            plan.moved_sources[source] = former
+            previous[source] = previous.pop(former)
+            if 'track:' + former in plan.excluded:
+                plan.excluded.add('track:' + source)
+    return previous
+
+
 def preview(destination, options=None, progress=lambda *_: None):
     options = options or Options()
     library, inbox, device, trash = roots(destination, options)
@@ -292,6 +339,16 @@ def preview(destination, options=None, progress=lambda *_: None):
         raise ValueError('No capacity information for this storage.')
     plan.free, plan.minimum = usage.free, options.minimum(usage.total)
     plan.tracks = collect(files, plan, progress, local=True)
+    if options.featured_titles:
+        plan.artist_groups = lead_artists(library, options.featured_leads)
+        counts = Counter(t.edition for t in plan.tracks.values())
+        for key, track in plan.tracks.items():
+            multi = max(track.discs, track.total, track.number, counts[track.edition]) > 1
+            tags = player_tags(track, key, plan.artist_groups, multi_track=multi)
+            if tags:
+                plan.tracks[key] = replace(track, player_tags=tags)
+    # Old layouts and the new player view can both identify a recording.
+    views = {key: track.on_player for key, track in plan.tracks.items()}
     if not plan.tracks:
         if options.mode == 'Mirror' or options.empty_trash:
             raise ValueError('Music Library is empty. Mirror and trash cleanup are disabled.')
@@ -310,9 +367,11 @@ def preview(destination, options=None, progress=lambda *_: None):
         by_name[folded(key)].append(key)
     for key, track in other.items():
         by_tag[track.slot].append(key)
-    for t in plan.tracks.values():
+    for key, t in plan.tracks.items():
         local_slots[t.slot].append(t)
-    previous = prior['files']
+        if views[key].slot != t.slot:
+            local_slots[views[key].slot].append(views[key])
+    previous = _match_artist_moves(plan)
     library_key = plan.library_key
     if any(row.get('library') != library_key for row in previous.values()):
         plan.warnings.append('The library location changed. Copies from the other library are protected.')
@@ -384,10 +443,10 @@ def preview(destination, options=None, progress=lambda *_: None):
         if (old and all(row.get('complete') and same_edition(row.get('group'), plan.tracks[keys[0]])
                         and row.get('library') == library_key for row in old)
                 and not any(by_name.get(folded(row['target'])) for row in old)
-                and not any(by_tag.get(plan.tracks[k].slot) for k in keys)):
+                and not any(by_tag.get(plan.tracks[k].slot) or by_tag.get(views[k].slot) for k in keys)):
             plan.missing.add('album:' + album)
 
-    outputs = dict(destinations(plan.tracks, options))
+    outputs = dict(destinations(views, options))
     wanted = [(key, target, files[key], plan.tracks[key], False) for key, target in outputs.items()]
     if options.external_cover:
         wanted.extend(_cover_jobs(plan, outputs))
@@ -397,7 +456,8 @@ def preview(destination, options=None, progress=lambda *_: None):
         progress('Comparing', idx + 1, len(wanted), target)
         expected = policy(track, options, cover)
         row = previous.get(key)
-        block = {'artist:' + norm(track.credit), 'album:' + track.edition, 'track:' + key}
+        block = {'artist:' + norm(track.credit), 'artist:' + norm(track.on_player.credit),
+                 'album:' + track.edition, 'track:' + key}
         excluded = bool(block & (plan.excluded | plan.missing))
         source_sig = fingerprint(source, None if cover else track)
         old = scanned_targets.get(key)
@@ -411,8 +471,9 @@ def preview(destination, options=None, progress=lambda *_: None):
         if names:
             here = names[0]
         # Find a previous layout without trusting filename or tag similarity alone.
-        matches = [] if cover else [p for p in by_tag.get(track.slot, [])
-                                    if p not in consumed and p not in managed and track.compatible(other[p])]
+        variants = (track, views[key]) if not cover and track.slot != views[key].slot else (track,)
+        matches = [] if cover else [p for variant in variants for p in by_tag.get(variant.slot, [])
+                                    if p not in consumed and p not in managed and variant.compatible(other[p])]
         if (not here and source.path.suffix.lower() == '.mp3'
                 and any(remote[p].path.suffix.lower() in LOSSLESS for p in matches)):
             plan.add('Retained', key, target, 'A possible higher quality copy already exists on the device.',
@@ -456,6 +517,11 @@ def preview(destination, options=None, progress=lambda *_: None):
             continue
         remote_sig = fingerprint(existing, other.get(here))
         known = row and old == here
+        if key in plan.moved_sources and (not known or not row.get('owned')
+                or sha(source) != row.get('source_sha') or sha(existing) != row['sha']):
+            plan.add('Conflict', key, here, 'Cannot verify both copies after an artist folder change. Preserved.',
+                     track=track)
+            continue
         intact = known and ((unchanged(row, 'out', existing, remote_sig))
                             or sha(existing) == row['sha'])
         alias = known and row.get('group') != track.edition
@@ -483,8 +549,9 @@ def preview(destination, options=None, progress=lambda *_: None):
                                    owned=False, complete=False)
             plan.add('Unchanged', key, here, 'Matching cover', track=track)
             continue
+        compatible = not cover and here in other and any(t.compatible(other[here]) for t in variants)
         if known and not intact:
-            if (not cover and here == target and here in other and other[here].compatible(track)
+            if (here == target and compatible
                     and options.mode != 'Add only'):
                 offer('Replace', 'Device copy changed. Select to restore the library version.',
                       active=False, proof=sha(existing))
@@ -493,14 +560,14 @@ def preview(destination, options=None, progress=lambda *_: None):
             continue
         if not intact:
             if source.size != existing.size or sha(existing) != sha(source) or cover:
-                if (not cover and here in other and other[here].compatible(track)
+                if (compatible
                         and options.mode != 'Add only' and same_stream(source, existing)):
                     offer('Replace', 'Same audio with different tags or art. Select to use library copy.',
                           active=False, proof=sha(existing))
                     continue
                 plan.add('Conflict', key, here, 'Existing file differs. Preserved.', track=track)
                 # A device-side track with different tags may still belong in Inbox.
-                if here in other and not other[here].compatible(track):
+                if here in other and not compatible:
                     consumed.discard(here)
                 continue
             intact = not transform(track, options)

@@ -98,6 +98,7 @@ SOURCE_FILES = (
     "sort.py",
     "sync/__init__.py",
     "sync/cli.py",
+    "sync/credits.py",
     "sync/devices.py",
     "sync/files.py",
     "sync/loudness.py",

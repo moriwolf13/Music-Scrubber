@@ -78,20 +78,40 @@ def group_settings(root, requested=(), *, apply=False):
     return groups
 
 
-def credit_owner(name, groups=()):
-    """Use whole artist credits only. Never match substrings or album titles."""
+def feature_parts(name):
+    """Separate explicit guests without breaking up a band named in the lead."""
     lead, *features = _FEATURE.split(name)
     lead = lead.strip().rstrip(',;').rstrip() if features else lead.strip()
+    # Remove the closing wrapper of "(feat. Guest)" but retain a guest's
+    # own parenthetical suffix, e.g. "feat. Guest (DJ)".
+    guests = []
+    for match, guest in zip(_FEATURE.finditer(name), features):
+        value = guest.strip()
+        for opening, closing in (('(', ')'), ('[', ']')):
+            if opening in match[0] and value.endswith(closing):
+                value = value[:-1].strip()
+        guests.append(value)
+    return lead, guests
+
+
+def joint_names(credit):
+    """Possible members only. A separator alone cannot identify a collaboration."""
+    return _JOIN.split(credit)
+
+
+def credit_owner(name, groups=()):
+    """Use whole artist credits only. Never match substrings or album titles."""
+    lead, features = feature_parts(name)
     if not lead or compilation_credit(lead) == COMPILATION:
         return name
     if groups:
-        parts = [lead, *(v.strip().rstrip(')]').strip() for v in features)]
+        parts = [lead, *features]
         # A configured full band name wins over any of its individual words.
         owners = {credit_key(g): g for g in groups}
         for part in parts:
             if credit_key(part) in owners:
                 return owners[credit_key(part)]
-            for artist in _JOIN.split(part):
+            for artist in joint_names(part):
                 if credit_key(artist) in owners:
                     return owners[credit_key(artist)]
     return lead if features and _valid(lead) else name

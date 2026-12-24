@@ -48,7 +48,9 @@ Older installation with a large backup folder? After checking the library, use *
 
 ## Sync a player
 
-Open **Sync** and choose a mounted music folder. **Folders & files → Music + Cover Only** puts the tracks from each album together with one `cover.jpg` when artwork is available. You can also choose your own layout. **Compatibility → Use H2 settings** enables embedded JPEG artwork and Track ReplayGain on the player copies.
+Open **Sync** and choose a mounted music folder. **Folders & files → Music + Cover Only** puts the tracks from each album together with one `cover.jpg` when artwork is available. You can also choose your own layout. **Compatibility → Use H2 settings** enables JPEG covers, Track ReplayGain, single-disc tag removal and featured artists in titles on the player copies.
+
+To group collaborations on any player, enable **Compatibility → Move featured artists to titles**. For joint credits, **Lead artists** lets you choose the main artist. Preview the paths and tags before updating. [How guest credits work](docs/SYNC.md#featured-artists-in-track-titles)
 
 Choose **Preview sync** to compare tracks without changing either collection. Expand the list to select individual albums or tracks. **Device backup** can save Rockbox settings and playlists separately. It starts disabled for each card. The [Sync guide](docs/SYNC.md) covers profiles, copying new music into Inbox and the rules for removing files.
 

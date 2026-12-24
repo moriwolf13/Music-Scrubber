@@ -54,6 +54,8 @@ class Options:
     discovery: str = 'Copy to Inbox'
     trash: str = ''
     empty_trash: bool = False
+    featured_titles: bool = False
+    featured_leads: str = ''
 
     def __post_init__(self):
         object.__setattr__(self, 'folders', tuple(self.folders))
@@ -73,9 +75,10 @@ class Options:
                 or self.discovery not in ('Copy to Inbox', 'Ask', 'Ignore')
                 or self.unit not in ('MiB', 'GiB', '%')
                 or not 0 < self.reserve < (100 if self.unit == '%' else 1000000)
-                or not isinstance(self.trash, str)
+                or not isinstance(self.trash, str) or not isinstance(self.featured_leads, str)
                 or any(type(getattr(self, key)) is not bool for key in
-                       ('replaygain', 'external_cover', 'omit_single_disc', 'full', 'empty_trash'))):
+                       ('replaygain', 'external_cover', 'omit_single_disc', 'full', 'empty_trash',
+                        'featured_titles'))):
             raise ValueError('Invalid sync options or free-space reserve.')
 
     def minimum(self, total):

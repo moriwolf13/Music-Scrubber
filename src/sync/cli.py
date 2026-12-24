@@ -44,6 +44,9 @@ def dry_run(service, args):
     from sync.devices import MUSIC_AND_COVER, VERIFICATION
     overrides = {}
     args = list(args)
+    if '--featured-titles' in args:
+        args.remove('--featured-titles')
+        overrides['featured_titles'] = True
     if '--music-and-cover' in args:
         args.remove('--music-and-cover')
         overrides.update(MUSIC_AND_COVER)
@@ -51,7 +54,7 @@ def dry_run(service, args):
         overrides['verification'] = args[-1].capitalize()
         args = args[:-2]
     if len(args) not in (1, 2) or overrides.get('verification', 'Standard') not in VERIFICATION:
-        raise SystemExit('Use --sync-preview FOLDER [PROFILE] [--music-and-cover] '
+        raise SystemExit('Use --sync-preview FOLDER [PROFILE] [--music-and-cover] [--featured-titles] '
                          '[--verification quick|standard|deep].')
     try:
         plan = prepare(service, *args, overrides=overrides)

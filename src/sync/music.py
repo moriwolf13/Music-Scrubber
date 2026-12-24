@@ -11,13 +11,14 @@ from pathlib import Path
 
 from media.streams import open_audio as File
 from mutagen.flac import FLAC
-from mutagen.id3 import ID3
+from mutagen.id3 import ID3, TIT2, TPE1, TPE2
 from PIL import Image, ImageOps
 
 import constants
 import mixie_artwork as art
 import mixie_config as config
 from mixie_versions import compilation_changes, preferred_credit
+from sync.credits import PlayerTags
 from sync.devices import digest
 from sync.files import Entry, folded, relative
 from sort import safe_path_part
@@ -57,6 +58,19 @@ class Track:
     picture_side: int = 0
     file_discs: int = 1
     compilation_fix: bool = False
+    extra_artists: tuple = ()
+    extra_credits: tuple = ()
+    multiple_titles: bool = False
+    player_tags: PlayerTags | None = None
+
+    @property
+    def on_player(self):
+        """Render paths and compare device tags without changing the source identity."""
+        if not self.player_tags:
+            return self
+        artist, credit, title = self.player_tags
+        return replace(self, artist=artist, credit=credit, title=title,
+                       extra_artists=(), extra_credits=(), player_tags=None)
 
     @property
     def edition(self):
@@ -101,8 +115,10 @@ def read(entry):
     if audio is None or not getattr(audio, 'info', None):
         raise ValueError('Unrecognized audio.')
     tags = _metadata_from_audio(entry.path, audio)
+    def values(key):
+        return tuple(x.strip() for x in tags.get(key, ()) if x.strip())
     def value(key):
-        return next((str(x).strip() for x in tags.get(key, ()) if str(x).strip()), '')
+        return next(iter(values(key)), '')
     def number(raw, default=0):
         return int(raw) if raw.isdecimal() and len(raw) < 7 else default
     disc, _, discs = value('disc_number').partition('/')
@@ -118,7 +134,8 @@ def read(entry):
                  number(disc, 1), disc_count,
                  number(track), number(value('track_total') or count), audio.info.length,
                  metadata, sum(len(p.data) for p in frames), bool(disc or value('disc_total')),
-                 *picture_info(frames), disc_count, bool(compilation_changes(tags)))
+                 *picture_info(frames), disc_count, bool(compilation_changes(tags)),
+                 values('artist')[1:], values('album_artist')[1:], len(values('title')) > 1)
 
 
 def layout(track, options):
@@ -245,7 +262,7 @@ def _convert_image(data, fmt, limit):
 
 
 def transform(track, options):
-    if options.replaygain or track.compilation_fix:
+    if options.replaygain or track.compilation_fix or track.player_tags:
         return True
     if options.omit_single_disc and track.discs == 1 and track.disc_tags:
         return True
@@ -274,11 +291,14 @@ def prepare_copy(path, track, options, gain=None):
     import mixie_library_merge
     audio = File(path)
     credits = compilation_changes(_metadata_from_audio(path, audio))
+    if track.player_tags:
+        credits.update(track.player_tags._asdict())
     for field, value in credits.items():
         if isinstance(audio.tags, ID3):
-            audio.tags['TPE1' if field == 'artist' else 'TPE2'].text = [value]
+            frame = {'artist': TPE1, 'album_artist': TPE2, 'title': TIT2}[field]
+            audio.tags.setall(frame.__name__, [frame(encoding=3, text=[value])])
         else:
-            audio.tags['artist' if field == 'artist' else 'albumartist'] = [value]
+            audio.tags['albumartist' if field == 'album_artist' else field] = [value]
     frames = art.pictures(audio)
     if frames and (options.artwork != 'Original' or options.resolution):
         if options.artwork == 'Remove':
@@ -311,7 +331,7 @@ def prepare_copy(path, track, options, gain=None):
     if credits:
         saved = _metadata_from_audio(path, out)
         if any(saved[field] != (value,) for field, value in credits.items()):
-            raise ValueError('Compilation credit verification failed.')
+            raise ValueError('Player credit or title verification failed.')
     if gain:
         loudness.verify(out, gain)
     pictures = art.pictures(out)

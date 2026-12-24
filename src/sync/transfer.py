@@ -14,6 +14,7 @@ import threading
 import uuid
 
 import mixie_config
+from sync.credits import lead_artists
 from mixie_runlog import save_report
 from sync.loudness import Measurements
 from sync.planner import DANGER, INCOMING, WRITES, batch_space, fingerprint, library_identity, policy, track_summary
@@ -212,7 +213,7 @@ def _record(plan, action, out_hash, source_hash):
     entry = Entry(path, stamp(path.lstat()))
     entry.verify()
     track = None if action.cover else plan.tracks[action.key]
-    old = plan.prior['files'].get(action.key, {})
+    old = plan.prior['files'].get(plan.moved_sources.get(action.key, action.key), {})
     # Adopting or moving a user's own file never gives Mirror delete authority.
     owned = action.kind == 'Copy' or bool(old.get('owned'))
     # A direct copy has already passed a full byte readback. Its tags and
@@ -239,6 +240,9 @@ def _validate(plan, indices, confirmed):
         raise ValueError('Storage settings changed. Preview again.')
     if inventory(plan.device) != plan.prior:
         raise ValueError('Another sync ran. Preview again.')
+    if (plan.options.featured_titles and
+            lead_artists(plan.library, plan.options.featured_leads) != plan.artist_groups):
+        raise ValueError('Artist grouping changed. Preview again.')
     if (library_identity(plan.library) != plan.library_id or scan(plan.library) != plan.files
             or scan(plan.device.root) != plan.remote):
         raise ValueError('Music changed since preview. Refresh before continuing.')
@@ -299,6 +303,8 @@ def _apply(plan, indices, exclusions, control, progress, report):
         _validate(plan, indices, True)
     state = dict(plan.prior['files'])
     state.update(plan.known)
+    for key in plan.known.keys() & plan.moved_sources.keys():
+        del state[plan.moved_sources[key]]
     blocked = plan.excluded | plan.missing if exclusions is None else set(exclusions)
     by_album = defaultdict(list)
     for i in sorted(indices):
@@ -364,7 +370,8 @@ def _apply(plan, indices, exclusions, control, progress, report):
                         a.source.verify()
                         if a.kind == 'Move':
                             out_hash = _move(device, a, created)
-                            source_hash = plan.prior['files'].get(a.key, {}).get('source_sha', out_hash)
+                            prior_key = plan.moved_sources.get(a.key, a.key)
+                            source_hash = plan.prior['files'].get(prior_key, {}).get('source_sha', out_hash)
                         else:
                             with prepared(plan, a, gains, control, progress) as path:
                                 out_hash, n = transfer(device, a.target, path, a, plan.minimum, control, progress, created)
@@ -372,6 +379,8 @@ def _apply(plan, indices, exclusions, control, progress, report):
                                 source_hash = out_hash if path == a.source.path else checksum(a.source.path)
                         a.source.verify()
                         state[a.key] = _record(plan, a, out_hash, source_hash)
+                        if a.key in plan.moved_sources:
+                            del state[plan.moved_sources[a.key]]
                         verified.add(a.key)
                         if a.existing and a.existing.path != device.root / a.target:
                             _prune(device, a.existing, created)

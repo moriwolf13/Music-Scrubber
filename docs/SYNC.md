@@ -6,7 +6,7 @@ Sync copies music from the Music Library to a mounted folder on Linux. A player,
 
 1. Choose **Sync** at the top of the desktop app. Select the player's music folder. MIXIE scans only that folder for tracks. When a new volume appears you can also save a device, use it once, dismiss the prompt or ignore the device.
 2. Under **Folders & files**, choose how to arrange the copies. The default is **Album artist → Album → Title**. A guest artist can appear in the filename while the whole album stays in one folder. The example updates as you change settings. Multi-disc albums get separate disc folders by default. Duplicate titles get a disc, track or identifying suffix when needed.
-3. Under **Compatibility**, choose the artwork for this player. For a Rockbox H2, **Use H2 settings** enables embedded JPEG artwork, **cover.jpg**, Track ReplayGain and single-disc tag removal. The default keeps the original artwork. Single-disc number and total tags are omitted from device copies by default. Music stays in its original encoding.
+3. Under **Compatibility**, choose the artwork for this player. For a Rockbox H2, **Use H2 settings** enables embedded JPEG artwork, **cover.jpg**, Track ReplayGain, single-disc tag removal and featured artists in titles. The default keeps the original artwork. Single-disc number and total tags are omitted from device copies by default. Music stays in its original encoding.
 4. Under **Storage & discovery**, choose how much space to keep free. The default is 2 GiB. You can use MiB or a percentage instead. Start with trash cleanup off.
 5. Select **Save profile** to reuse these settings. **Save defaults** sets the baseline for all profiles. Unsaved changes apply to this run only. The trash path stays with a specific storage device and folder.
 6. Choose **Preview sync**. Expand an action, artist or album and check its paths. You can uncheck any proposed operation. Start with one album on a spare folder. Check the result on the player and preview a second time. Unchanged tracks should need no transfer.
@@ -16,6 +16,25 @@ The terminal has an interactive Sync command in menu option 3. For a comparison 
 ```sh
 .venv/bin/python mixie.py --sync-preview "/path/to/Music"
 ```
+
+## Featured artists in track titles
+
+1. For an existing profile, select **Sync → Compatibility → Move featured artists to titles**. This works on any player. The H2 preset also selects it. Existing profiles keep their settings until you change them.
+2. For joint credits, type the preferred name in **Lead artists**. Separate multiple names with semicolons. MIXIE also uses [saved library groups](LIBRARY_RETEST.md#group-an-artists-collaborations). A player preference changes only that profile.
+3. To see one folder per artist, choose **Folders & files → Album artist → Album** and **Title** for the filename. Use **Update**, save the profile, then choose **Preview sync**. Check the proposed paths and tag changes. Try one album first. **Add only** leaves existing copies in place.
+
+| Library credit | Lead artists setting | Player artist and album artist | Player title |
+| --- | --- | --- | --- |
+| Lead feat. Guest | Empty | Lead | Song (feat. Guest) |
+| Guest x Lead | Lead | Lead | Song (feat. Guest) |
+| Lead & Guest | Lead | Lead | Song (feat. Guest) |
+| Simon & Garfunkel | Empty | Simon & Garfunkel | Song |
+
+MIXIE recognizes explicit feat., ft. and featuring credits. For joint names, a separate album artist, a matching library artist folder or a guest already named in the title can identify the lead. Ambiguous names stay together. Compilations keep **Various Artists** as the album artist. A featured appearance on one song does not move a multi-track album to the guest's folder.
+
+Sync verifies the exported tags and encoded audio. An existing managed copy can move and change tags in one confirmed update. MIXIE preserves conflicting files and removes only empty folders it created. Check for zero further transfers on a second preview. Turning the option off and syncing in **Update** restores the original credits on verified copies. The library and album backups stay unchanged.
+
+For a read-only comparison you can also run `.venv/bin/python mixie.py --sync-preview "/path/to/Music" --featured-titles`. Include your saved profile name after the folder to use its lead artists.
 
 ## One folder per album
 

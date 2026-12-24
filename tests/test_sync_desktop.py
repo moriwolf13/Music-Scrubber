@@ -52,10 +52,42 @@ class DesktopSync(WorkspaceCase):
         dlg = self.window.sync.dialog
         dlg.setup.h2()
         opts = dlg.setup.options()
-        self.assertTrue(opts.replaygain and opts.external_cover)
+        self.assertTrue(opts.replaygain and opts.external_cover and opts.featured_titles)
+        self.assertTrue(dlg.setup.form['featured_leads'].isEnabled())
         self.assertEqual(opts.artwork, 'JPEG')
         self.assertEqual(opts.device_backup, 'Disabled')
         self.assertEqual(opts.backup_keep, 2)
+        dlg.reject()
+
+    def test_guest_credit_preview_and_h2_export(self):
+        from mutagen import File
+        import gui.sync as ui
+        path = self.library/'a.flac'
+        source = File(path)
+        source['artist'] = source['albumartist'] = 'Guest x Lead'
+        source.save()
+        original = path.read_bytes()
+        self.window.sync.request()
+        dlg = self.window.sync.dialog
+        dlg.setup.path.setText(str(self.music))
+        dlg.setup.h2()
+        dlg.setup.form['featured_leads'].setText('Lead')
+        dlg.setup.form['reserve'].setValue(.01)
+        dlg.preview_btn.click()
+        self.wait(dlg)
+        name = 'Lead/An Album/Test (feat. Guest).flac'
+        self.assertEqual(dlg.review.rows[0].text(0), name)
+        self.assertFalse(list(self.music.iterdir()))
+        with patch.object(ui, 'ask', return_value=True):
+            dlg.review.proceed.click()
+            self.wait(dlg)
+        self.assertFalse(dlg.report.errors)
+        copy = File(self.music/name)
+        self.assertEqual(copy['artist'], ['Lead'])
+        self.assertEqual(copy['albumartist'], ['Lead'])
+        self.assertEqual(copy['title'], ['Test (feat. Guest)'])
+        self.assertIn('replaygain_track_gain', copy)
+        self.assertEqual(path.read_bytes(), original)
         dlg.reject()
 
     def test_music_and_cover_preserves_player_settings_and_previews_in_place(self):
@@ -73,7 +105,7 @@ class DesktopSync(WorkspaceCase):
         opts = setup.options()
         self.assertEqual((opts.mode, opts.empty_trash), ('Update', False))
         self.assertEqual((opts.reserve, opts.artwork), (.03, 'JPEG'))
-        self.assertTrue(opts.external_cover and opts.replaygain and opts.omit_single_disc)
+        self.assertTrue(opts.external_cover and opts.replaygain and opts.omit_single_disc and opts.featured_titles)
         self.assertEqual(opts.folders, ('Album',))
         self.assertEqual(opts.discs, 'Combined')
         self.assertEqual(setup.example.text(), 'Panic/Dramophone.flac')
@@ -128,6 +160,9 @@ class DesktopSync(WorkspaceCase):
         dlg = self.window.sync.dialog
         dlg.setup.path.setText(str(self.music))
         dlg.setup.form['artwork'].setCurrentText('JPEG')
+        self.assertFalse(dlg.setup.options().featured_titles)
+        dlg.setup.form['featured_titles'].setChecked(True)
+        dlg.setup.form['featured_leads'].setText('Lead; Another')
         with patch.object(ui.QInputDialog, 'getText', return_value=('H2', True)):
             dlg.setup.save_profile()
         dlg.setup.form['artwork'].setCurrentText('Remove')
@@ -136,5 +171,7 @@ class DesktopSync(WorkspaceCase):
         dlg = self.window.sync.dialog
         dlg.setup.load(dlg.setup.profile.findText('H2'))
         self.assertEqual(dlg.setup.options().artwork, 'JPEG')
+        self.assertTrue(dlg.setup.options().featured_titles)
+        self.assertEqual(dlg.setup.options().featured_leads, 'Lead; Another')
         self.assertEqual(dlg.setup.path.text(), str(self.music))
         dlg.reject()

@@ -139,9 +139,20 @@ class Setup(QWidget):
         field(art, 'Maximum pixels', 'resolution', choice(['Original', 1200, 800, 600, 300]))
         field(art, 'Folder artwork', 'external_cover', QCheckBox('Include cover.jpg'))
         field(art, 'Single discs', 'omit_single_disc', QCheckBox('Omit disc tags on the device copy'))
+        field(art, 'Guest credits', 'featured_titles', QCheckBox('Move featured artists to titles'))
+        self.form['featured_titles'].setToolTip(
+            'Use the lead artist for player tags and folders. A saved artist grouping can select '
+            'the lead even when listed second. The library keeps the full credit.')
+        leads = QLineEdit()
+        leads.setPlaceholderText('Optional, separate names with semicolons')
+        field(art, 'Lead artists', 'featured_leads', leads)
+        self.form['featured_titles'].toggled.connect(leads.setEnabled)
+        leads.setEnabled(False)
+        art.addRow(label('For joint credits like Lead & Guest, enter Lead to get '
+                         'Lead / Album / Song (feat. Guest). Saved library groups also apply.', 'muted', True))
         field(art, 'Track ReplayGain', 'replaygain', QCheckBox('Normalize playback volume on this device'))
         art.addRow(row(button('Use H2 settings', self.h2), None))
-        art.addRow(label('Sets JPEG covers, single-disc omission and track gain. On Rockbox, select Track Gain '
+        art.addRow(label('Sets JPEG covers, guest titles, single-disc omission and track gain. On Rockbox, select Track Gain '
                          'with Prevent Clipping and 0 dB preamp. The library stays unchanged.', 'muted', True))
         storage = form('Storage && discovery')
         spin = QDoubleSpinBox()
@@ -180,7 +191,7 @@ class Setup(QWidget):
 
     def h2(self):
         self.form['artwork'].setCurrentText('JPEG')
-        for key in ('replaygain', 'omit_single_disc', 'external_cover'):
+        for key in ('replaygain', 'omit_single_disc', 'external_cover', 'featured_titles'):
             self.form[key].setChecked(True)
 
     def sample(self):
@@ -222,6 +233,8 @@ class Setup(QWidget):
         for key, widget in self.form.items():
             if isinstance(widget, QCheckBox):
                 value = widget.isChecked()
+            elif isinstance(widget, QLineEdit):
+                value = widget.text().strip()
             elif isinstance(widget, QDoubleSpinBox):
                 value = widget.value()
             elif key == 'resolution':
@@ -271,6 +284,8 @@ class Setup(QWidget):
             value = values[key]
             if isinstance(widget, QCheckBox):
                 widget.setChecked(value)
+            elif isinstance(widget, QLineEdit):
+                widget.setText(value)
             elif isinstance(widget, QDoubleSpinBox):
                 widget.setValue(value)
             elif key == 'filename':
