@@ -9,7 +9,7 @@ import zipfile
 
 from backups import library, retirement
 from backups.coverage import Coverage
-from ingest import album_cleanup, finalize_staging, records
+from ingest import album_cleanup, finalize_staging, records, staging_extras
 import mixie_archive_layout as layout
 import mixie_finalizer as final
 import mixie_staging as stage
@@ -96,13 +96,19 @@ def _stamp_tree(root):
     return (str(root), _inventory(root))
 
 
-def _covered_files(folder, files, coverage, exact):
-    """Retagging is permitted for known audio only. Sidecars need identical bytes."""
+def _covered_files(folder, files, coverage, exact, keep_extras):
+    """Check every audio file even if an earlier booklet needs preserving."""
+    extras = {}
     for leaf, digest in files.items():
         if digest in exact:
             continue
-        if not coverage._matches(leaf, digest, lambda name: (folder/name).open('rb')):
+        if Path(leaf).suffix.lower() not in stage.AUDIO and staging_extras.supported(leaf):
+            extras[leaf] = digest
+        elif not coverage._matches(leaf, digest, lambda name: (folder/name).open('rb')):
             raise RuntimeError(f'No verified library and backup match for {leaf}')
+    if extras and not keep_extras:
+        raise RuntimeError(f'Unmatched extras including {next(iter(extras))}. Preview with --keep-extras.')
+    return extras
 
 
 def _receipt_checks(plan, rows, batch):
@@ -132,7 +138,9 @@ def _bytes(folder):
 
 
 class Preview:
-    def __init__(self, service, progress):
+    def __init__(self, service, progress, *, keep_extras=False):
+        self.keep_extras = keep_extras
+        self.extras = {}
         self.service = service
         self.progress = progress
         self.state = final._state()
@@ -177,7 +185,9 @@ class Preview:
 
     def matches(self, folder, files):
         self._read_library()
-        _covered_files(folder, files, self.coverage, self.exact)
+        extra = _covered_files(folder, files, self.coverage, self.exact, self.keep_extras)
+        if extra:
+            self.extras[folder] = staging_extras.Extras.inspect(self.backups, folder, extra)
 
     @property
     def can_apply(self):
@@ -340,6 +350,11 @@ class Preview:
         for _, group, _ in self.groups:
             for source in group:
                 self.paths[Path(source['stage'])] = source['stage_hashes']
+        # A later source can block the entire group. Do not copy extras
+        # unless the group was approved as a whole.
+        self.extras = {p: e for p, e in self.extras.items() if p in self.paths}
+        self.extra_count = sum(len(e.files) for e in self.extras.values())
+        self.extra_bytes = sum(e.size for e in self.extras.values() if not e.exists)
         # A saved source scheduled for removal cannot also prove that an
         # interrupted copy will have a byte-identical survivor.
         for folder in self.unfinished:
@@ -348,7 +363,9 @@ class Preview:
         self.eligible = sum(_bytes(p) for p in self.paths)
         self.check()
         self.token = '' if self.blocked else retirement._id([
-            'staging-v2', self.before, self.plans, self.issues, self.imports, self.state, self.groups,
+            'staging-v3', self.keep_extras,
+            {str(p): (str(e.destination), e.files, e.size, e.exists) for p, e in self.extras.items()},
+            self.before, self.plans, self.issues, self.imports, self.state, self.groups,
             {str(p): data for p, data in self.paths.items()},
             {str(p): data for p, data in self.receipts.items()}])[:20]
         return self
@@ -372,8 +389,21 @@ class Preview:
         status = 'Verified' if self.blocked else 'Eligible'
         lines.extend([f'{status} staging copies · {_size(self.eligible)} (file sizes)',
                       ' · '.join(_count(n, label) for n, label in counts)])
+        if self.extras:
+            lines.append(f'Preserve {_count(self.extra_count, "extra file")} in .backups/Recovery/Extras '
+                         f'· {_size(self.extra_bytes)} to copy · Net file size reduction '
+                         f'{_size(self.eligible - self.extra_bytes)}')
+        try:
+            hashes = self.coverage.hashes if self.coverage is not None else None
+            held = retirement.retest_summary(self.state, hashes, self.library)
+        except ERRORS:
+            held = 'Could not inspect retest receipts'
+        if held:
+            lines.append(held + '. Staging cleanup leaves history in place.')
         labels = {stage._held(plan): name for name, plan in self.views.items()}
         details = [f'{status} · {_size(_bytes(p))} · {labels.get(p, p.name)}' for p in self.paths]
+        details.extend(f'Preserve · {_size(e.size)} · {_count(len(e.files), "extra file")} · {p.name}'
+                       for p, e in self.extras.items())
         details.extend('Kept · ' + line for line in self.keep)
         return '\n'.join(details + lines if details_first else lines + details)
 
@@ -383,6 +413,13 @@ class Preview:
         if not self.can_apply or not token or self.token != token:
             raise RuntimeError('Staging preview changed. No cleanup started. Preview again.')
         self.check()
+        if self.extras:
+            # Copy only unmatched extras, never an audio tree. Any failure
+            # here leaves all staged originals and their records in place.
+            for folder, extra in self.extras.items():
+                self.progress('Verifying extras · ' + folder.name)
+                extra.save(folder)
+            self.check()
         for folder, files in self.interrupted.items():
             stage.remove_copy(folder, files)
         if _unfinished():
@@ -391,18 +428,24 @@ class Preview:
         for plan in self.views.values():
             stage.compact_view(plan)
         for plans, group, rows in self.groups:
+            for src in group:
+                extra = self.extras.get(Path(src['stage']))
+                if extra:
+                    extra.verify()
             if any(os.path.lexists(s['source']) for s in group):
                 raise RuntimeError('An Inbox delivery reappeared. Preview again.')
-            final._cleanup_sources(group, rows, allow_source_cleanup=True)
+            final._cleanup_sources(group, rows, allow_source_cleanup=True, require_stage_only=True)
             stage.retire(plans.values())
         for folder, files in self.drops.items():
+            if folder in self.extras:
+                self.extras[folder].verify()
             if os.path.lexists(Path(sort.inbox_folder)/sort.staging_provenance(folder.name)['source_name']):
                 raise RuntimeError('An Inbox delivery reappeared. Preview again.')
             stage.remove_copy(folder, files)
         _move_registry()
 
 
-def run(service, token=None, progress=print):
+def run(service, token=None, progress=print, *, keep_extras=False):
     base = sort._safe_directory(sort.script_folder)
     for folder in (Path(sort.staging_folder), Path(sort.inbox_folder), Path(sort.music_library_folder)):
         sort._safe_directory(folder, missing_ok=True)
@@ -412,31 +455,47 @@ def run(service, token=None, progress=print):
                 raise RuntimeError('Overlapping storage folders. Nothing changed.')
     _check_idle()
     if token is None:
-        return Preview(service, progress).inspect()
+        return Preview(service, progress, keep_extras=keep_extras).inspect()
     with sort._staging_lock():
-        preview = Preview(service, progress).inspect()
+        preview = Preview(service, progress, keep_extras=keep_extras).inspect()
         preview.apply(token)
         return preview
 
 
 def cli(service, args):
+    keep_extras = args[:1] == ['--keep-extras']
+    if keep_extras:
+        args = args[1:]
     if args and (len(args) != 2 or args[0] != '--apply' or not re.fullmatch('[0-9a-f]{20}', args[1])):
         raise ValueError('Use --compact-staging for a fresh preview.')
-    result = run(service, args[1] if args else None)
+    result = run(service, args[1] if args else None, keep_extras=keep_extras)
     if args:
-        print('Staging cleanup finished. Library, backups and Review unchanged.')
+        print(f'Staging cleanup finished · {_size(result.eligible)} in working copies removed '
+              f'· {_size(result.extra_bytes)} in new extras · {_count(len(result.receipts), "record")} consolidated')
+        print('Library, existing backups and Review unchanged.')
+        if result.extras:
+            print('Preserved extras in .backups/Recovery/Extras.')
         return
-    from backups.storage import staging_sizes
+    from backups.storage import history_sizes, staging_sizes
     print(result.summary(details_first=True))
     print(' · '.join(f'{name} {_size(total)}' for name, total in staging_sizes().items()))
+    try:
+        history = history_sizes()
+    except ERRORS as error:
+        print(f'History totals unavailable · {error}')
+    else:
+        if any(history.values()):
+            print('Outside staging · ' + ' · '.join(f'{k} {_size(v)}' for k, v in history.items() if v))
     print('Preview only. No albums, backups or staging records changed.')
     if result.can_apply:
         if result.paths:
             print('Applying removes the listed working copies, including their original tags.')
         else:
             print('Only staging records would change. No music copies would be removed.')
-        print('Older releases cannot read the new database. Review the preview before applying.')
-        print('.venv/bin/python -B mixie.py --compact-staging --apply ' + result.token)
+        if result.receipts:
+            print('Older releases cannot read the new database. Review the preview before applying.')
+        flag = ' --keep-extras' if keep_extras else ''
+        print('.venv/bin/python -B mixie.py --compact-staging' + flag + ' --apply ' + result.token)
 
 
 def _references(value, transaction):

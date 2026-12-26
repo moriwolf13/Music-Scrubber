@@ -46,28 +46,42 @@ def _readback(root, library, notify=lambda _: None):
     return hashes
 
 
-def _release_closed_pins(state, hashes, library):
-    """Drop dependencies only for completed, fully backed-up album receipts."""
+def _receipt_candidates(state, hashes, library, *, retest_only=False):
+    """Explain each old dependency using the same checks as history migration.
+
+    No mutation or extra music reads. Only migration may write replacements.
+    """
     closed = {row.get('fingerprint') for txn in state['completed'].values()
               for row in txn.get('albums', [])}
-    by_hash = Counter(hashes.values())
-    converted = {}
+    by_hash = Counter(hashes.values()) if hashes is not None else None
+
+    def covered(name, digest):
+        # A historical absolute destination can be on a previous installation.
+        target = Path(name)
+        return ((target.is_relative_to(library) and '..' not in target.parts
+                 and hashes.get(target.relative_to(library).as_posix()) == digest)
+                or by_hash[digest] == 1)
+
     for key, row in state['finalized'].items():
-        if key not in closed or row['originals'].get('format') != final.SHARED_ORIGINALS_FORMAT:
+        if row['originals'].get('format') != final.SHARED_ORIGINALS_FORMAT:
+            continue
+        if retest_only and not _retest_row(row):
+            continue
+        if key not in closed:
+            yield key, None, 'cleanup not recorded as complete'
             continue
         entry = row.get('import_receipt', {})
         if not row.get('receipt') or entry.get('receipt') != row['receipt']:
+            yield key, None, 'output receipts disagree or are missing'
             continue
-        # Some old absolute destinations are on a previous installation.
-        # They can prove coverage by exact, unique bytes, never by filename.
-        def covered(name, digest):
-            target = Path(name)
-            return ((target.is_relative_to(library) and '..' not in target.parts
-                     and hashes.get(target.relative_to(library).as_posix()) == digest)
-                    or by_hash[digest] == 1)
+        if hashes is None:
+            yield key, None, 'need a migration preview to verify outputs'
+            continue
         if not all(covered(name, digest) for name, digest in row['receipt'].items()):
+            yield key, None, 'no exact verified output match'
             continue
         if any(os.path.lexists(src[k]) for src in row['sources'] for k in ('source', 'stage')):
+            yield key, None, 'source or staging copy still present'
             continue
         reduced = deepcopy(row)
         refs = reduced['originals']
@@ -78,9 +92,45 @@ def _release_closed_pins(state, hashes, library):
         try:
             final._validate_shared_originals(reduced)
         except final.FINALIZATION_ERRORS:
+            yield key, None, 'source ownership could not be verified'
+            continue
+        yield key, reduced, 'can use current backups'
+
+
+def _receipt_message(counts):
+    return 'Retest album receipts · ' + ' · '.join(f'{n} {reason}' for reason, n in counts.most_common())
+
+
+def _retest_row(row):
+    refs = row['originals'].get('deliveries')
+    return isinstance(refs, dict) and any(isinstance(ref, dict) and ref.get('library_retest')
+                                          for ref in refs.values())
+
+
+def retest_summary(state, hashes, library):
+    """A staging preview can explain pins, never release or promise to release one."""
+    counts = Counter(reason for _, _, reason in _receipt_candidates(state, hashes, library, retest_only=True))
+    if counts:
+        return _receipt_message(counts)
+    if any('library_retest' in json.dumps(txn) for txn in state['completed'].values()):
+        return 'Earlier cleanup records refer to a retest. Preview migration to check dependencies'
+    return ''
+
+
+def _release_closed_pins(state, hashes, library, *, migration=None):
+    """Drop dependencies only for completed, fully backed-up album receipts."""
+    converted = {}
+    counts = Counter()
+    for key, reduced, reason in _receipt_candidates(state, hashes, library):
+        row = state['finalized'][key]
+        if _retest_row(row):
+            counts[reason] += 1
+        if reduced is None:
             continue
         converted[key] = (row, reduced)
         state['finalized'][key] = reduced
+    if migration and counts:
+        migration.retest_summary = _receipt_message(counts)
     completed = {}
     for key, txn in state['completed'].items():
         changed = False
@@ -219,7 +269,7 @@ def retire(token=None, *, migration=None):
     hashes = _readback(root, library, notify)
     if _files(root / 'Library') != existing_zips:
         raise RuntimeError('Library backups changed during verification.')
-    converted = _release_closed_pins(state, hashes, library)
+    converted = _release_closed_pins(state, hashes, library, migration=migration)
     if migration:
         migration.changed_receipts = converted
     pins = json.dumps(state, ensure_ascii=False)
@@ -264,7 +314,7 @@ def retire(token=None, *, migration=None):
         if not match or pinned:
             if migration:
                 reason = 'active restore or receipt dependency' if pinned else 'unknown snapshot layout'
-                migration.protected.append(f'{path.name} · {reason}')
+                migration.protected.insert(0, f'{path.name} · {reason}')
                 if match:
                     coverage.archive(path, sort.zip_manifest(path))
             print('Retained snapshot:', path.name)
@@ -278,7 +328,7 @@ def retire(token=None, *, migration=None):
         if coverage.archive(path, inventory):
             queue(path, 'prior library ZIPs', before)
         elif migration:
-            migration.protected.append(f'{path.name} · incomplete verified library coverage')
+            migration.protected.insert(0, f'{path.name} · incomplete verified library coverage')
     changes = {doc: data for doc, data in changes.items()
                if work / 'library-snapshots' / Path(data['snapshot']).name in stamps}
     if migration:

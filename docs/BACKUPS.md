@@ -44,6 +44,20 @@ MIXIE keeps unrecognized ZIPs and those needed by import receipts. A change of l
 
 If an album ZIP is corrupt or unrecognized, MIXIE leaves it in place, finishes checking other albums and reports an incomplete backup. Resolve any reported failures before proceeding to cleanup.
 
+## Read the storage overview
+
+**Workstation → Settings → Storage and recovery** shows file sizes. Only the matching preview can tell you what MIXIE could remove. The entries below were previously grouped with older backups or omitted.
+
+| Entry | Location | What it holds |
+| --- | --- | --- |
+| Library snapshots | `.mixie_state/archive-v2/library-snapshots/` | Earlier full-library images. A single import receipt can still require an entire ZIP. |
+| Source snapshots | `.mixie_state/archive-v2/source-snapshots/` | Copies of earlier downloads and their inventories. |
+| Archive rollback | `.mixie_state/archive-v2/v1-rollback/` | Files preserved when the backup layout changed. |
+| Retest sessions | `.mixie-retest-sessions/` | Retest inventories and, for some older runs, the previous library, Inbox or staging folders. |
+| Other app state | Remaining files in `.mixie_state/` | Settings, review decisions, import history and other internal files. Staging records and earlier singles appear separately. |
+
+Keep these folders intact. **Preview staging** leaves this history in place. **Preview migration** checks history separately and lists protected library snapshots first. If an earlier retest supplied music, MIXIE can show why its receipts still need that snapshot. The staging preview reuses any library check it already performed for this explanation. A completed receipt that can use the current backups still needs a separate migration. Other receipts or missing recordings can keep the same snapshot protected.
+
 ## Inspect saved staging copies
 
 An empty Inbox or album list can coexist with saved downloads. A **saved source** is a copy of a delivery used to build albums. A **parked album** is an organized working copy kept after verification while other music from the same delivery waits for review. Either can be the only surviving copy of a file.
@@ -60,9 +74,25 @@ The preview works offline. For saved sources it can read the whole library and t
 | --- | --- |
 | Interrupted album | MIXIE checks files left behind while assembling an album. The report shows the folder, size, file count and how many files match the library and its ZIPs exactly. |
 | Parked album | MIXIE checks the finished album and its backup, then checks every working file against its original source. The verified working copy can be replaced with a small receipt. A shared source may still be needed. |
-| Independent source or fully verified group | The Inbox copy is absent. MIXIE checks ownership, outstanding work and coverage in the library and ZIPs. Retagged FLAC and MP3 files can match by encoded audio. Extra files such as artwork or booklets need an exact copy. |
+| Independent source or fully verified group | The Inbox copy is absent. MIXIE checks ownership, outstanding work and coverage in the library and ZIPs. Retagged FLAC and MP3 files can match by encoded audio. The default preview requires an exact backed-up copy of artwork, booklets and other files. |
 | Kept | Leave the files in place. Check the reason before taking action. A single unresolved file can protect a whole delivery. |
 | Records only | Consolidation can reduce the number of files even when no music is eligible. |
+
+If you changed the Inbox location, leave the new setting in place. MIXIE can check an older receipt from the original default `Inbox/` if it still matches the saved delivery and that name is absent from both Inboxes. A new download of the same name blocks cleanup of the affected source. No Inbox files are moved.
+
+### Keep unmatched extras
+
+Choose **Preview staging with extras** or run this offline preview.
+
+```bash
+.venv/bin/python -B mixie.py --compact-staging --keep-extras
+```
+
+If every recording has verified coverage, MIXIE can preserve unmatched artwork, cue sheets, booklets and notes under `.backups/Recovery/Extras/`, grouped by delivery with the original relative filenames. The preview shows the extra bytes to copy and the estimated net reduction. It writes no extras. An unmatched song, unknown file or conflicting recovery copy keeps the source in place.
+
+Only after separate approval does MIXIE save the extras and verify their checksums before removing the corresponding working copies. It makes no new album ZIPs. An interrupted run can reuse identical extras after a fresh preview. The two staging previews have separate confirmation tokens.
+
+### Interrupted work and confirmation
 
 An interrupted album can be incomplete. MIXIE checks every file, including artwork. A retagged FLAC or MP3 needs both identical encoded audio in the backed-up library and a byte-for-byte original in a saved source that will survive this cleanup. Other files need an exact match in the library and its current ZIPs. If MIXIE cannot account for a file or encounters an unfamiliar pending operation, it still reports the other verified copies but disables staging cleanup and record conversion. Keep the whole folder in place. Active repair journals and unsafe paths can still stop the check.
 

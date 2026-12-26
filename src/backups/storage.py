@@ -9,6 +9,29 @@ import mixie_archive_layout as layout
 import sort
 
 
+def history_sizes():
+    """Inventory local history without opening a ZIP or following paths from sessions."""
+    base = Path(archive.backup_folder).parent
+    state = layout.state(archive.backup_folder).parent
+    categories = {
+        ('archive-v2', 'library-snapshots'): 'Library snapshots',
+        ('archive-v2', 'source-snapshots'): 'Source snapshots',
+        ('archive-v2', 'v1-rollback'): 'Archive rollback',
+    }
+    totals = dict.fromkeys((*categories.values(), 'Retest sessions', 'Other app state'), 0)
+    for path in layout._files(state):
+        parts = path.relative_to(state).parts
+        if parts[0] == 'ingest':
+            continue  # Already included in staging_sizes().
+        category = categories.get(parts[:2], 'Other app state')
+        if parts[0] == 'superseded-singles':
+            category = 'Earlier singles'
+        totals[category] = totals.get(category, 0) + path.stat().st_size
+    for path in layout._files(base / '.mixie-retest-sessions'):
+        totals['Retest sessions'] += path.stat().st_size
+    return totals
+
+
 def space():
     root = Path(archive.backup_folder)
     work = layout.state(root)
@@ -19,15 +42,13 @@ def space():
         'Device backups': [root / 'Devices'],
         'Protected originals': [root / 'Recovery'],
         'Inbox': [Path(sort.inbox_folder)],
-        'Older backups and retests': [root / 'Originals', root / 'Retained',
-                                      work / 'source-snapshots', work / 'library-snapshots',
-                                      work / 'v1-rollback', root.parent / '.mixie-retest-sessions',
-                                      work.parent / 'superseded-singles'],
+        'Older backup ZIPs': [root / 'Originals', root / 'Retained'],
     }
     sizes = {}
     for title, folders in areas.items():
         sizes[title] = sum(path.stat().st_size for directory in folders for path in layout._files(directory))
     sizes.update(staging_sizes())
+    sizes.update(history_sizes())
     sizes['Available on backup drive'] = shutil.disk_usage(root if root.exists() else root.parent).free
     index = work.parent / 'album-index.json'
     verified = 'Run Backup Library to verify this location'
@@ -79,11 +100,16 @@ def action(request, progress):
         apply = mode == 'staging_apply'
         if apply and not request.get('token'):
             raise ValueError('Preview staging before cleaning it.')
-        preview = compact.run(mixie, request['token'] if apply else None, progress)
+        keep = request.get('keep_extras') is True
+        preview = compact.run(mixie, request['token'] if apply else None, progress, keep_extras=keep)
         if apply:
-            result.update(message='Staging cleanup complete. Library, backups and reviews unchanged.')
+            message = 'Staging cleanup complete. Library, existing backups and reviews unchanged.'
+            if preview.extras:
+                message += ' Preserved extras in .backups/Recovery/Extras.'
+            result.update(message=message)
         else:
             result.update(message=preview.summary(), staging=True, token=preview.token,
+                          keep_extras=keep, extra_count=preview.extra_count, extra_bytes=preview.extra_bytes,
                           eligible=preview.eligible, receipts=len(preview.receipts),
                           blocked=preview.blocked, can_compact=preview.can_apply)
     elif mode != 'space':

@@ -49,6 +49,7 @@ SOURCE_FILES = (
     "ingest/pairing.py",
     "ingest/plan.py",
     "ingest/records.py",
+    "ingest/staging_extras.py",
     "ingest/publish.py",
     "ingest/source_sequence.py",
     "ingest/workflow.py",

@@ -53,7 +53,9 @@ class Storage(QWidget):
         self.finish = button('Retire verified history…', self.discard)
         self.inspect = button('Preview staging', lambda: self.run('staging_preview'))
         self.clean = button('Clean staging…', self.clean_staging)
-        layout.addWidget(row(self.preview, self.inspect, None))
+        self.with_extras = button('Preview staging with extras', lambda: self.run('staging_extras'))
+        self.with_extras.setToolTip('Keep unmatched artwork, notes and cue sheets in .backups/Recovery/Extras.')
+        layout.addWidget(row(self.preview, self.inspect, self.with_extras, None))
         layout.addWidget(row(self.recover, None, self.finish, self.clean))
         self.clock = QTimer(self)
         self.clock.setInterval(1000)
@@ -85,12 +87,15 @@ class Storage(QWidget):
         if total:
             message.append(f'Remove {size(total)} of listed staging copies? Original tags on these copies '
                            'will be lost. Shared disk blocks can reduce actual space freed.')
+        if self.data.get('extra_count'):
+            message.append(f"Preserve {self.data['extra_count']} extra files in .backups/Recovery/Extras "
+                           f"({size(self.data['extra_bytes'])} to copy) before cleanup.")
         if count:
             message.append(f'Merge {count} staging records into the local database? '
                            'Older releases cannot read these records.')
         if not total:
             message.append('No music copies will be removed.')
-        message.append('Inbox, library, backups and pending reviews will stay in place.')
+        message.append('Inbox, library, existing backups and pending reviews will stay in place.')
         if ask(self, self.clean.text().rstrip('…'), '\n\n'.join(message)):
             self.run('staging_apply')
 
@@ -123,7 +128,10 @@ class Storage(QWidget):
     def run(self, action, numbers=()):
         if self.owner.process:
             return
-        request = dict(op='storage', action=action, token=self.data.get('token', ''), numbers=numbers)
+        keep = action == 'staging_extras' or (action == 'staging_apply' and self.data.get('keep_extras', False))
+        if action == 'staging_extras':
+            action = 'staging_preview'
+        request = dict(op='storage', action=action, keep_extras=keep, token=self.data.get('token', ''), numbers=numbers)
         self.data = {}
         self.setEnabled(False)
         self.tree.clear()
@@ -149,9 +157,10 @@ class Storage(QWidget):
         self.clock.stop()
         self.data = data
         staging = data.get('staging', False)
-        self.search.setVisible(not staging)
-        self.tree.setVisible(not staging)
-        self.message.setMaximumHeight(16777215 if staging else 125)
+        show_tracks = bool(data.get('tracks'))
+        self.search.setVisible(show_tracks)
+        self.tree.setVisible(show_tracks)
+        self.message.setMaximumHeight(125 if show_tracks else 16777215)
         self.path.setText(f'{data["library"]}    ·    Last full check   {data["verified"]}')
         while self.grid.count():
             self.grid.takeAt(0).widget().deleteLater()
@@ -159,8 +168,12 @@ class Storage(QWidget):
             self.grid.addWidget(label(title, 'muted'), i//2, i%2*2)
             self.grid.addWidget(label(size(value), 'sub'), i//2, i%2*2+1)
         self.message.setPlainText(data.get('message',
-            'Preview staging checks working copies and import records. Preview migration checks older backups '
-            'and retests for missing recordings. Both previews leave your files in place.'))
+            'Preview staging checks working copies. The extras option preserves unmatched artwork, '
+            'notes and booklets under Recovery if you approve cleanup.\n\n'
+            'Library snapshots, source snapshots and archive rollback are older backups in .mixie_state. '
+            'Retest sessions can hold previous music and work in progress. Preview migration checks '
+            'which older copies have verified replacements.\n\n'
+            'Sizes show stored files. Only a preview can estimate what you can reclaim.'))
         self.tree.blockSignals(True)
         for name, count, sha in data.get('tracks', ()):
             item = QTreeWidgetItem(self.tree, [name, size(count), sha])

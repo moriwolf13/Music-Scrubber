@@ -100,6 +100,7 @@ class Migration:
         self.eligible = 0
         self.inbox = Path(sort.inbox_folder)
         self.changed_receipts = 0
+        self.retest_summary = ''
         self.protected = []
 
     def event(self, message):
@@ -195,6 +196,8 @@ class Migration:
         summary = [f'{self.eligible / 1024**3:.2f} GiB eligible · {len(self.tracks)} unmatched recordings',
                    f'{self.changed_receipts} completed album receipts can use current backups.']
         summary += [f'{k} · {v / 1024**3:.2f} GiB' for k, v in sorted(totals.items())]
+        if self.retest_summary:
+            summary.append(self.retest_summary)
         if changes:
             summary.append('Finishing permanently ends rollback for ' +
                            ', '.join(sorted(doc.parent.name for doc in changes)))

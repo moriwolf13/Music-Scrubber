@@ -259,7 +259,13 @@ def _validate_shared_originals(row, batch=None):
             if not reference['library_retest'] or mixie_retest_report.reference(source,reference['library_retest']) != reference['library_retest']:
                 raise RuntimeError('Retest recovery image does not prove the original input.')
         elif set(reference) == {'archive', 'claimed_audio_sha256'}:
-            batch.validate(source, reference['archive'])
+            # The shared-archive descriptor checks the configured Inbox
+            # boundary but its identity depends only on the pinned bytes.
+            # Use a read-only copy after _check_source_record validated both
+            # locations. Never rewrite ownership or a cleanup transaction.
+            expected = Path(sort.inbox_folder) / source['source_name']
+            check = source if Path(source['source']) == expected else {**source, 'source': str(expected)}
+            batch.validate(check, reference['archive'])
         else:
             raise RuntimeError('Invalid shared-originals delivery reference.')
     provenance = row['import_receipt']['source_manifest'].get('provenance') or {}
@@ -648,7 +654,31 @@ def _quarantine_root(identifier):
     return sort._safe_directory(backup / identifier, create=True)
 
 
-def _check_source_record(source, *, archived_row=None):
+def _historical_inbox(source):
+    """The original default Inbox is known, even without a settings history.
+
+    Only an absent, private delivery can use the old path as evidence. Derive
+    both paths locally. Neither location can become a move or deletion target.
+    """
+    name = source['source_name']
+    previous = Path(sort.script_folder) / constants.inbox_folder_name
+    current = Path(sort.inbox_folder)
+    proof = source['provenance']
+    if (not sort._safe_name(name) or source['source'] != str(previous / name)
+            or previous == current or proof.get('album_storage') != 'private'
+            or proof.get('source_name') != name or proof.get('import_name') != source['name']
+            or source['stage'] != str(sort.delivery_folder(proof))):
+        raise RuntimeError('Source does not match the current Inbox or original default Inbox.')
+    for folder in (previous, current):
+        sort._safe_directory(folder, missing_ok=True)
+        try:
+            (folder / name).lstat()
+        except FileNotFoundError:
+            continue
+        raise RuntimeError('A delivery exists in the current or previous Inbox. Both kept.')
+
+
+def _check_source_record(source, *, archived_row=None, stage_only=False):
     """The journal cannot redefine a delivery's immutable staging provenance."""
     name, original_name = source['name'], source['source_name']
     if not sort._safe_name(name) or not sort._safe_name(original_name):
@@ -657,7 +687,9 @@ def _check_source_record(source, *, archived_row=None):
                               ('stage', sort.delivery_folder(source['provenance']).parent, name)):
         parent = sort._safe_directory(root, missing_ok=archived_row is not None)
         if Path(source[field]) != parent / leaf:
-            raise RuntimeError('Finalization source escaped the configured folder.')
+            if field != 'source' or (archived_row is None and not stage_only):
+                raise RuntimeError('Finalization source escaped the configured folder.')
+            _historical_inbox(source)
     provenance = sort.staging_provenance(name, verify_payload=False)
     closed = False
     if archived_row is not None and provenance != source['provenance']:
@@ -682,7 +714,7 @@ def _check_source_record(source, *, archived_row=None):
 
 
 def _check_retained_source(source, *, stage_only=False):
-    _check_source_record(source)
+    _check_source_record(source, stage_only=stage_only)
     if not stage_only:
         _check_source_item(Path(source['source']), source['source_hashes'], kind=source['source_kind'])
     _check_source_item(Path(source['stage']), source['stage_hashes'], kind='directory')
@@ -691,7 +723,7 @@ def _check_retained_source(source, *, stage_only=False):
 def _cleanup_items(txn, quarantined, *, working=None):
     items, names = [], {'inbox': set(), 'stage': set()}
     for source in txn['sources']:
-        _check_source_record(source)
+        _check_source_record(source, stage_only=source['name'] in txn.get('stage_only', ()))
         for category, path_field, name_field, expected_field, kind in (
                 ('inbox', 'source', 'source_name', 'source_hashes', source['source_kind']),
                 ('stage', 'stage', 'name', 'stage_hashes', 'directory')):
@@ -1254,7 +1286,7 @@ def _cleanup_id(sources, rows):
                     sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
-def _cleanup_sources(sources, rows, *, allow_source_cleanup, loose_files=False):
+def _cleanup_sources(sources, rows, *, allow_source_cleanup, loose_files=False, require_stage_only=False):
     if not allow_source_cleanup:
         return
     sources = sorted(sources, key=lambda source: (source['source_name'], source['name']))
@@ -1266,6 +1298,8 @@ def _cleanup_sources(sources, rows, *, allow_source_cleanup, loose_files=False):
     if loose_files:
         transaction['scope'] = 'loose_files'
     stage_only = {s['name'] for s in sources if not os.path.lexists(s['source'])}
+    if require_stage_only and len(stage_only) != len(sources):
+        raise RuntimeError('Inbox delivery appeared. Keep both copies and preview again.')
     stage_only.update(name for row in rows for name, ref in row['originals'].get('deliveries', {}).items()
                       if ref.get('unavailable') == 'inbox_absent')
     if stage_only:

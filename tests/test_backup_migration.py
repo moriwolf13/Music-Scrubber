@@ -119,6 +119,21 @@ class ArchiveMigration(WorkspaceCase):
         self.assertFalse(layout.read(self.doc).get('library_only'))
         self.assertEqual(self.run_cmd('--migrate-backups').eligible, 0)
 
+    def test_pinned_snapshot_is_visible_ahead_of_long_protected_list(self):
+        archive = self.prepare()
+        for i in range(20):
+            (self.parked/f'asset-{i}.bin').write_bytes(b'no replacement')
+        state = final._state()
+        state['completed']['old'] = {'library_retest':self.session.name}
+        final._write(state)
+        plan = self.run_cmd('--migrate-backups')
+        self.assertIn(archive.name, plan.summary)
+        self.assertIn('active restore or receipt dependency', plan.summary)
+        self.assertIn('further protected items', plan.summary)
+        self.assertIn('Earlier cleanup', retirement.retest_summary(state, None, self.library))
+        self.assertEqual(final._state(), state)
+        self.assertTrue(archive.is_file())
+
     def test_unlisted_zip_in_parked_library_is_preserved_even_if_tracks_match(self):
         self.prepare()
         extra = self.previous / 'manual.zip'

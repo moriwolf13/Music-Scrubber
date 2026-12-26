@@ -176,6 +176,11 @@ def visible_tree(backup, *, recovering=False):
     counts = {'Library': 0, 'Originals': 0}
     retained = 0
     def recovery(rel):
+        if rel.parts[:2] == ('Recovery', 'Extras'):
+            if len(rel.parts) == 2:
+                return True
+            import re
+            return bool(re.search(r'--mixie-[0-9a-f]{16}(?:-[0-9a-f]{16})?$', rel.parts[2]))
         return (rel.parts[0] == 'Recovery' and (len(rel.parts) == 1 or
                 (rel.parts[1].startswith('prior-copies-archived-view-') and
                  sort._is_sha256(rel.parts[1].removeprefix('prior-copies-archived-view-')))))
@@ -209,7 +214,8 @@ def visible_tree(backup, *, recovering=False):
                 store._regular(path, peer=partial)
             else:
                 regular(path)
-            if len(rel.parts) >= 3 and recovery(rel):
+            if (len(rel.parts) >= (4 if rel.parts[:2] == ('Recovery', 'Extras') else 3)
+                    and recovery(rel)):
                 continue
             if len(rel.parts) == 3 and rel.parts[0] in counts and path.suffix == '.zip':
                 counts[rel.parts[0]] += 1
