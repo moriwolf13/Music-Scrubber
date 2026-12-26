@@ -36,9 +36,14 @@ def _check_idle():
     for journal in ('stage-intake.json', 'source-relocation.json', 'album-replacement.json'):
         if os.path.lexists(records.root() / journal):
             raise RuntimeError('Resume the interrupted staging operation first.')
-    for folder in (Path(sort.staging_folder), records.media(), sort.original_store()):
-        if folder.is_dir() and any(p.name.startswith('.mixie-pending-') for p in folder.iterdir()):
-            raise RuntimeError(f'Unfinished work in {folder}. Preserve it for recovery.')
+
+
+def _unfinished():
+    # Album assembly uses a temporary directory beside the index or on the
+    # staging volume. Intake and retirement folders have different owners.
+    areas = {Path(sort.staging_folder), records.root(), records.media(), sort.original_store()}
+    return sorted(p for area in areas if area.is_dir() for p in area.iterdir()
+                  if p.name.startswith('.mixie-pending-'))
 
 
 def _receipts():
@@ -141,6 +146,10 @@ class Preview:
         self.views = {}
         self.groups = []
         self.keep = []
+        self.unfinished = _unfinished()
+        self.interrupted = {}
+        self.diagnostics = []
+        self.blocked = False
         self.coverage = None
         self.coverage_error = None
         self.batch = final._SharedOriginalBatchProof()
@@ -152,7 +161,7 @@ class Preview:
         return [_stamp_tree(path) for path in (self.library, self.backups / 'Library',
                 Path(sort.staging_folder), records.root(), Path(sort.inbox_folder))]
 
-    def matches(self, folder, files):
+    def _read_library(self):
         if self.coverage_error is not None:
             raise RuntimeError(self.coverage_error)
         if self.coverage is None:
@@ -165,7 +174,84 @@ class Preview:
                 raise
             self.coverage = Coverage(self.library, hashes)
             self.exact = set(hashes.values())
+
+    def matches(self, folder, files):
+        self._read_library()
         _covered_files(folder, files, self.coverage, self.exact)
+
+    @property
+    def can_apply(self):
+        return not self.blocked and bool(self.paths or self.receipts)
+
+    def _retained_originals(self, wanted):
+        """Use a receipt as a lookup hint. Recheck the retained file itself."""
+        root = sort.original_store()
+        found = set()
+        if not wanted or not root.is_dir():
+            return found
+        for path in sorted(root.iterdir()):
+            if path in self.paths or path in self.unfinished:
+                continue
+            try:
+                source = sort.staging_provenance(path.name, verify_payload=False)
+                if not source or sort.delivery_folder(source) != path:
+                    continue
+                for name, digest in source['payload_hashes'].items():
+                    if digest in wanted and digest not in found:
+                        candidate = path / name
+                        layout.regular(candidate)
+                        if sort.file_checksum(candidate).hex() == digest:
+                            found.add(digest)
+            except ERRORS:
+                # An invalid or unavailable receipt cannot establish coverage.
+                continue
+            if found == wanted:
+                break
+        return found
+
+    def _inspect_unfinished(self, folder):
+        relative = folder.relative_to(sort.script_folder)
+        label = f'Interrupted work · {relative}'
+        self.progress('Checking ' + str(relative))
+        try:
+            if (folder.parent not in (records.root(), Path(sort.staging_folder))
+                    or not re.fullmatch(r'\.mixie-pending-album-[a-z0-9_]{8}', folder.name)
+                    or not folder.is_dir() or folder.is_symlink()):
+                raise RuntimeError('Unrecognized or unfinished operation')
+            label = f'Interrupted album · {relative} · {_size(_bytes(folder))}'
+            if any(folder.name in pin for pin in self.pins):
+                raise RuntimeError('A review or import still references this folder')
+            # _build only ever creates a single child named album. A file
+            # outside it is never a cleanup candidate, even if bytes match.
+            if set(folder.iterdir()) != {folder/'album'} or not (folder/'album').is_dir():
+                raise RuntimeError('Unexpected working folder layout')
+            files = sort.file_manifest(folder)
+            sort._validate_payload_manifest(files, case_sensitive=True)
+            label += ' · ' + _count(len(files), 'file')
+            if not any(Path(name).suffix.lower() in stage.AUDIO for name in files):
+                raise RuntimeError('No recognizable tracks to verify')
+            # A half-built album has no commit receipt of its own. Every
+            # file must have an exact survivor. A retagged recording also
+            # needs verified audio in the current library and its album ZIP.
+            self._read_library()
+            changed = {n: h for n, h in files.items() if h not in self.exact}
+            label += f' · {len(files)-len(changed)}/{len(files)} exact library and ZIP matches'
+            originals = self._retained_originals(set(changed.values()))
+            audio = {n for n, h in changed.items() if Path(n).suffix.lower() in ('.flac', '.mp3')
+                     and self.coverage._matches(n, h, lambda leaf: (folder/leaf).open('rb'))}
+            if changed:
+                retained = sum(h in originals for h in changed.values())
+                label += (f' · Remaining files with matching backed-up audio {len(audio)}/{len(changed)}'
+                          f' · Exact saved source {retained}/{len(changed)}')
+            missing = [n for n, h in changed.items() if n not in audio or h not in originals]
+            if missing:
+                examples = ', '.join(missing[:3])
+                raise RuntimeError(f'Could not verify {_count(len(missing), "file")} including {examples}')
+            self.interrupted[folder] = files
+            self.diagnostics.append(label)
+        except ERRORS as exc:
+            self.blocked = True
+            self.diagnostics.append(f'{label} · Kept for recovery · {exc}')
 
     def detached(self, folder):
         """An unindexed delivery may be a user's last copy, even with empty Inbox."""
@@ -236,7 +322,7 @@ class Preview:
                 self.keep.append(f'{min(names)} ({len(names)} albums, {len(sources)} sources) · {exc}')
         root = sort.original_store()
         for folder in sorted(root.iterdir()) if root.is_dir() else []:
-            if folder.name in linked:
+            if folder.name in linked or folder in self.unfinished:
                 continue
             self.progress('Checking saved source · ' + folder.name)
             try:
@@ -247,40 +333,60 @@ class Preview:
         known = {stage._held(p) for p in self.plans.values()}
         area = records.media()
         for item in sorted(area.iterdir()) if area.exists() else []:
-            if item.is_dir() and item != root and item not in known:
+            if item.is_dir() and item != root and item not in known and item not in self.unfinished:
                 self.keep.append(f'{item.name} · No active album mapping, kept for recovery')
-        self.check()
-        self.paths = {**self.drops, **{stage._held(p): p['payload_hashes'] for p in self.views.values()}}
+        self.paths = {**self.drops,
+                      **{stage._held(p): p['payload_hashes'] for p in self.views.values()}}
         for _, group, _ in self.groups:
             for source in group:
                 self.paths[Path(source['stage'])] = source['stage_hashes']
+        # A saved source scheduled for removal cannot also prove that an
+        # interrupted copy will have a byte-identical survivor.
+        for folder in self.unfinished:
+            self._inspect_unfinished(folder)
+        self.paths.update(self.interrupted)
         self.eligible = sum(_bytes(p) for p in self.paths)
-        self.token = retirement._id(['staging-v1', self.before, self.plans, self.issues, self.imports,
-             self.state, self.groups, {str(p): data for p, data in self.paths.items()},
-             {str(p): data for p, data in self.receipts.items()}])[:20]
+        self.check()
+        self.token = '' if self.blocked else retirement._id([
+            'staging-v2', self.before, self.plans, self.issues, self.imports, self.state, self.groups,
+            {str(p): data for p, data in self.paths.items()},
+            {str(p): data for p, data in self.receipts.items()}])[:20]
         return self
 
     def check(self):
-        if (self.inventory() != self.before or self.state != final._state() or stage.records() != self.plans
+        _check_idle()
+        if (_unfinished() != self.unfinished or self.inventory() != self.before
+                or self.state != final._state() or stage.records() != self.plans
                 or self.service.load_review_queue() != self.issues
                 or [self.service._verified_imports(), self.service.load_completed_reviews()] != self.imports):
             raise RuntimeError('Storage changed while checking. Run the preview again.')
 
-    def summary(self):
+    def summary(self, *, details_first=False):
         counts = [(len(self.drops), 'independent source'), (len(self.views), 'parked album'),
                   (len(self.groups), 'fully verified group'), (len(self.receipts), 'JSON record')]
-        lines = [f'{_size(self.eligible)} of staging copies eligible (file sizes)',
-                 ' · '.join(_count(n, label) for n, label in counts) + ' to consolidate']
+        if self.interrupted:
+            counts.insert(-1, (len(self.interrupted), 'interrupted album'))
+        lines = list(self.diagnostics)
+        if self.blocked:
+            lines.append('Staging cleanup and record conversion paused. Preserve the unfinished work.')
+        status = 'Verified' if self.blocked else 'Eligible'
+        lines.extend([f'{status} staging copies · {_size(self.eligible)} (file sizes)',
+                      ' · '.join(_count(n, label) for n, label in counts)])
         labels = {stage._held(plan): name for name, plan in self.views.items()}
-        lines.extend(f'Eligible · {_size(_bytes(p))} · {labels.get(p, p.name)}'
-                     for p in self.paths)
-        lines.extend('Kept · ' + line for line in self.keep)
-        return '\n'.join(lines)
+        details = [f'{status} · {_size(_bytes(p))} · {labels.get(p, p.name)}' for p in self.paths]
+        details.extend('Kept · ' + line for line in self.keep)
+        return '\n'.join(details + lines if details_first else lines + details)
 
     def apply(self, token):
-        if not token or self.token != token or not (self.paths or self.receipts):
+        if self.blocked:
+            raise RuntimeError('Unverified unfinished work. No cleanup started. Preview staging again.')
+        if not self.can_apply or not token or self.token != token:
             raise RuntimeError('Staging preview changed. No cleanup started. Preview again.')
         self.check()
+        for folder, files in self.interrupted.items():
+            stage.remove_copy(folder, files)
+        if _unfinished():
+            raise RuntimeError('Unfinished work detected. Preserve it and preview again.')
         records.migrate(self.receipts)
         for plan in self.views.values():
             stage.compact_view(plan)
@@ -321,10 +427,10 @@ def cli(service, args):
         print('Staging cleanup finished. Library, backups and Review unchanged.')
         return
     from backups.storage import staging_sizes
+    print(result.summary(details_first=True))
     print(' · '.join(f'{name} {_size(total)}' for name, total in staging_sizes().items()))
-    print(result.summary())
     print('Preview only. No albums, backups or staging records changed.')
-    if result.paths or result.receipts:
+    if result.can_apply:
         if result.paths:
             print('Applying removes the listed working copies, including their original tags.')
         else:

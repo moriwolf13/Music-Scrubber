@@ -45,9 +45,13 @@ def staging_sizes():
     stage = Path(sort.staging_folder)
     media = records.media()
     control = records.root()
+    drops = sort.original_store()
     for root in (stage, control):
         for path in layout._files(root):
-            if path.is_relative_to(media):
+            if any(path.is_relative_to(area) and path.relative_to(area).parts[0].startswith('.mixie-pending-')
+                   for area in (root, media, drops)):
+                category = 'Unfinished staging'
+            elif path.is_relative_to(media):
                 head = path.relative_to(media).parts[0]
                 if head == 'original-drops':
                     category = 'Saved sources'
@@ -61,7 +65,7 @@ def staging_sizes():
                 category = 'Active staging'
             else:
                 category = 'Staging records'
-            totals[category] += path.stat().st_size
+            totals[category] = totals.get(category, 0) + path.stat().st_size
     return totals
 
 
@@ -81,7 +85,7 @@ def action(request, progress):
         else:
             result.update(message=preview.summary(), staging=True, token=preview.token,
                           eligible=preview.eligible, receipts=len(preview.receipts),
-                          can_compact=bool(preview.paths or preview.receipts))
+                          blocked=preview.blocked, can_compact=preview.can_apply)
     elif mode != 'space':
         migration = Migration(mode, request.get('token', ''), request.get('numbers', ()), progress).run()
         result['message'] = migration.summary

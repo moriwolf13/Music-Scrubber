@@ -169,7 +169,9 @@ class Storage(QWidget):
         self.tree.blockSignals(False)
         self.setEnabled(True)
         self.buttons()
-        if staging and data['receipts'] and not data['eligible']:
+        if staging and data.get('blocked'):
+            self.status.setText('Preview only · Unfinished work needs review · Cleanup disabled')
+        elif staging and data['receipts'] and not data['eligible']:
             self.status.setText(f"Preview complete · {data['receipts']} records only · No music to remove")
         elif 'token' in data:
             self.status.setText('Preview complete · ' + size(data['eligible']) + ' eligible for cleanup')

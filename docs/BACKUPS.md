@@ -58,10 +58,13 @@ The preview works offline. For saved sources it can read the whole library and t
 
 | Preview result | How to interpret it |
 | --- | --- |
+| Interrupted album | MIXIE checks files left behind while assembling an album. The report shows the folder, size, file count and how many files match the library and its ZIPs exactly. |
 | Parked album | MIXIE checks the finished album and its backup, then checks every working file against its original source. The verified working copy can be replaced with a small receipt. A shared source may still be needed. |
 | Independent source or fully verified group | The Inbox copy is absent. MIXIE checks ownership, outstanding work and coverage in the library and ZIPs. Retagged FLAC and MP3 files can match by encoded audio. Extra files such as artwork or booklets need an exact copy. |
 | Kept | Leave the files in place. Check the reason before taking action. A single unresolved file can protect a whole delivery. |
 | Records only | Consolidation can reduce the number of files even when no music is eligible. |
+
+An interrupted album can be incomplete. MIXIE checks every file, including artwork. A retagged FLAC or MP3 needs both identical encoded audio in the backed-up library and a byte-for-byte original in a saved source that will survive this cleanup. Other files need an exact match in the library and its current ZIPs. If MIXIE cannot account for a file or encounters an unfamiliar pending operation, it still reports the other verified copies but disables staging cleanup and record conversion. Keep the whole folder in place. Active repair journals and unsafe paths can still stop the check.
 
 **Clean staging** removes the listed working copies after confirmation, including any old tags unique to them. **Consolidate records** appears when only records can change. The terminal prints a separate command with a token for the exact preview. Applying repeats the checks. After changes or an interruption, preview again. Preserve any recovery directories if MIXIE reports unfinished work.
 
