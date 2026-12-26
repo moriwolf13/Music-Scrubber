@@ -35,7 +35,7 @@ def current():
 def paths():
     state = rt.ROOT / '.mixie_state'
     return {'library': Path(sort.music_library_folder), 'inbox': Path(sort.inbox_folder),
-            'staging': Path(sort.staging_folder), 'provenance': rt.ROOT / '.staging-provenance',
+            'staging': Path(sort.staging_folder), 'provenance': sort.staging_db.root(base=rt.ROOT),
             'ledger': layout.ledger(rt.BACKUP), 'previous-retest': pointer(),
             **{n:rt.ROOT / n for n in (*rt.STATE_NAMES, '.review_artwork')},
             **{n:state / n for n in ('review-answers','album-folders','album-browser','superseded-singles')}}

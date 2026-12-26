@@ -48,7 +48,7 @@ class LookupRefreshTests(WorkspaceCase):
                           self.issue["tracks"][0]: {"recording_id": "rec-a", "title": "Song", "artist": "Artist",
                                                     "disc": 1, "number": 1}}}
         self.original_bytes = {path: path.read_bytes() for path in (
-            self.original, self.path, sort._provenance_path(self.stage_root.name))}
+            self.original, self.path, sort.staging_db.database())}
         self.addCleanup(self.assert_sources_unchanged)
 
     def clear_caches(self):

@@ -44,6 +44,8 @@ When an artist folder contains several albums, MIXIE can clear each verified alb
 
 For albums left by earlier runs, [preview and clear verified folders offline](docs/LIBRARY_RETEST.md#clear-finished-albums-from-an-earlier-run) without starting a new scan.
 
+If staging looks empty but still takes up space, open **Workstation → Settings → Storage and recovery → Preview staging**. This checks saved sources, parked albums and staging records without starting an import. Read [how staging cleanup works](docs/BACKUPS.md#inspect-saved-staging-copies) before making changes. Older releases cannot read the new staging database.
+
 Older installation with a large backup folder? After checking the library, use **Workstation → Settings → Storage and recovery → Preview migration**. You can recover missing music without deleting anything. Read the [backup guide](docs/BACKUPS.md) before retiring history.
 
 ## Sync a player

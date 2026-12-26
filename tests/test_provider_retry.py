@@ -75,7 +75,7 @@ class ProviderRetryTests(StagedFixture):
         with patch.object(sys, 'argv', ['mixie.py', '--queue-status']):
             mixie.main()
         self.assertIn('awaiting provider | Offline | 2 tracks', self.log.getvalue())
-        self.assertEqual(2, len(list(self.stage.rglob('*.flac'))))
+        self.assertEqual(2, len(self.scanned_music()))
         self.assertFalse(list(self.library.rglob('*.flac')))
         self.ingest()
         self.assertEqual([], mixie.load_review_queue())

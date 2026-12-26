@@ -51,7 +51,10 @@ class Storage(QWidget):
         self.preview = button('Preview migration', lambda: self.run('preview'), 'primary')
         self.recover = button('Recover selected', self.copy)
         self.finish = button('Retire verified history…', self.discard)
-        layout.addWidget(row(self.preview, self.recover, None, self.finish))
+        self.inspect = button('Preview staging', lambda: self.run('staging_preview'))
+        self.clean = button('Clean staging…', self.clean_staging)
+        layout.addWidget(row(self.preview, self.inspect, None))
+        layout.addWidget(row(self.recover, None, self.finish, self.clean))
         self.clock = QTimer(self)
         self.clock.setInterval(1000)
         self.clock.timeout.connect(self.tick)
@@ -74,7 +77,27 @@ class Storage(QWidget):
         return [i+1 for i in range(self.tree.topLevelItemCount())
                 if self.tree.topLevelItem(i).checkState(0) == Qt.CheckState.Checked]
 
+    def clean_staging(self):
+        if not self.data.get('can_compact'):
+            return
+        total, count = self.data['eligible'], self.data['receipts']
+        message = []
+        if total:
+            message.append(f'Remove {size(total)} of listed staging copies? Original tags on these copies '
+                           'will be lost. Shared disk blocks can reduce actual space freed.')
+        if count:
+            message.append(f'Merge {count} staging records into the local database? '
+                           'Older releases cannot read these records.')
+        if not total:
+            message.append('No music copies will be removed.')
+        message.append('Inbox, library, backups and pending reviews will stay in place.')
+        if ask(self, self.clean.text().rstrip('…'), '\n\n'.join(message)):
+            self.run('staging_apply')
+
     def buttons(self, *_):
+        records_only = self.data.get('receipts') and not self.data.get('eligible')
+        self.clean.setText('Consolidate records…' if records_only else 'Clean staging…')
+        self.clean.setEnabled(bool(self.data.get('can_compact')))
         count = len(self.selected())
         self.recover.setText(f'Recover selected ({count})')
         self.recover.setEnabled(bool(count))
@@ -125,6 +148,10 @@ class Storage(QWidget):
     def ready(self, data):
         self.clock.stop()
         self.data = data
+        staging = data.get('staging', False)
+        self.search.setVisible(not staging)
+        self.tree.setVisible(not staging)
+        self.message.setMaximumHeight(16777215 if staging else 125)
         self.path.setText(f'{data["library"]}    ·    Last full check   {data["verified"]}')
         while self.grid.count():
             self.grid.takeAt(0).widget().deleteLater()
@@ -132,8 +159,8 @@ class Storage(QWidget):
             self.grid.addWidget(label(title, 'muted'), i//2, i%2*2)
             self.grid.addWidget(label(size(value), 'sub'), i//2, i%2*2+1)
         self.message.setPlainText(data.get('message',
-            'Preview checks the current library, album ZIPs and older copies. Nothing is selected for recovery '
-            'automatically. Copy missing recordings to Inbox, ingest them, then preview again.'))
+            'Preview staging checks working copies and import records. Preview migration checks older backups '
+            'and retests for missing recordings. Both previews leave your files in place.'))
         self.tree.blockSignals(True)
         for name, count, sha in data.get('tracks', ()):
             item = QTreeWidgetItem(self.tree, [name, size(count), sha])
@@ -142,5 +169,9 @@ class Storage(QWidget):
         self.tree.blockSignals(False)
         self.setEnabled(True)
         self.buttons()
-        self.status.setText('Preview complete · ' + size(data['eligible']) + ' eligible for cleanup'
-                            if 'token' in data else 'Storage overview')
+        if staging and data['receipts'] and not data['eligible']:
+            self.status.setText(f"Preview complete · {data['receipts']} records only · No music to remove")
+        elif 'token' in data:
+            self.status.setText('Preview complete · ' + size(data['eligible']) + ' eligible for cleanup')
+        else:
+            self.status.setText('Storage overview')

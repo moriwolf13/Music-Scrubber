@@ -1124,7 +1124,9 @@ class SelectiveFinalizationTests(archive_history.SharedDeliveryHistory):
 
     def test_legacy_missing_committed_provenance_is_not_finalized(self):
         self.legacy_completed()
-        sort._provenance_path(self.name).unlink()
+        key = sort._provenance_path(self.name).name
+        with sort.staging_db.connection(write=True) as db:
+            self.assertEqual(1, db.execute('DELETE FROM records WHERE name=?', (key,)).rowcount)
         self.assertFalse(final.is_album_finalized(mixie, self.issues['First']))
 
     def test_legacy_changed_committed_provenance_is_not_finalized(self):

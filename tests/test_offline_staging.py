@@ -289,7 +289,7 @@ class CleanFolderTests(WorkspaceCase):
         original = sort.file_manifest(self.inbox)
         self.run_stage()
         album = self.stage/'Artist - Night Shift'
-        self.assertEqual([album],list(self.stage.iterdir()))
+        self.assertEqual([album],list(self.staged_albums()))
         self.assertEqual(4,len(list(album.glob('*.flac'))))
         self.assertEqual([4],[len(x['tracks']) for x in tag.group_staged_albums().values()])
         private = list(sort.original_store().iterdir())
@@ -315,7 +315,7 @@ class CleanFolderTests(WorkspaceCase):
             with self.assertRaises(OSError): self.run_stage()
         self.assertTrue(staging._location().with_name('source-relocation.json').exists())
         self.run_stage()
-        self.assertEqual(['Artist - Night Shift'],[p.name for p in self.stage.iterdir()])
+        self.assertEqual(['Artist - Night Shift'],[p.name for p in self.staged_albums()])
         self.assertEqual([2],[len(x['tracks']) for x in tag.group_staged_albums().values()])
 
     def test_review_paths_remain_exact_and_clean_browser_does_not_duplicate_pending_work(self):
@@ -350,7 +350,7 @@ class CleanFolderTests(WorkspaceCase):
         shutil.copytree(a.parent,self.stage/'Old Name')
         self.run_stage()
         self.run_stage()
-        self.assertEqual(['Artist - Night Shift'],[p.name for p in self.stage.iterdir()])
+        self.assertEqual(['Artist - Night Shift'],[p.name for p in self.staged_albums()])
         self.assertEqual(1,len(tag.group_staged_albums()))
         self.assertEqual(1,len(list(sort.original_store().iterdir())))
 
@@ -369,7 +369,7 @@ class CleanFolderIngest(StagingIngest):
         self.ingest()
         self.assertFalse(list(self.inbox.iterdir()),self.log.getvalue())
         self.assertFalse(list(self.stage.iterdir()),self.log.getvalue())
-        self.assertFalse(list(sort.original_store().iterdir()),self.log.getvalue())
+        self.assertFalse(sort.original_store().exists(),self.log.getvalue())
         row, = final._state()['finalized'].values()
         final._validate_archives(row)
         self.assertEqual({'Library':1,'Originals':0},layout.visible_tree(self.backup)['visible_zips'])
@@ -430,7 +430,7 @@ class TagOnlyAlbumFolders(WorkspaceCase):
             self.run_stage()
         self.assertEqual(snapshot,staging.records())
         name = 'The Offspring - Americana'
-        self.assertEqual([name],[d.name for d in self.stage.iterdir()])
+        self.assertEqual([name],[d.name for d in self.staged_albums()])
         self.assertEqual(2,len(list((self.stage/name).glob('*.flac'))))
         self.assertEqual(2,len(snapshot[name]['transactions']))
         self.assertEqual([name],[i['import_name'] for i in mixie.load_review_queue()])
@@ -444,10 +444,10 @@ class TagOnlyAlbumFolders(WorkspaceCase):
                      date=year,musicbrainz_albumid='edition-'+year,tracknumber=1)
         with patch.object(subprocess,'run',side_effect=AssertionError('tag sorting launched an audio process')):
             self.run_stage()
-        self.assertEqual(['The Offspring - Americana'],[p.name for p in self.stage.iterdir()])
+        self.assertEqual(['The Offspring - Americana'],[p.name for p in self.staged_albums()])
         group, = tag.group_staged_albums().values()
         self.assertEqual({'1998','2001'},{r['date'][0] for r in group['tracks']})
-        self.assertEqual(2,len(list(self.stage.rglob('*.flac'))))
+        self.assertEqual(2,len(self.scanned_music()))
 
     def test_saved_decision_is_never_rebound_during_migration(self):
         self.previous_split()
@@ -473,7 +473,7 @@ class TagOnlyAlbumFolders(WorkspaceCase):
         self.run_stage()
         self.add('Second/two.flac', album='Duets', artist='Guest')
         self.run_stage()
-        self.assertEqual(['Host - Duets'], [p.name for p in self.stage.iterdir()])
+        self.assertEqual(['Host - Duets'], [p.name for p in self.staged_albums()])
         self.assertEqual(2, len(staging.records()['Host - Duets']['tracks']))
 
     def test_migration_recovers_after_review_save_interruption(self):
@@ -485,7 +485,7 @@ class TagOnlyAlbumFolders(WorkspaceCase):
                 self.run_stage()
         self.assertTrue(staging._location().with_name('album-replacement.json').exists())
         self.run_stage()
-        self.assertEqual(['The Offspring - Americana'],[p.name for p in self.stage.iterdir()])
+        self.assertEqual(['The Offspring - Americana'],[p.name for p in self.staged_albums()])
         self.assertEqual(1,len(mixie.load_review_queue()))
         self.assertFalse(staging._location().with_name('album-replacement.json').exists())
 
@@ -565,7 +565,7 @@ class FingerprintPassTests(StagingIngest):
             self.assertIn('other recording.flac',submitted)
             self.assertIn('intentional reprise.flac',submitted)
             self.assertIn('unreadable fingerprint.flac',submitted)
-            self.assertEqual(4,len(list(self.stage.rglob('*.flac'))))
+            self.assertEqual(4,len(self.scanned_music()))
             self.ingest()
         self.assertEqual(1,len(mixie.load_review_queue()),self.log.getvalue())
         self.assertEqual(before,sort.file_manifest(self.inbox))
@@ -643,7 +643,7 @@ class StagingRedeliveryTests(WorkspaceCase):
             plan, = staging.records().values()
             self.run_stage()
         self.assertEqual(plan,staging.records()[folder.name])
-        self.assertEqual([folder],list(self.stage.iterdir()))
+        self.assertEqual([folder],list(self.staged_albums()))
         self.assertEqual(current,plan['transactions'][source])
         self.assertNotIn(previous,plan['transactions'].values())
         self.assertEqual({'one.flac','two.flac'},set(plan['tracks']))
@@ -727,7 +727,7 @@ class StagingRedeliveryTests(WorkspaceCase):
         issue['source_fingerprint']=mixie.review_fingerprint(issue)
         mixie.save_review_queue([issue])
         self.run_stage()
-        self.assertEqual(['Artist - Night Shift'],[p.name for p in self.stage.iterdir()])
+        self.assertEqual(['Artist - Night Shift'],[p.name for p in self.staged_albums()])
         self.assertEqual(2,len(list(sort.original_store().iterdir())))
         self.assertEqual([issue],mixie.load_review_queue())
         self.assertEqual(issue['source_fingerprint'],mixie.review_fingerprint(issue))

@@ -194,13 +194,13 @@ class UnknownAlbumSingles(StagedFixture):
         with patch.object(loose_cleanup, 'select', return_value=None):
             self.mixed_batch()
         self.assertEqual(2, len(list(self.inbox.iterdir())))
-        self.assertEqual(2, len(list(self.stage.rglob('*.flac'))))
+        self.assertEqual(2, len(list((self.stage/'Unsorted').rglob('*.flac'))))
         row, = final._state()['finalized'].values()
         return row
 
     def check_waiting(self):
         self.assertEqual(['b.flac'], [p.name for p in self.inbox.iterdir()], self.log.getvalue())
-        self.assertEqual(['b.flac'], [p.name for p in self.stage.rglob('*.flac')])
+        self.assertEqual(['b.flac'], [p.name for p in (self.stage/'Unsorted').rglob('*.flac')])
         issue, = mixie.load_review_queue()
         self.assertEqual('provider_unavailable', issue['details']['kind'])
         self.assertEqual(['Unsorted/b.flac'], issue['tracks'])
@@ -287,7 +287,7 @@ class UnknownAlbumSingles(StagedFixture):
                 self.assertTrue(problems)
                 self.assertIsNone(final._state()['active'])
                 self.assertEqual(2, len(list(self.inbox.iterdir())))
-                self.assertEqual(2, len(list(self.stage.rglob('*.flac'))))
+                self.assertEqual(2, len(list((self.stage/'Unsorted').rglob('*.flac'))))
                 path.write_bytes(original)
 
     def test_loose_cleanup_resumes_from_quarantine_and_interrupted_index_update(self):

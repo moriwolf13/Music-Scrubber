@@ -236,7 +236,9 @@ class StagingSafetyTests(WorkspaceCase):
 
     def test_missing_provenance_does_not_fall_back_after_source_rename(self):
         source, stage = self.stage_one()
-        sort._provenance_path(stage.name).unlink()
+        key = sort._provenance_path(stage.name).name
+        with sort.staging_db.connection(write=True) as db:
+            self.assertEqual(1, db.execute('DELETE FROM records WHERE name=?', (key,)).rowcount)
         source.rename(self.inbox / stage.name)
         grouped = self.grouped(stage)
         with patch.object(tag, "group_staged_albums", return_value=grouped):

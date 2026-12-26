@@ -22,6 +22,7 @@ script_folder = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 drive_folder = os.path.dirname(script_folder)
 import mixie_config
 import mixie_progress as progress
+from ingest import records as staging_db
 inbox_folder = str(mixie_config.storage_paths()["inbox"])
 music_library_folder = str(mixie_config.storage_paths()["music_library"])
 staging_folder = os.path.join(script_folder,constants.staging_folder_name)
@@ -188,23 +189,26 @@ def _occurrence_id(checksum, payload):
 def _provenance_path(import_name, create=False):
     if not _safe_name(import_name):
         raise ValueError("Invalid import name.")
-    root = _safe_directory(Path(script_folder) / ".staging-provenance",
-                           create=create, missing_ok=not create)
+    root = staging_db.root(create=create)
     filename = hashlib.sha256(import_name.encode("utf-8")).hexdigest() + ".json"
     return root / filename
 
 
 def _write_staging_provenance(import_name, record):
     path = _provenance_path(import_name, create=True)
-    _atomic_json(path, record)
+    staging_db.write(path, record)
     _sync_directory(path.parent.parent)
     if (Path(script_folder)/".mixie_state"/"current-library-retest.json").is_file():
         import mixie_full_retest
         mixie_full_retest.bind(record)
 
 
+def has_staging_record(name):
+    return staging_db.read(_provenance_path(name)) is not None
+
+
 def original_store(*, create=False):
-    return _safe_directory(Path(script_folder) / '.staging-provenance' / 'original-drops',
+    return _safe_directory(staging_db.media(create=create) / 'original-drops',
                            create=create, missing_ok=not create)
 
 
@@ -212,7 +216,13 @@ def delivery_folder(record):
     name = record['import_name']
     if not _safe_name(name):
         raise ValueError('Invalid source snapshot name.')
-    root = original_store() if record.get('album_storage') == 'private' else _safe_directory(staging_folder)
+    if record.get('album_storage') == 'private':
+        # Completed receipts retain their exact historical path, even after migration.
+        root = (Path(staging_folder) / staging_db.WORK if record.get('workspace') == 1
+                else staging_db.legacy()) / 'original-drops'
+        _safe_directory(root, missing_ok=True)
+    else:
+        root = _safe_directory(staging_folder, missing_ok=True)
     return root / name
 
 
@@ -262,18 +272,11 @@ def staging_provenance(import_name, *, verify_payload=True):
         return album
     path = _provenance_path(import_name)
     adoption = _legacy_adoption(import_name)
-    if path.is_symlink():
-        raise ValueError("Unsafe staging provenance.")
-    if not path.exists():
+    record = staging_db.read(path)
+    if record is None:
         if "--mixie-" in import_name or adoption is not None:
             raise ValueError("Missing provenance for managed or adopted legacy staged import.")
         return None
-    if not path.is_file():
-        raise ValueError("Invalid staging provenance path.")
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise ValueError("Invalid staging provenance JSON.") from error
     if not isinstance(record, dict) or record.get("state") != "committed":
         raise ValueError("Uncommitted staged import requires recovery.")
     hashes = record.get("payload_hashes")
@@ -301,6 +304,7 @@ def staging_provenance(import_name, *, verify_payload=True):
         or not isinstance(transaction, str) or len(transaction) != 32
         or any(character not in "0123456789abcdef" for character in transaction)
         or record.get("album_storage") not in (None, "private")
+        or ('workspace' in record and (record['workspace'] != 1 or record.get('album_storage') != 'private'))
         or (record.get("album_storage") == "private" and record.get("album_organization") is not True)
         or not isinstance(hashes, dict) or not hashes
         or (kind == "directory" and checksum is not None)
@@ -641,7 +645,7 @@ def _sort_inbox_locked(*, organize=False, only=None):
                 print(f"Verified unchanged staged import: {source.name}")
                 continue
             # An interrupted metadata commit must not be overwritten on retry.
-            if os.path.lexists(_provenance_path(name)):
+            if has_staging_record(name):
                 staging_provenance(name, verify_payload=False)
             if organize and kind == 'directory' and not payload:
                 continue
@@ -667,6 +671,8 @@ def _sort_inbox_locked(*, organize=False, only=None):
                 record['album_organization'] = True
             if destination == private:
                 record['album_storage'] = 'private'
+                if staging_db.root() == staging_db.current():
+                    record['workspace'] = 1
             _verify_provenance_source(record, source)
             _sync_payload(pending, payload)
             _write_staging_provenance(name, record)

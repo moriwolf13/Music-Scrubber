@@ -132,7 +132,10 @@ def clean_shared_albums(service, *, apply=False):
         try:
             selection = album_cleanup.select(component, rows)
             if not selection or not pending.isdisjoint(selection.plans):
-                service.print(f'Kept {min(names)} and linked folders together for verification.')
+                reason = ('pending review' if not pending.isdisjoint(names) else
+                          'shared or incomplete source, use --compact-staging to inspect saved copies')
+                service.print(f'Kept {min(names)} and linked folders together for verification. '
+                              f'{len(names)} album(s) · {reason}')
                 continue
             album_cleanup.clean(selection, rows, apply=apply, progress=service.print)
         except (*final.FINALIZATION_ERRORS, subprocess.SubprocessError) as error:
@@ -254,10 +257,12 @@ def finish(service, albums, records, plans, batch, allow_cleanup, progress, *, s
                 continue
             if allow_cleanup:
                 for plan in component.values():
-                    if sort.file_manifest(staging.working_folder(plan)) != plan['payload_hashes']:
+                    if not staging.compacted(plan) and sort.file_manifest(staging.working_folder(plan)) != plan['payload_hashes']:
                         raise RuntimeError('Organized working copy changed; keeping all originals.')
                 final._cleanup_sources(list(sources.values()), rows, allow_source_cleanup=True)
                 staging.retire(component.values())
+                from ingest.compact import release_replaced
+                release_replaced(service, sources.values(), rows)
         except (*final.FINALIZATION_ERRORS, subprocess.SubprocessError) as error:
             errors.append(CleanupNotice(f"{min(names)}" + (f" and {len(names)-1} linked folder(s)" if len(names)>1 else "") + f": {error}", names))
             if final._state()['active'] is not None:

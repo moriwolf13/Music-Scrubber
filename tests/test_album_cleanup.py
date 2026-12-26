@@ -34,8 +34,11 @@ class SharedFolders(StagedFixture):
         self.assertEqual(sorted(pending), sorted(q['album'] for q in mixie.load_review_queue()), self.log.getvalue())
 
     def parked(self):
+        # Reproduce an older installation with physical parked albums.
+        sort.staging_db.legacy().mkdir(exist_ok=True)
         self.add('First', 'Other')
-        with patch.object(album_cleanup, 'select', return_value=None):
+        with (patch.object(album_cleanup, 'select', return_value=None),
+              patch.object(staging, 'compact_view')):
             self.ingest_except('Other')
         plans = staging.records()
         self.assertTrue(staging._held(plans['Band - First']).exists(), self.log.getvalue())

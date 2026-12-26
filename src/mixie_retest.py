@@ -156,7 +156,7 @@ def _preflight_storage(*, allow_existing_inbox=False):
         _strict_empty(staging)
     if sort.original_store().exists():
         _strict_empty(sort.original_store())
-    provenance_root = ROOT / '.staging-provenance'
+    provenance_root = sort.staging_db.root(base=ROOT)
     if provenance_root.exists():
         _directory(provenance_root)
     quarantine = layout.ops(BACKUP, finalizer.QUARANTINE_NAME)
@@ -316,7 +316,7 @@ def preflight(*, verbose=False):
         _strict_empty(staging)
     if sort.original_store().exists():
         _strict_empty(sort.original_store())
-    provenance_root = ROOT / '.staging-provenance'
+    provenance_root = sort.staging_db.root(base=ROOT)
     if provenance_root.exists():
         _directory(provenance_root)
     quarantine = layout.ops(BACKUP, finalizer.QUARANTINE_NAME)
@@ -566,7 +566,7 @@ def _legacy_prepare(confirmation, *, mode="originals"):
             if sort.file_manifest(previous) != plan['library_hashes']:
                 raise RuntimeError('Quarantined library failed byte verification.')
             print('Previous Music Library parked intact and reverified.')
-            provenance_root = ROOT / '.staging-provenance'
+            provenance_root = sort.staging_db.root(base=ROOT)
             if provenance_root.exists():
                 _directory(provenance_root)
                 parked_provenance = session / 'previous_provenance'
@@ -639,7 +639,7 @@ def undo_interrupted(confirmation):
         elif sort.file_manifest(library) != hashes:
             raise RuntimeError('Neither active nor parked library matches the recovery receipt.')
         parked_provenance = session / 'previous_provenance'
-        provenance_root = ROOT / '.staging-provenance'
+        provenance_root = sort.staging_db.root(base=ROOT)
         if parked_provenance.exists():
             _directory(parked_provenance)
             if provenance_root.exists():

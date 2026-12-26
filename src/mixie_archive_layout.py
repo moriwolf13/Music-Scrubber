@@ -175,11 +175,17 @@ def visible_tree(backup, *, recovering=False):
     backup = directory(Path(backup))
     counts = {'Library': 0, 'Originals': 0}
     retained = 0
+    def recovery(rel):
+        return (rel.parts[0] == 'Recovery' and (len(rel.parts) == 1 or
+                (rel.parts[1].startswith('prior-copies-archived-view-') and
+                 sort._is_sha256(rel.parts[1].removeprefix('prior-copies-archived-view-')))))
     devices = 0
     other, directories = [], []
     for parent, dirs, files in os.walk(backup, onerror=_raise) if backup.exists() else ():
         for name in dirs:
             rel = directory(Path(parent) / name).relative_to(backup)
+            if recovery(rel):
+                continue
             if (rel.parts[0] not in counts and rel.parts[0] not in (RETAINED, 'Devices')) or len(rel.parts) > 2:
                 directories.append(str(rel))
         for name in files:
@@ -203,6 +209,8 @@ def visible_tree(backup, *, recovering=False):
                 store._regular(path, peer=partial)
             else:
                 regular(path)
+            if len(rel.parts) >= 3 and recovery(rel):
+                continue
             if len(rel.parts) == 3 and rel.parts[0] in counts and path.suffix == '.zip':
                 counts[rel.parts[0]] += 1
             elif len(rel.parts) == 3 and rel.parts[0] == RETAINED and path.suffix == '.zip':

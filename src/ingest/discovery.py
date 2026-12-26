@@ -79,12 +79,16 @@ def resume():
     return managed
 
 
-def capture(path, files):
+def capture(path, files, previous=None):
     token = uuid4().hex
     source = Path('stage-only-' + token)
     managed = sort.staging_import_name(source.name, 'directory')
     record = sort._staging_record(source, managed, 'directory', None, files)
     record.update(transaction_id=token, state='committed', staging_input=path.name, album_organization=True)
+    if previous and previous['payload_hashes'] == files and len(previous['transactions']) == 1:
+        # The old private source may outlive its Inbox name. Remember the
+        # occurrence, never infer ownership later from a reused filename.
+        record['previous_stage'] = previous['transactions']
     journal = _journal()
     sort._safe_directory(journal.parent, create=True)
     if os.path.lexists(journal):
@@ -109,7 +113,7 @@ def active(staged, *, adopt_unmanaged):
         if not loose and not path.is_dir():
             continue
         plan = albums.get(path.name)
-        managed = not loose and os.path.lexists(sort._provenance_path(path.name))
+        managed = not loose and sort.has_staging_record(path.name)
         if not (plan or managed or adopt_unmanaged):
             continue
         try:
@@ -149,7 +153,7 @@ def active(staged, *, adopt_unmanaged):
                     continue
             except (ValueError, OSError, RuntimeError):
                 pass  # The files on disk supply a new, independent source identity.
-        captured = capture(path, files)
+        captured = capture(path, files, plan)
         if captured is None:
             staged.defer(f'Staging input changed while reading {path.name}. It can be retried.')
             continue
@@ -164,7 +168,7 @@ def active(staged, *, adopt_unmanaged):
         if name in present:
             live[name] = plan
             available.update(plan['transactions'])
-        elif os.path.lexists(stage._held(plan)) or set(plan['transactions']) <= admitted:
+        elif stage.parked(plan) or set(plan['transactions']) <= admitted:
             live[name] = plan
     if live.keys() != albums.keys():
         stage._save(live)

@@ -4,6 +4,10 @@
 
 Auto-Ingest scans the current Inbox and `.staging/`. It rebuilds the review queue at the start of each scan. Import receipts let MIXIE verify earlier work and finish an interrupted backup or cleanup.
 
+New installations keep working audio under `.staging/`. Internal source copies in `.staging/.mixie-work/` are excluded from album discovery. The staging index and new delivery receipts share `.mixie_state/ingest/staging.sqlite3`. Other application records keep their existing formats. A verified album waiting on a shared delivery needs only a database entry once every file can be rebuilt from the source. A unique prior encoding needed for recovery belongs under `.backups/Recovery/`.
+
+The storage layer in `src/ingest/records.py` uses an existing `.staging-provenance/` until its media and outstanding work are resolved. During explicit conversion, legacy JSON remains authoritative until the database transaction commits and a separate connection reads back the same content. The registry can move out of the legacy directory once only recognized control files remain. Ambiguous installations with two staging registries stop for inspection. See [staging cleanup](BACKUPS.md#inspect-saved-staging-copies).
+
 A fresh checkout stages downloads in their original folder layout. Installations with album-folder staging enabled read local tags with Mutagen and group matching tracks under `Artist - Album`. Capitalization differences can match, and a missing album tag can take its provisional name from the source folder. The staging records keep track of which downloads supplied each file.
 
 ## Recordings and editions

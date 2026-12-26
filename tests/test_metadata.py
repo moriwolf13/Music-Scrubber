@@ -564,7 +564,7 @@ class ManagedStageScanTests(WorkspaceCase):
         source, stage, track = self.committed_fixture()
         record = sort.staging_provenance(stage.name)
         sort._write_staging_provenance(stage.name, {**record, "state": "prepared"})
-        before = {path: path.read_bytes() for path in (source, track, sort._provenance_path(stage.name))}
+        before = {path: path.read_bytes() for path in (source, track, sort.staging_db.database())}
         with redirect_stdout(StringIO()), patch.object(tag, "read_track_metadata") as reader:
             self.assertEqual(tag.scan_albums(self.stage), {})
             reader.assert_not_called()

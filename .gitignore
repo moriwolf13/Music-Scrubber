@@ -62,6 +62,7 @@ docs/stress_test.txt
 .mixie-settings.json
 .mixie-sync/
 .mixie_state/artist-folders/
+.mixie_state/ingest/
 
 # Incomplete library retest transaction (must be recovered, never committed)
 .mixie-retest-in-progress.json

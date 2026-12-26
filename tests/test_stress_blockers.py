@@ -114,7 +114,9 @@ class StressBlockerTests(WorkspaceCase):
         _, legacy = self.legacy_fixture()
         staged, output = self.ingest()
         self.assertEqual([legacy], staged, output)
-        sort._provenance_path(legacy.name).unlink()
+        key = sort._provenance_path(legacy.name).name
+        with sort.staging_db.connection(write=True) as db:
+            self.assertEqual(1, db.execute('DELETE FROM records WHERE name=?', (key,)).rowcount)
         with self.assertRaisesRegex(ValueError, "[Mm]issing.*provenance"):
             sort.staging_provenance(legacy.name)
         self.assertFalse(sort.is_committed_stage(legacy))

@@ -58,7 +58,7 @@ def _partition(plan, rows):
     remaining['transactions'] = {s: plan['transactions'][s] for s in remaining['unfiled'].values()}
     staging.checked_plan(name, remaining)
     view = sort._safe_directory(sort.staging_folder) / name
-    if os.path.lexists(staging._held(plan)) or os.path.lexists(staging._held(remaining)):
+    if staging.parked(plan) or staging.parked(remaining):
         raise RuntimeError('Loose track staging view is parked. Cleanup deferred.')
     return Selection(plan, remaining, finished, sort._safe_directory(view))
 

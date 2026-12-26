@@ -241,9 +241,9 @@ def _scan_music_paths(scan_folder, *, _restaging=False):
             return True
         import sort
         name = relative.parts[0]
-        if name in replaced or name in direct_views:
+        if name == sort.staging_db.WORK or name in replaced or name in direct_views:
             return False
-        if (name not in organized and "--mixie-" not in name and not os.path.lexists(sort._provenance_path(name))
+        if (name not in organized and "--mixie-" not in name and not sort.has_staging_record(name)
                 and not os.path.lexists(sort._legacy_adoption_path(name))):
             return True  # Unadopted legacy tracks remain visible for conservative review.
         stage = staging_root / name

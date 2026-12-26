@@ -3173,6 +3173,10 @@ def _backup_library():
 
 
 def main():
+    if sys.argv[1:2] == ['--compact-staging']:
+        from ingest import compact
+        with ingest_session():
+            return compact.cli(sys.modules[__name__], sys.argv[2:])
     if sys.argv[1:2] == ['--cleanup-albums']:
         from ingest.finalize_staging import clean_shared_albums
         if sys.argv[2:] not in ([], ['--apply']):
@@ -3299,7 +3303,7 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
-        if sys.argv[1:2] == ['--cleanup-albums']:
+        if sys.argv[1:2] in (['--cleanup-albums'], ['--compact-staging']):
             raise SystemExit(f'Album cleanup incomplete. {error}') from None
         if sys.argv[1:2] not in (['--backup-library'], ['--retire-backups'], ['--resolve-backups'], ['--migrate-backups']):
             raise

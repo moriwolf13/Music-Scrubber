@@ -150,6 +150,8 @@ Each **Would clear** line identifies an album folder in a shared delivery. To re
 .venv/bin/python mixie.py --cleanup-albums --apply
 ```
 
+A **Kept** line names one example from a group of albums linked by downloads. Zero eligible album folders means this check found no independent album subfolders to remove. To inspect the saved downloads and parked album copies separately, use [Preview staging](BACKUPS.md#inspect-saved-staging-copies) or `--compact-staging`. Neither preview requires a library retest.
+
 Both commands run offline. Applying cleanup repeats the checks against the current files, the Music Library and the album ZIPs. It also removes matching working copies that earlier runs kept under `.staging-provenance/`. The review queue, library files and backup ZIPs stay in place. Repeat the apply command to resume an interrupted cleanup.
 
 MIXIE keeps a folder if unresolved music shares its files or if it cannot verify ownership. A shared ZIP stays intact until the last album verifies.

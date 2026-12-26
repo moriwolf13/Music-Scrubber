@@ -189,6 +189,14 @@ class WorkspaceCase(unittest.TestCase):
     # Historical examples and pre-existing-library fixtures use numbered filenames.
     filename_format = 'number_title'
 
+    def staged_albums(self):
+        """Only the reserved working directory is excluded. Still catch unexpected files."""
+        return (p for p in self.stage.iterdir() if p.name != '.mixie-work')
+
+    def scanned_music(self):
+        import tag
+        return list(tag._scan_music_paths(self.stage))
+
     def setUp(self):
         if not os.environ.get("MIXIE_ISOLATED_TESTS"):
             raise RuntimeError("Run through tests/run_isolated.py only.")

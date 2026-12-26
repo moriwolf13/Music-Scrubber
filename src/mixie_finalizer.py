@@ -655,7 +655,7 @@ def _check_source_record(source, *, archived_row=None):
         raise RuntimeError('Invalid cleanup source name.')
     for field, root, leaf in (('source', sort.inbox_folder, original_name),
                               ('stage', sort.delivery_folder(source['provenance']).parent, name)):
-        parent = sort._safe_directory(root)
+        parent = sort._safe_directory(root, missing_ok=archived_row is not None)
         if Path(source[field]) != parent / leaf:
             raise RuntimeError('Finalization source escaped the configured folder.')
     provenance = sort.staging_provenance(name, verify_payload=False)

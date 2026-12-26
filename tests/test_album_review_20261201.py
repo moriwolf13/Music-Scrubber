@@ -129,7 +129,7 @@ class AlbumReviewUpdate(_ProviderCase):
         with patch.object(lookup,'find_exact_album_releases',return_value=['twice']):
             copies.prepare(album,set(),[])
         self.assertEqual(len(album['tracks']),2)
-        self.assertEqual(2,len(list(self.stage.rglob('*.flac'))))
+        self.assertEqual(2,len(self.scanned_music()))
 
     def test_multidisc_review_saves_separate_totals_and_rechecks_every_track(self):
         import reviewing.decisions as ui
@@ -555,3 +555,4 @@ class AlbumReviewUpdate(_ProviderCase):
         recovery, = self.script.rglob('prior-copies-*')
         self.assertEqual(plan['payload_hashes'],sort.file_manifest(recovery))
         self.assertFalse(recovery.is_relative_to(self.stage))
+        self.assertEqual(self.backup/'Recovery', recovery.parent)

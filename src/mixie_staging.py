@@ -20,6 +20,7 @@ from mutagen import MutagenError
 
 import constants
 import ingest.pairing as pairing
+from ingest import records as staging_db
 from mixie_versions import compilation_credit
 import sort
 import tag
@@ -41,12 +42,14 @@ def _field(track, name):
 
 
 def _location():
-    return sort._safe_directory(Path(sort.script_folder) / '.staging-provenance', missing_ok=True) / 'albums-v1.json'
+    return staging_db.root() / staging_db.ALBUMS
 
 
 @lru_cache(maxsize=1)
 def _read_index(path, stamp):
-    data = json.loads(path.read_bytes())
+    data = staging_db.read(path)
+    if data is None:
+        return {}
     if data.get('version') != 1 or not isinstance(data.get('albums'), dict):
         raise ValueError('Invalid album staging index.')
     for name, plan in data['albums'].items():
@@ -56,20 +59,16 @@ def _read_index(path, stamp):
 
 def records():
     path = _location()
-    if not os.path.lexists(path):
-        return {}
-    stat = path.lstat()
-    if path.is_symlink() or not path.is_file() or stat.st_nlink != 1:
-        raise ValueError('Unsafe album staging index.')
-    # Only parsed index bytes are cached. Audio and archive proofs still
-    # require their own live inventories. Updates atomically replace the file.
-    return dict(_read_index(path, (stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_size)))
+    revision = staging_db.revision(path)
+    return dict(_read_index(path, revision)) if revision else {}
 
 
 def _save(albums):
     path = _location()
     sort._safe_directory(path.parent, create=True)
-    sort._atomic_json(path, {'version': 1, 'albums': albums})
+    staging_db.write(path, {'version': 1, 'albums': albums})
+    if not albums:
+        staging_db.prune_empty()
 
 
 def _digest(value):
@@ -448,11 +447,89 @@ def _working_copy(source, target):
 
 def _held(plan):
     identity = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
-    return _location().parent / ('archived-view-' + identity)
+    return staging_db.media() / ('archived-view-' + identity)
+
+
+def _marker(plan):
+    return staging_db.root() / ('verified-' + _held(plan).name)
+
+
+def compacted(plan):
+    """A compact receipt represents only an already verified, rebuildable view."""
+    if os.path.lexists(_held(plan)) or os.path.lexists(Path(sort.staging_folder)/plan['import_name']):
+        return False
+    marker = _marker(plan)
+    return not os.path.lexists(marker) and staging_db.read(marker) == {'album': plan['import_name']}
+
+
+def parked(plan):
+    return os.path.lexists(_held(plan)) or compacted(plan)
+
+
+def check_view(plan):
+    """Require every organized file, including artwork, at its recorded source."""
+    checked_plan(plan['import_name'], plan)
+    verify_transactions(plan)
+    if os.path.lexists(Path(sort.staging_folder)/plan['import_name']):
+        raise RuntimeError('Album is still in active staging.')
+    sources = {n: sort.staging_provenance(n, verify_payload=False) for n in plan['transactions']}
+    for name, digest in plan['payload_hashes'].items():
+        source, relative = plan['origins'][name].split('/', 1)
+        record = sources[source]
+        path = sort.delivery_folder(record) / relative
+        sort._safe_directory(path.parent)
+        if (record['payload_hashes'].get(relative) != digest or path.is_symlink()
+                or not path.is_file() or path.stat().st_nlink != 1
+                or sort.file_checksum(path).hex() != digest):
+            raise RuntimeError('A source file differs from the parked copy.')
+    held = _held(plan)
+    if sort.file_manifest(held) != plan['payload_hashes']:
+        raise RuntimeError('Parked album was edited. Both copies kept.')
+
+
+def compact_view(plan):
+    # Keep the album's identity through a crash before or after the rename.
+    check_view(plan)
+    held = _held(plan)
+    marker = _marker(plan)
+    if os.path.lexists(marker):
+        raise RuntimeError('Unexpected file at staging marker. Both copies kept.')
+    staging_db.write(marker, {'album': plan['import_name']})
+    remove_copy(held, plan['payload_hashes'])
+
+
+def remove_copy(folder, expected):
+    """Quarantine on the same volume. Never purge an unexpected file."""
+    import mixie_archive_layout as layout
+    trash = Path(tempfile.mkdtemp(dir=folder.parent, prefix='.mixie-pending-retire-'))
+    moved = trash / 'verified'
+    try:
+        layout.rename_noreplace(folder, moved)
+        sort._sync_directory(folder.parent)
+        if sort.file_manifest(moved) != expected:
+            raise RuntimeError('Copy changed during cleanup. Keep the recovery directory.')
+        for leaf, digest in expected.items():
+            path = moved / leaf
+            layout.regular(path)
+            if sort.file_checksum(path).hex() != digest:
+                raise RuntimeError('Copy changed after verification. Remaining files kept.')
+            path.unlink()
+        for directory, _, _ in os.walk(moved, topdown=False):
+            Path(directory).rmdir()
+    finally:
+        if os.path.lexists(moved) and not os.path.lexists(folder):
+            # On a failed recheck or I/O error leave the remaining bytes
+            # at the original location for inspection, never in temp trash.
+            layout.rename_noreplace(moved, folder)
+        if not os.path.lexists(moved):
+            trash.rmdir()
+            sort._sync_directory(folder.parent)
 
 
 def park(plan):
     root = Path(sort.staging_folder)
+    if compacted(plan):
+        return
     active = root/plan['import_name']
     held = _held(plan)
     if os.path.lexists(held):
@@ -461,9 +538,11 @@ def park(plan):
         return
     if sort.file_manifest(active) != plan['payload_hashes']:
         raise RuntimeError('Changed working album retained: ' + active.name)
+    staging_db.media(create=True)
     active.rename(held)
     sort._sync_directory(root)
     sort._sync_directory(held.parent)
+    compact_view(plan)
 
 
 def working_folder(plan):
@@ -473,6 +552,8 @@ def working_folder(plan):
 
 def _build(plan, sources, *, destination=None, existing_view=None):
     root = Path(sort.staging_folder)
+    if destination is None and compacted(plan):
+        return
     dest = working_folder(plan) if destination is None else destination
     if os.path.lexists(dest):
         if sort.file_manifest(dest) != plan['payload_hashes']:
@@ -530,7 +611,7 @@ def _source_path_pins(albums):
             occurrences.add((source['name'], source['provenance']['transaction_id']))
     for name, plan in albums.items():
         source = plan.get('direct')
-        if source and (name in names or os.path.lexists(_held(plan))):
+        if source and (name in names or parked(plan)):
             occurrences.add((source, plan['transactions'][source]))
     return names, occurrences
 
@@ -558,6 +639,8 @@ def resume_source_moves():
         sort._sync_directory(old.parent)
         sort._sync_directory(dest.parent)
     if record.get('album_storage') != 'private':
+        if staging_db.root() == staging_db.current():
+            record = {**record, 'workspace': 1}
         sort._write_staging_provenance(name, {**record, 'album_storage':'private', 'album_organization':True})
     albums = records()
     direct = [plan for plan in albums.values() if plan.get('direct') == name
@@ -575,7 +658,7 @@ def collect_older_sources(staged):
     root = Path(sort.staging_folder)
     albums = records()
     paths = [p for p in sorted(root.iterdir()) if p.name not in albums and p.is_dir()
-             and not p.is_symlink() and os.path.lexists(sort._provenance_path(p.name))]
+             and not p.is_symlink() and sort.has_staging_record(p.name)]
     if not paths:
         return
     protected, occurrences = _source_path_pins(albums)
@@ -765,7 +848,7 @@ def _stage_change(albums, fresh, sources, staged):
     verified_sources = set()
     for name in sorted(related):
         plan = albums[name]
-        if os.path.lexists(_held(plan)):
+        if parked(plan):
             continue
         if name in pinned or (plan.get('direct') and plan['direct'] in pinned):
             print(f'Keeping the existing working path for a saved decision or import receipt: {name}', flush=True)
@@ -979,9 +1062,10 @@ def _finish_replan():
                 raise RuntimeError('Changed working copy retained during restaging: ' + name)
             # Only a reproducible, byte-verified working copy moves. All source
             # downloads and their committed snapshots remain in their normal places.
-            destination = _location().parent/('superseded-' + _held(plan).name)
+            destination = staging_db.media()/('superseded-' + _held(plan).name)
             if os.path.lexists(destination):
                 raise RuntimeError('Concurrent working folder replacement: ' + name)
+            staging_db.media(create=True)
             active.rename(destination)
             sort._sync_directory(active.parent)
             sort._sync_directory(destination.parent)
@@ -995,7 +1079,7 @@ def _finish_replan():
             previous = old[name]
             if any(previous['payload_hashes'].get(leaf) != sha for leaf,sha in plan['payload_hashes'].items()):
                 raise ValueError('A representative changed since its source album was verified.')
-            held = _location().parent/('superseded-' + _held(previous).name)
+            held = staging_db.media()/('superseded-' + _held(previous).name)
             _build(plan, inputs, existing_view=held)
         else:
             _build(plan, inputs)
@@ -1005,19 +1089,23 @@ def _finish_replan():
                      review_evidence_current=change.get('review_evidence_current') is True,
                      copy_redirects=change.get('copy_redirects'), selected_cover=change.get('selected_cover'))
     for plan in old.values():
-        held = _location().parent/('superseded-' + _held(plan).name)
+        held = staging_db.media()/('superseded-' + _held(plan).name)
         if os.path.lexists(held):
             if sort.file_manifest(held) != plan['payload_hashes']:
                 raise RuntimeError('Superseded staging copy changed.')
             if representatives and _missing_removed_original(plan, added[plan['import_name']], inputs):
                 # The staged copy may be the last remaining original encoding. Preserve it
                 # outside the active album list even after the representative is published.
-                recovery = held.with_name('prior-copies-' + _held(plan).name)
+                import mixie_archive_layout as layout
+                area = sort._safe_directory(Path(sort.script_folder) / constants.backup_folder_name /
+                                            'Recovery', create=True)
+                recovery = area / ('prior-copies-' + _held(plan).name)
                 if recovery.exists():
                     if sort.file_manifest(recovery) != plan['payload_hashes']:
                         raise RuntimeError('A preserved duplicate source changed.')
                 else:
-                    held.rename(recovery)
+                    layout.rename_noreplace(held, recovery)
+                    sort._sync_directory(recovery.parent)
                     sort._sync_directory(held.parent)
                     continue
             # Retire by rename so a crash during recursive removal cannot
@@ -1176,7 +1264,7 @@ def refresh_browser(staged=None):
     earlier = {}
     retained = []
     for path in sorted(root.iterdir()):
-        if path.name in plans or path.is_symlink() or not path.is_dir():
+        if path.name == staging_db.WORK or path.name in plans or path.is_symlink() or not path.is_dir():
             continue
         retained.append(path.name)
         if path.name in covered:
@@ -1259,6 +1347,7 @@ def refresh_browser(staged=None):
 
 def retire(plans):
     """Remove only reverified derived copies. Never touch a delivery here."""
+    plans = list(plans)
     if not plans:
         return
     saved = records()
@@ -1275,3 +1364,11 @@ def retire(plans):
                 sort._sync_directory(folder.parent)
         del saved[name]
     _save(saved)
+    clear_markers(plans)
+
+
+def clear_markers(plans):
+    for plan in plans:
+        marker = _marker(plan)
+        if staging_db.read(marker) is not None:
+            staging_db.clear_marker(marker.name)

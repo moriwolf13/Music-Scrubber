@@ -119,7 +119,7 @@ def delivery_descriptor(source):
     proof = source['provenance']
     if not isinstance(proof, dict):
         raise RuntimeError('Invalid shared-originals source provenance.')
-    stage_root = sort.original_store() if proof.get('album_storage') == 'private' else _path(sort.staging_folder)
+    stage_root = sort.delivery_folder(proof).parent if proof.get('album_storage') == 'private' else _path(sort.staging_folder)
     if (original.parent != _path(sort.inbox_folder) or original.name != source['source_name']
             or stage.parent != stage_root or stage.name != source['name']):
         raise RuntimeError('Shared-originals source/stage boundary mismatch.')

@@ -44,6 +44,31 @@ MIXIE keeps unrecognized ZIPs and those needed by import receipts. A change of l
 
 If an album ZIP is corrupt or unrecognized, MIXIE leaves it in place, finishes checking other albums and reports an incomplete backup. Resolve any reported failures before proceeding to cleanup.
 
+## Inspect saved staging copies
+
+An empty Inbox or album list can coexist with saved downloads. A **saved source** is a copy of a delivery used to build albums. A **parked album** is an organized working copy kept after verification while other music from the same delivery waits for review. Either can be the only surviving copy of a file.
+
+Open **Workstation → Settings → Storage and recovery**. Check the paths and totals, then choose **Preview staging**. With the desktop closed you can run the same check from the project folder.
+
+```bash
+.venv/bin/python -B mixie.py --compact-staging
+```
+
+The preview works offline. For saved sources it can read the whole library and the current album ZIPs. It does not run Auto-Ingest, change tags or copy the collection. **Eligible** counts file sizes. Shared disk blocks can reduce the actual space reclaimed.
+
+| Preview result | How to interpret it |
+| --- | --- |
+| Parked album | MIXIE checks the finished album and its backup, then checks every working file against its original source. The verified working copy can be replaced with a small receipt. A shared source may still be needed. |
+| Independent source or fully verified group | The Inbox copy is absent. MIXIE checks ownership, outstanding work and coverage in the library and ZIPs. Retagged FLAC and MP3 files can match by encoded audio. Extra files such as artwork or booklets need an exact copy. |
+| Kept | Leave the files in place. Check the reason before taking action. A single unresolved file can protect a whole delivery. |
+| Records only | Consolidation can reduce the number of files even when no music is eligible. |
+
+**Clean staging** removes the listed working copies after confirmation, including any old tags unique to them. **Consolidate records** appears when only records can change. The terminal prints a separate command with a token for the exact preview. Applying repeats the checks. After changes or an interruption, preview again. Preserve any recovery directories if MIXIE reports unfinished work.
+
+Before adopting the new format, keep an independent copy of any original downloads or pre-upgrade state you need for rollback. Older releases cannot read the database. MIXIE verifies each converted staging record before removing its JSON file. It leaves unrelated settings, review data, journals and unrecognized files alone. Never delete `.staging-provenance/` manually.
+
+**Preview migration** checks older backup and retest files separately. Its unmatched count is the number of distinct files whose recordings MIXIE could not verify in the backed-up library. Several versions can belong to one song. The staging action leaves those older backups in place.
+
 ## Reclaim space from older versions
 
 Finish any pending import cleanup. If you need to restore an earlier retest, do that first. Once you retire part of a parked retest, you cannot roll back that session.

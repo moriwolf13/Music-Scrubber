@@ -19,7 +19,7 @@ def _kind(name, *, preserve_other=False):
     if TEMPORARY.fullmatch(name):
         return 'interrupted_zip'
     if (preserve_other and sort._safe_name(name) and not name.startswith('.')
-            and name not in ('Originals', 'Library')):
+            and name not in ('Originals', 'Library', 'Recovery')):
         return 'historical_entry'
     return None
 
@@ -91,8 +91,10 @@ def _verify_references(backup, names):
     # Include active and historical top-level consumers and both generations
     # of archive receipts. A conservative name match keeps the old path.
     docs = set(backup.parent.glob('.*.json'))
-    provenance = backup.parent/'.staging-provenance'
+    provenance = sort.staging_db.root(base=backup.parent)
     docs.update(p for p in layout._files(provenance) if p.suffix == '.json')
+    if provenance == sort.staging_db.root() and sort.staging_db.refers_to(keys):
+        raise RuntimeError('A staging receipt still references this backup. Retained.')
     runtime = layout.directory(backup.parent/'.mixie_state')
     if runtime.exists():
         for owner in runtime.iterdir():

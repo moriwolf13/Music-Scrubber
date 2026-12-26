@@ -139,6 +139,8 @@ def _views(plans):
         parked = staging._held(plan)
         if os.path.lexists(active) and os.path.lexists(parked):
             raise RuntimeError('Both pending and archived views exist for ' + name)
+        if staging.compacted(plan):
+            continue
         yield name, staging.working_folder(plan), plan['payload_hashes']
 
 
@@ -231,6 +233,7 @@ def resume(state, *, progress=None):
     for name in selection.plans:
         saved.pop(name, None)
     staging._save(saved)
+    staging.clear_markers(selection.plans.values())
     state['active'] = None
     final._write(state)
     report = final._observed.get()

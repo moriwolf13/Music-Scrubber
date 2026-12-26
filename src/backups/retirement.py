@@ -148,13 +148,15 @@ def _old_albums(root, albums, pins, coverage, queue):
         for path in layout._files(root / name):
             if path.suffix != '.zip' or len(path.relative_to(root / name).parts) != 2:
                 continue
-            if path.name in pins:
-                retained(path, 'active receipt dependency')
-                continue
             artist = path.parent.name
+            # A current ZIP is required by design. Do not bury history that
+            # needs attention under hundreds of routine current receipts.
+            if name == 'Library' and (artist, path.stem) in albums:
+                continue
+            if path.name in pins:
+                retained(path, 'receipt still refers to this archive')
+                continue
             if name == 'Library':
-                if (artist, path.stem) in albums:
-                    continue
                 stem, _, suffix = path.stem.rpartition('--')
                 if not re.fullmatch('[0-9a-f]{12,24}', suffix) or (artist, stem) not in albums:
                     retained(path, 'no matching current album for history cleanup')

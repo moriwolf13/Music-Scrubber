@@ -128,7 +128,7 @@ class CompilationIngest(StagedFixture):
             self.song('Download', f'{i}.flac', 'Collection', 'VARIOUS ARTISTS', title,
                       f'edition-{i}', str(i) + '/2')
         sort.stage_for_ingest(organize=True)
-        self.assertEqual(['Various Artists - Collection'], [p.name for p in self.stage.iterdir()])
+        self.assertEqual(['Various Artists - Collection'], [p.name for p in self.staged_albums()])
         self.ingest()
         tracks = list((self.library / 'Various Artists').rglob('*.flac'))
         self.assertEqual(2, len(tracks), self.log.getvalue()[-2000:])

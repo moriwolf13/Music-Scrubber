@@ -45,7 +45,7 @@ class CurrentStaging(WorkspaceCase):
         self.stage_now()
         self.stage_now()
         self.assertEqual({}, tag.group_staged_albums())
-        self.assertEqual([], list(self.stage.iterdir()))
+        self.assertEqual([], list(self.staged_albums()))
 
     def test_only_a_present_inbox_zip_can_bring_back_a_cleared_album(self):
         packed = self.inbox/'Purchase.zip'
@@ -57,11 +57,11 @@ class CurrentStaging(WorkspaceCase):
         self.stage_now()
         shutil.rmtree(self.stage/'Band - Cleared')
         self.stage_now()
-        self.assertEqual({'Band - Present','Band - Cleared'}, {p.name for p in self.stage.iterdir()})
+        self.assertEqual({'Band - Present','Band - Cleared'}, {p.name for p in self.staged_albums()})
         packed.unlink()
         shutil.rmtree(self.stage/'Band - Cleared')
         self.stage_now()
-        self.assertEqual({'Band - Present'}, {p.name for p in self.stage.iterdir()})
+        self.assertEqual({'Band - Present'}, {p.name for p in self.staged_albums()})
 
     def test_recover_an_interrupted_intake_from_the_renamed_staged_folder(self):
         path = self.stage/'Dropped folder'
@@ -82,7 +82,7 @@ class CurrentStaging(WorkspaceCase):
         make_audio(self.stage/'Mess'/'Deep'/'Nested.flac', artist='Band', album='Record', title='Nested', tracknumber='2')
         self.stage_now()
         self.stage_now()
-        folder, = self.stage.iterdir()
+        folder, = self.staged_albums()
         self.assertEqual('Band - Record',folder.name)
         self.assertEqual({'Loose.flac','Nested.flac'}, {p.name for p in folder.iterdir()})
         self.assertEqual(2,len(stage.provenance(folder.name)['transactions']))
@@ -211,7 +211,7 @@ class DeckAlbums(completion.StagedFixture):
             self.ingest()
             self.ingest()
         self.assertEqual([],mixie.load_review_queue())
-        self.assertEqual([],list(self.stage.iterdir()))
+        self.assertEqual([],list(self.staged_albums()))
         self.assertEqual(music,sort.file_manifest(self.library))
         self.assertFalse(any(p.exists() for p in answers))
         self.assertEqual('Keep',personal.read_text())

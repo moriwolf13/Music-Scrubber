@@ -39,7 +39,7 @@ class SharedOriginalPinRecoveryTests(archive_history.SharedDeliveryHistory):
     def _input_snapshot(self):
         return (sort.file_manifest(self.inbox), sort.file_manifest(self.stage),
                 sort.file_manifest(self.library),
-                sort.file_manifest(self.script / '.staging-provenance'),
+                sort.file_manifest(sort.staging_db.root()),
                 (self.script / '.verified_imports.json').read_bytes())
 
     def _backup_snapshot(self):
